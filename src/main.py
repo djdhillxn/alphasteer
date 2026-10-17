@@ -1,0 +1,162 @@
+"""Plain configuration, dataset commands, and experiment setup records."""
+
+import argparse
+import json
+import platform
+import subprocess
+from datetime import datetime, timezone
+from importlib.metadata import distributions
+from pathlib import Path
+
+from data import download_frames, load_frames, save_json
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def git_state():
+    """Identify this repository, including whether local edits are present."""
+    try:
+        repository = subprocess.check_output(
+            ["git", "-C", str(ROOT), "rev-parse", "--show-toplevel", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).splitlines()
+        # An archive inside Parthenon must not inherit the parent repository's identity.
+        if Path(repository[0]).resolve() != ROOT:
+            return {"commit": None, "dirty": None}
+        changes = subprocess.check_output(
+            ["git", "-C", str(ROOT), "status", "--porcelain"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        return {"commit": repository[1], "dirty": bool(changes.strip())}
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        # A downloaded source archive can still run without Git history.
+        return {"commit": None, "dirty": None}
+
+
+def load_config(path, experiment=None, seed=None):
+    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    if experiment is not None:
+        config["experiment"] = experiment
+    if seed is not None:
+        config["seed"] = seed
+    if not isinstance(config.get("experiment"), str) or not config["experiment"].strip():
+        raise ValueError("experiment must be a nonempty name")
+    if type(config.get("seed")) is not int or config["seed"] < 0:
+        raise ValueError("seed must be a nonnegative integer")
+    return config
+
+
+def environment_info(stage):
+    # Package metadata is enough here; importing torch or verl would initialize unused machinery.
+    environment = {
+        "stage": stage,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "git": git_state(),
+        "packages": dict(sorted(
+            (package.metadata["Name"], package.version)
+            for package in distributions()
+            if package.metadata["Name"]
+        )),
+    }
+
+    try:
+        environment["gpus"] = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
+            text=True, stderr=subprocess.DEVNULL, timeout=10,
+        ).splitlines()
+    except (FileNotFoundError, subprocess.SubprocessError):
+        environment["gpus"] = []
+    return environment
+
+
+def prepare_run(config):
+    output = ROOT / "runs" / datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_%f")
+    output.mkdir(parents=True, exist_ok=False)
+    save_json(output / "config.json", config)
+    save_json(output / "environment.json", environment_info("setup"))
+    print(f"Prepared {config['experiment']}: {output}")
+    print("Saved config.json and environment.json. No models loaded or training started.")
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", nargs="?", default="setup", choices=("setup", "download", "inspect", "serve", "baseline", "summary", "trajectory"))
+    parser.add_argument("--config", type=Path, help="JSON settings; resume defaults to the saved run settings")
+    parser.add_argument("--show-config", action="store_true", help="Print settings without running an action")
+    parser.add_argument("--experiment", help="Override the experiment name")
+    parser.add_argument("--seed", type=int, help="Override the experiment seed")
+    parser.add_argument("--index", type=int, default=0, help="First question position to inspect")
+    parser.add_argument("--count", type=int, default=1, help="Number of questions to inspect")
+    parser.add_argument("--run", type=Path, help="Baseline output directory, relative to the repository or absolute")
+    parser.add_argument("--resume", action="store_true", help="Skip finished attempts; retain and retry incomplete attempts")
+    parser.add_argument("--dry-run", action="store_true", help="Show the serve command or baseline plan without network or model calls")
+    for name in ("limit", "offset", "attempts", "workers"):
+        parser.add_argument("--" + name, type=int, help=f"Override baseline.{name}")
+    parser.add_argument("--question-id", help="Question ID for trajectory inspection, e.g. frames:0")
+    parser.add_argument("--attempt", type=int, default=0, help="Attempt index for trajectory inspection")
+    parser.add_argument("--chatml", action="store_true", help="Print the exact prompt + generated text of one saved turn")
+    parser.add_argument("--turn", type=int, default=-1, help="Assistant turn to show as ChatML; default is the last turn")
+    args = parser.parse_args()
+
+    try:
+        if args.resume and (args.action != "baseline" or args.run is None):
+            raise ValueError("Use --resume with baseline --run DIRECTORY")
+        if args.dry_run and args.action not in ("serve", "baseline"):
+            raise ValueError("--dry-run is available for serve and baseline")
+        directory = ROOT / args.run.expanduser() if args.run is not None else None
+        config_path = args.config or (directory / "config.json" if args.resume else ROOT / "configs/default.json")
+        config = load_config(config_path, args.experiment, args.seed)
+        for name in ("limit", "offset", "attempts", "workers"):
+            if getattr(args, name) is not None:
+                config["baseline"][name] = getattr(args, name)
+        if args.show_config:
+            print(json.dumps(config, indent=2, ensure_ascii=False))
+        elif args.action == "setup":
+            prepare_run(config)
+        elif args.action in ("download", "inspect"):
+            directory = ROOT / Path(config["data"]["directory"]).expanduser()
+            if args.action == "download":
+                manifest = download_frames(config["data"], directory)
+                print(f"Prepared {manifest['record_count']} FRAMES questions in {directory}")
+            else:
+                records, manifest = load_frames(config["data"], directory)
+                if args.index < 0 or args.index >= len(records) or args.count < 1:
+                    raise ValueError(f"Choose --index between 0 and {len(records) - 1} and --count at least 1")
+                print(f"FRAMES: {len(records)} questions; source split: {manifest['split']}; revision: {manifest['revision']}")
+                for record in records[args.index:args.index + args.count]:
+                    print(json.dumps(record, indent=2, ensure_ascii=False))
+        else:
+            from agent import plan, run_baseline, serve, show_trajectory, summarize
+
+            if args.action == "serve":
+                serve(config, args.dry_run)
+            elif args.action == "baseline":
+                if args.dry_run:
+                    print(json.dumps(plan(config), indent=2))
+                else:
+                    directory = directory or ROOT / "runs" / datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_%f")
+                    print(f"Run directory: {directory}", flush=True)
+                    summary = run_baseline(config, directory, args.resume, environment_info("baseline"))
+                    print(json.dumps(summary, indent=2))
+                    if any(summary["statuses"].get(status, 0) for status in ("pending", "running", "interrupted", "infrastructure_error")):
+                        parser.exit(2, "Some attempts are incomplete; use --resume to retry them.\n")
+            elif args.action == "summary":
+                if directory is None:
+                    raise ValueError("Supply --run DIRECTORY")
+                print(json.dumps(summarize(directory), indent=2))
+            elif args.action == "trajectory":
+                if directory is None or args.question_id is None:
+                    raise ValueError("Supply --run DIRECTORY and --question-id ID")
+                show_trajectory(directory, args.question_id, args.attempt, args.chatml, args.turn)
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
+        parser.exit(1, f"Error: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

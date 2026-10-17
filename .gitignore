@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.env
+.env.*
+.venv/
+/data/
+/checkpoints/
+/runs/
+
+# Keep working documentation local until it is ready to publish.
+*.md

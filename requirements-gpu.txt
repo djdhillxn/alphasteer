@@ -1,0 +1,9 @@
+-r requirements.txt
+--extra-index-url https://download.pytorch.org/whl/cu129
+
+# Match the CUDA 12.9 wheels documented by vLLM 0.24.0.
+torch==2.11.0+cu129; sys_platform == "linux"
+torchvision==0.26.0+cu129; sys_platform == "linux"
+torchaudio==2.11.0+cu129; sys_platform == "linux"
+transformers==5.9.0; sys_platform == "linux"
+vllm==0.24.0; sys_platform == "linux"

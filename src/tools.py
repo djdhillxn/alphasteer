@@ -178,7 +178,12 @@ class WebTools:
 
         # WebExplorer splits long pages with this encoding and overlapping chunks.
         # It is a splitting convention, not a claim about the reader model's exact token count.
-        encoding = tiktoken.get_encoding("cl100k_base")
+        try:
+            encoding = tiktoken.get_encoding("cl100k_base")
+        except (OSError, ValueError):
+            error = InfrastructureError("reader_tokenizer", "Could not load the page-chunking tokenizer")
+            error.details.update(completed_cache=[page_reference], reader_chunks_completed=0)
+            raise error from None
         tokens = encoding.encode(page["text"], disallowed_special=())
         size = self.settings["reader_chunk_tokens"]
         overlap = self.settings["reader_overlap_tokens"]
@@ -200,13 +205,25 @@ class WebTools:
                     ],
                 ), self.settings["retries"])
                 raw = response.model_dump(mode="json")
-                choice = raw["choices"][0]
-                answer = choice["message"].get("content") or ""
-                if not answer.strip() or choice["finish_reason"] == "length":
-                    raise InfrastructureError("reader", "Reader returned an empty or truncated extraction", attempts)
+                try:
+                    choice = raw["choices"][0]
+                    answer = choice["message"].get("content") or ""
+                    valid = (isinstance(answer, str) and bool(answer.strip()) and choice["finish_reason"] == "stop"
+                             and not choice["message"].get("refusal") and not choice["message"].get("tool_calls"))
+                except (KeyError, IndexError, TypeError, AttributeError):
+                    valid = False
+                if not valid:
+                    error = InfrastructureError("reader", "Reader returned an invalid, empty, or unfinished extraction", attempts)
+                    error.details["raw_response"] = raw
+                    raise error
                 return {"answer": answer, "raw_response": raw, "attempts": attempts}
 
-            result, reference = self.cached("reader", reader_request, summarize)
+            try:
+                result, reference = self.cached("reader", reader_request, summarize)
+            except InfrastructureError as error:
+                # Retain the already fetched page and earlier chunks when reader generation fails.
+                error.details.update(completed_cache=references, reader_chunks_completed=len(answers))
+                raise
             answers.append(result["answer"])
             references.append(reference)
         observation = {"url": url, "query": query, "excerpts": answers}
@@ -229,3 +246,47 @@ class WebTools:
                 return {"observation": {"error": "invalid_arguments", "message": "Supply an HTTP(S) URL and a nonempty query"}, "cache": []}
             return self.browse(url, query)
         return {"observation": {"error": "unknown_tool", "name": name}, "cache": []}
+
+
+def check_tools(config, directory, dry_run=False):
+    """Exercise real search and browse independently of the student's tool choices."""
+    probe = config["tool_check"]
+    if not isinstance(probe["expected_answer_contains"], str) or not probe["expected_answer_contains"].strip():
+        raise ValueError("tool_check.expected_answer_contains must be a nonempty known answer")
+    plan = {"search_queries": probe["search_queries"], "browse_url": probe["url"],
+            "browse_query": probe["query"], "expected_answer_contains": probe["expected_answer_contains"],
+            "required_environment": {name: bool(os.environ.get(name)) for name in REQUIRED_ENV}}
+    if dry_run:
+        return plan
+    identity = tool_environment()
+    directory = Path(directory)
+    # A new directory makes a smoke check issue fresh requests rather than reporting old cache hits as live success.
+    directory.mkdir(parents=True, exist_ok=False)
+    report = {"stage": "tool_check", "created_at_utc": datetime.now(timezone.utc).isoformat(),
+              "plan": plan, "reader": identity, "checks": {}, "passed": False}
+    save_json(directory / "config.json", config)
+    web = WebTools(config["tools"], directory / "tool_cache")
+    try:
+        for name, arguments in (("search", {"queries": probe["search_queries"]}),
+                                ("browse", {"url": probe["url"], "query": probe["query"]})):
+            try:
+                result = web.execute(name, arguments)
+                observation = result["observation"]
+                if name == "search":
+                    passed = isinstance(observation, list) and any(item["results"] for item in observation)
+                else:
+                    expected = probe["expected_answer_contains"].casefold()
+                    pages = [load_json(directory / ref["file"]) for ref in result["cache"]]
+                    source_matches = any(entry["kind"] == "page" and expected in entry["result"]["text"].casefold() for entry in pages)
+                    passed = (source_matches and bool(observation.get("excerpts"))
+                              and expected in "\n".join(observation["excerpts"]).casefold())
+                    result["source_contains_expected"] = source_matches
+                report["checks"][name] = {"passed": bool(passed), **result}
+            except InfrastructureError as error:
+                report["checks"][name] = {"passed": False, "error": error.details}
+            save_json(directory / "report.json", report)
+        report["passed"] = all(check["passed"] for check in report["checks"].values())
+    finally:
+        web.close()
+        save_json(directory / "report.json", report)
+    return report

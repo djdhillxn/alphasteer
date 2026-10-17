@@ -48,6 +48,12 @@
     "reader_chunk_tokens": 95000,
     "reader_overlap_tokens": 1024
   },
+  "tool_check": {
+    "search_queries": ["Ada Lovelace birth date"],
+    "url": "https://en.wikipedia.org/wiki/Ada_Lovelace",
+    "query": "What year was Ada Lovelace born?",
+    "expected_answer_contains": "1815"
+  },
   "data": {
     "name": "frames",
     "repo_id": "google/frames-benchmark",

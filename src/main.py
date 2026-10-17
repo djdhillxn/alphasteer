@@ -86,7 +86,10 @@ def prepare_run(config):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", nargs="?", default="setup", choices=("setup", "download", "inspect", "serve", "baseline", "summary", "trajectory"))
+    parser.add_argument("action", nargs="?", default="setup", choices=(
+        "setup", "download", "inspect", "serve", "baseline", "summary", "trajectory",
+        "check-tools", "serve-judge", "grade", "grade-summary",
+    ))
     parser.add_argument("--config", type=Path, help="JSON settings; resume defaults to the saved run settings")
     parser.add_argument("--show-config", action="store_true", help="Print settings without running an action")
     parser.add_argument("--experiment", help="Override the experiment name")
@@ -94,8 +97,9 @@ def main():
     parser.add_argument("--index", type=int, default=0, help="First question position to inspect")
     parser.add_argument("--count", type=int, default=1, help="Number of questions to inspect")
     parser.add_argument("--run", type=Path, help="Baseline output directory, relative to the repository or absolute")
-    parser.add_argument("--resume", action="store_true", help="Skip finished attempts; retain and retry incomplete attempts")
-    parser.add_argument("--dry-run", action="store_true", help="Show the serve command or baseline plan without network or model calls")
+    parser.add_argument("--output", type=Path, help="Separate directory for grading or a tool check")
+    parser.add_argument("--resume", action="store_true", help="Resume baseline or grading; retain completed results and earlier retries")
+    parser.add_argument("--dry-run", action="store_true", help="Show a serving, collection, grading, or tool-check plan without API calls")
     for name in ("limit", "offset", "attempts", "workers"):
         parser.add_argument("--" + name, type=int, help=f"Override baseline.{name}")
     parser.add_argument("--question-id", help="Question ID for trajectory inspection, e.g. frames:0")
@@ -105,15 +109,24 @@ def main():
     args = parser.parse_args()
 
     try:
-        if args.resume and (args.action != "baseline" or args.run is None):
-            raise ValueError("Use --resume with baseline --run DIRECTORY")
-        if args.dry_run and args.action not in ("serve", "baseline"):
-            raise ValueError("--dry-run is available for serve and baseline")
+        if args.resume and (args.action not in ("baseline", "grade") or args.run is None):
+            raise ValueError("Use --resume with baseline or grade and --run DIRECTORY")
+        if args.dry_run and args.action not in ("serve", "baseline", "serve-judge", "grade", "check-tools"):
+            raise ValueError("--dry-run is available for serving, baseline, grading, and tool checks")
         directory = ROOT / args.run.expanduser() if args.run is not None else None
-        config_path = args.config or (directory / "config.json" if args.resume else ROOT / "configs/default.json")
+        output = ROOT / args.output.expanduser() if args.output is not None else None
+        if args.action == "grade" and (directory is None or (output is None and not args.dry_run)):
+            raise ValueError("Supply grade --run BASELINE --output GRADES (output is optional for --dry-run)")
+        if args.resume and args.action == "grade" and output is None:
+            raise ValueError("Grading resume requires --output GRADES")
+        default_config = ROOT / ("configs/judge.json" if args.action in ("serve-judge", "grade") else "configs/default.json")
+        saved_config = (output if args.action == "grade" else directory) / "config.json" if args.resume else default_config
+        config_path = args.config or saved_config
         config = load_config(config_path, args.experiment, args.seed)
         for name in ("limit", "offset", "attempts", "workers"):
             if getattr(args, name) is not None:
+                if "baseline" not in config:
+                    raise ValueError(f"--{name} requires a baseline configuration")
                 config["baseline"][name] = getattr(args, name)
         if args.show_config:
             print(json.dumps(config, indent=2, ensure_ascii=False))
@@ -131,6 +144,30 @@ def main():
                 print(f"FRAMES: {len(records)} questions; source split: {manifest['split']}; revision: {manifest['revision']}")
                 for record in records[args.index:args.index + args.count]:
                     print(json.dumps(record, indent=2, ensure_ascii=False))
+        elif args.action == "check-tools":
+            from tools import check_tools
+
+            if output is None and not args.dry_run:
+                raise ValueError("Supply check-tools --output NEW_DIRECTORY")
+            result = check_tools(config, output, args.dry_run)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            if not args.dry_run and not result["passed"]:
+                parser.exit(2, "Tool check did not pass; inspect report.json before collecting more questions.\n")
+        elif args.action in ("serve-judge", "grade", "grade-summary"):
+            from grading import grade_run, grading_plan, grading_summary, serve_judge
+
+            if args.action == "serve-judge":
+                serve_judge(config, args.dry_run)
+            elif args.action == "grade":
+                result = grading_plan(config, directory) if args.dry_run else grade_run(
+                    config, directory, output, args.resume, environment_info("grading"))
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+                if not args.dry_run and (not result["grading_complete"] or not result["collection_complete"]):
+                    parser.exit(2, "Grading or collection is incomplete; inspect the summary before using failed trajectories.\n")
+            else:
+                if output is None:
+                    raise ValueError("Supply grade-summary --output GRADES")
+                print(json.dumps(grading_summary(output), indent=2, ensure_ascii=False))
         else:
             from agent import plan, run_baseline, serve, show_trajectory, summarize
 

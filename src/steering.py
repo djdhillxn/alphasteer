@@ -920,9 +920,11 @@ def serve_teacher(config, dry_run=False):
 class Teacher:
     """Client for the frozen teacher vLLM server supporting turn log-prob scoring and single-turn intervention."""
 
-    def __init__(self, config):
+    def __init__(self, config, directory=None):
         import httpx
+        from huggingface_hub import snapshot_download
         from openai import OpenAI
+        from tokenizers import Tokenizer
 
         self.config = config
         self.settings = config["teacher"]
@@ -931,6 +933,7 @@ class Teacher:
         self.http = httpx.Client(headers={"Authorization": "Bearer " + key}, timeout=self.settings["timeout_seconds"])
         self.client = OpenAI(base_url=base, api_key=key, timeout=self.settings["timeout_seconds"], max_retries=0)
         self.root_url = base[:-3]
+        self.tokenizer = None
         try:
             # Verify server vLLM version, served model alias, root repo ID, and context length on connect.
             version, _ = request_with_retries("teacher", lambda: self.http.get(self.root_url + "/version"), self.settings["retries"])
@@ -946,6 +949,22 @@ class Teacher:
                 "model": {k: match[k] for k in ("id", "root", "max_model_len")},
                 "requested_model_revision": self.settings["revision"],
             }
+            if directory is not None:
+                tokenizer_dir = Path(directory) / "teacher_tokenizer"
+                snapshot_download(
+                    repo_id=self.settings["model"],
+                    revision=self.settings["revision"],
+                    allow_patterns=[
+                        "tokenizer.json",
+                        "tokenizer_config.json",
+                        "chat_template.jinja",
+                        "config.json",
+                        "generation_config.json",
+                        "special_tokens_map.json",
+                    ],
+                    local_dir=tokenizer_dir,
+                )
+                self.tokenizer = Tokenizer.from_file(str(tokenizer_dir / "tokenizer.json"))
         except BaseException:
             self.close()
             raise
@@ -1032,7 +1051,8 @@ class Teacher:
             raise InfrastructureError("teacher", "Teacher tokenize and generation endpoints used different prompt tokens")
         if any(not math.isfinite(item["logprob"]) for item in probabilities):
             raise InfrastructureError("teacher", "Teacher server returned invalid token log-probabilities")
-        raw_text = tokenizer.decode(ids, skip_special_tokens=False) if tokenizer is not None else ""
+        active_tokenizer = tokenizer if tokenizer is not None else self.tokenizer
+        raw_text = active_tokenizer.decode(ids, skip_special_tokens=False) if active_tokenizer is not None else ""
         return {
             "request_options": {**options, **extras},
             "response": raw,
@@ -1110,6 +1130,10 @@ def steering_plan(config, grades_dir):
         "judge_endpoint": config["judge"]["base_url"],
         "teacher_model": config["teacher"]["model"],
         "judge_model": config["judge"]["model"],
+        "shared_teacher_judge_endpoint": (
+            config["teacher"]["base_url"].rstrip("/") == config["judge"]["base_url"].rstrip("/")
+            and config["teacher"]["served_model"] == config["judge"]["served_model"]
+        ),
         "required_environment": {name: bool(os.environ.get(name)) for name in REQUIRED_ENV},
     }
 
@@ -1287,18 +1311,25 @@ def steer_single_episode(
     judge,
     web,
     stop,
+    existing_record=None,
 ):
-    """Execute the full 4-step Teacher Steering + LLM Judge Validation pipeline for one failed trajectory.
+    """Execute the 4-step Teacher Steering + LLM Judge Validation pipeline for one failed trajectory.
+
+    Supports both single-pass execution (when Student, Teacher, and Judge servers are all online
+    simultaneously) and phased execution on a single GPU (where `serve-teacher` and `serve` cannot
+    occupy GPU memory at the same time):
 
     1. Score every assistant turn of the failed trajectory under the teacher model and select
        the optimal intervention turn s* using Drift-Onset Selection.
     2. Slice the clean prefix history h_{s*}, sample a single corrective turn tilde{a}_{s*}
        from the teacher, and execute its tool calls to obtain observation tilde{o}_{s*}.
+       If the student server is currently offline, checkpoint `status = "awaiting_student"`.
     3. Form the spliced trajectory state h^+ = append(h_{s*}, tilde{a}_{s*}, tilde{o}_{s*})
        and sample M independent continuations from the student policy pi_theta.
+       If the judge server is currently offline, checkpoint `status = "awaiting_judge"`.
     4. Validate each completed student continuation using the semantic LLM Judge (`Judge.evaluate`
        from `src/grading.py`) to compute the empirical rescue rate Q_rescue and determine
-       whether the candidate intervention is accepted.
+       whether the candidate intervention is accepted (`status = "completed"`).
     """
     question_id = failed_row["question_id"]
     attempt = failed_row["attempt"]
@@ -1309,154 +1340,166 @@ def steer_single_episode(
     steering_cfg = config["steering"]
 
     record_path = Path(directory) / "candidates" / f"{attempt_key(question_id, attempt)}-s{steer_retry}.json.gz"
-    record = {
-        "schema_version": 1,
-        "question_id": question_id,
-        "attempt": attempt,
-        "steer_retry": steer_retry,
-        "source_episode": failed_row,
-        "task": task,
-        "status": "running",
-        "created_at_utc": utc_now(),
-        "selection": None,
-        "teacher_intervention": None,
-        "continuations": [],
-        "validation": None,
-    }
-    save_json(record_path, record)
+    if existing_record is not None:
+        record = existing_record
+    else:
+        record = {
+            "schema_version": 1,
+            "question_id": question_id,
+            "attempt": attempt,
+            "steer_retry": steer_retry,
+            "source_episode": failed_row,
+            "task": task,
+            "status": "running",
+            "created_at_utc": utc_now(),
+            "selection": None,
+            "teacher_intervention": None,
+            "spliced_state": None,
+            "continuations": [],
+            "validation": None,
+            "seconds": 0.0,
+        }
+        save_json(record_path, record)
+
     started = time.monotonic()
+    prev_seconds = float(record.get("seconds") or 0.0)
 
     try:
-        # Step 1: Score every assistant turn of the failed trajectory under the teacher and select s*.
-        scoring = teacher.score_episode(episode, estimator=steering_cfg["estimator"])
-        selection = select_episode_steering_point(
-            episode=episode,
-            turn_divergences=scoring["turn_divergences"],
-            estimator=steering_cfg["estimator"],
-            selection_method=steering_cfg["selection_method"],
-        )
-        selection["turn_token_divergences"] = scoring["turn_token_divergences"]
-        selection["teacher_turn_logprobs"] = scoring["teacher_turn_logprobs"]
-        selection["scoring_requests"] = scoring["scoring_requests"]
-        record["selection"] = selection
-        save_json(record_path, record)
+        # --------------------------------------------------------------------
+        # Phase 1 (Steps 1 & 2): Teacher Drift-Onset Scoring & Intervention
+        # --------------------------------------------------------------------
+        if record.get("teacher_intervention") is None:
+            if teacher is None:
+                record["status"] = "pending"
+                return record
 
-        if stop.is_set():
-            record["status"] = "interrupted"
-            return record
+            # Step 1: Score every assistant turn of the failed trajectory under the teacher and select s*.
+            scoring = teacher.score_episode(episode, estimator=steering_cfg["estimator"])
+            selection = select_episode_steering_point(
+                episode=episode,
+                turn_divergences=scoring["turn_divergences"],
+                estimator=steering_cfg["estimator"],
+                selection_method=steering_cfg["selection_method"],
+            )
+            selection["turn_token_divergences"] = scoring["turn_token_divergences"]
+            selection["teacher_turn_logprobs"] = scoring["teacher_turn_logprobs"]
+            selection["scoring_requests"] = scoring["scoring_requests"]
+            record["selection"] = selection
+            save_json(record_path, record)
 
-        # Step 2: Query the teacher at the clean prefix h_{s*} to generate a single replacement turn tilde{a}_{s*}.
-        selected_turn = selection["selected_turn"]
-        prefix_messages = [dict(m) for m in selection["steering_messages"]]
-        teacher_seed = episode_seed(config["seed"], f"{question_id}:teacher_steer", attempt, selected_turn)
-        teacher_call_started = time.monotonic()
-        teacher_gen = teacher.generate_intervention(prefix_messages, teacher_seed, tokenizer=student.tokenizer)
-        if teacher_gen.get("context_exhausted"):
-            record["status"] = "teacher_context_exhausted"
-            record["teacher_intervention"] = teacher_gen
-            return record
+            if stop.is_set():
+                record["status"] = "interrupted"
+                return record
 
-        t_choice = teacher_gen["response"]["choices"][0]
-        t_message = t_choice["message"]
-        teacher_assistant_msg = {"role": "assistant", "content": t_message.get("content") or ""}
-        t_reasoning = t_message.get("reasoning", t_message.get("reasoning_content"))
-        if t_reasoning is not None:
-            teacher_assistant_msg["reasoning"] = t_reasoning
-        t_calls = t_message.get("tool_calls") or []
-        if t_calls:
-            teacher_assistant_msg["tool_calls"] = t_calls
+            # Step 2: Query the teacher at the clean prefix h_{s*} to generate a single replacement turn tilde{a}_{s*}.
+            selected_turn = selection["selected_turn"]
+            prefix_messages = [dict(m) for m in selection["steering_messages"]]
+            teacher_seed = episode_seed(config["seed"], f"{question_id}:teacher_steer", attempt, selected_turn)
+            teacher_call_started = time.monotonic()
+            tok = student.tokenizer if student is not None else teacher.tokenizer
+            teacher_gen = teacher.generate_intervention(prefix_messages, teacher_seed, tokenizer=tok)
+            if teacher_gen.get("context_exhausted"):
+                record["status"] = "teacher_context_exhausted"
+                record["teacher_intervention"] = teacher_gen
+                return record
 
-        teacher_step = {
-            "turn": selected_turn,
-            "actor": "teacher",
-            "message_count_before": len(prefix_messages),
-            "seconds": time.monotonic() - teacher_call_started,
-            "created_at_utc": utc_now(),
-            **teacher_gen,
-            "assistant_message": teacher_assistant_msg,
-            "tool_results": [],
-        }
+            t_choice = teacher_gen["response"]["choices"][0]
+            t_message = t_choice["message"]
+            teacher_assistant_msg = {"role": "assistant", "content": t_message.get("content") or ""}
+            t_reasoning = t_message.get("reasoning", t_message.get("reasoning_content"))
+            if t_reasoning is not None:
+                teacher_assistant_msg["reasoning"] = t_reasoning
+            t_calls = t_message.get("tool_calls") or []
+            if t_calls:
+                teacher_assistant_msg["tool_calls"] = t_calls
 
-        tool_calls_after_teacher = selection["prefix_tool_calls"]
-        search_queries_after_teacher = selection["prefix_search_queries"]
-        generated_tokens_after_teacher = selection["prefix_generated_tokens"] + len(t_choice["token_ids"])
-        teacher_tool_messages = []
-
-        if t_choice["finish_reason"] == "length":
-            record["teacher_intervention"] = teacher_step
-            record["status"] = "teacher_response_length_limit"
-            record["validation"] = {
-                "accepted": False,
-                "rescue_rate": 0.0,
-                "successful_continuations": 0,
-                "total_continuations": 0,
-                "reason": "teacher_response_length_limit",
+            teacher_step = {
+                "turn": selected_turn,
+                "actor": "teacher",
+                "message_count_before": len(prefix_messages),
+                "seconds": time.monotonic() - teacher_call_started,
+                "created_at_utc": utc_now(),
+                **teacher_gen,
+                "assistant_message": teacher_assistant_msg,
+                "tool_results": [],
             }
-            return record
 
-        # Execute the tool calls requested by the teacher's replacement turn tilde{a}_{s*}.
-        for call in t_calls:
-            if stop.is_set():
-                record["status"] = "interrupted"
+            tool_calls_after_teacher = selection["prefix_tool_calls"]
+            search_queries_after_teacher = selection["prefix_search_queries"]
+            generated_tokens_after_teacher = selection["prefix_generated_tokens"] + len(t_choice["token_ids"])
+            teacher_tool_messages = []
+
+            if t_choice["finish_reason"] == "length":
+                record["teacher_intervention"] = teacher_step
+                record["status"] = "teacher_response_length_limit"
+                record["validation"] = {
+                    "accepted": False,
+                    "rescue_rate": 0.0,
+                    "successful_continuations": 0,
+                    "total_continuations": 0,
+                    "reason": "teacher_response_length_limit",
+                }
                 return record
-            function = call["function"]
-            tool_started = time.monotonic()
-            if tool_calls_after_teacher >= settings["max_tool_calls"]:
-                output = {"observation": {"error": "tool_budget_exhausted"}, "cache": []}
-            else:
-                tool_calls_after_teacher += 1
-                try:
-                    arguments = (
-                        json.loads(function["arguments"])
-                        if isinstance(function["arguments"], str)
-                        else function["arguments"]
-                    )
-                except (ValueError, TypeError):
-                    output = {
-                        "observation": {"error": "invalid_arguments", "message": "Arguments must be valid JSON"},
-                        "cache": [],
-                    }
+
+            # Execute the tool calls requested by the teacher's replacement turn tilde{a}_{s*}.
+            for call in t_calls:
+                if stop.is_set():
+                    record["status"] = "interrupted"
+                    return record
+                function = call["function"]
+                tool_started = time.monotonic()
+                if tool_calls_after_teacher >= settings["max_tool_calls"]:
+                    output = {"observation": {"error": "tool_budget_exhausted"}, "cache": []}
                 else:
-                    output = web.execute(function["name"], arguments)
-            search_queries_after_teacher += output.get("search_queries", 0)
-            teacher_step["tool_results"].append({
-                "tool_call_id": call["id"],
-                "name": function["name"],
-                "seconds": time.monotonic() - tool_started,
-                **output,
-            })
-            teacher_tool_messages.append({
-                "role": "tool",
-                "tool_call_id": call["id"],
-                "content": json.dumps(output["observation"], ensure_ascii=False),
-            })
+                    tool_calls_after_teacher += 1
+                    try:
+                        arguments = (
+                            json.loads(function["arguments"])
+                            if isinstance(function["arguments"], str)
+                            else function["arguments"]
+                        )
+                    except (ValueError, TypeError):
+                        output = {
+                            "observation": {"error": "invalid_arguments", "message": "Arguments must be valid JSON"},
+                            "cache": [],
+                        }
+                    else:
+                        output = web.execute(function["name"], arguments)
+                search_queries_after_teacher += output.get("search_queries", 0)
+                teacher_step["tool_results"].append({
+                    "tool_call_id": call["id"],
+                    "name": function["name"],
+                    "seconds": time.monotonic() - tool_started,
+                    **output,
+                })
+                teacher_tool_messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps(output["observation"], ensure_ascii=False),
+                })
 
-        record["teacher_intervention"] = teacher_step
-        save_json(record_path, record)
+            record["teacher_intervention"] = teacher_step
 
-        # Build the spliced state h^+ = append(h_{s*}, tilde{a}_{s*}, tilde{o}_{s*}).
-        spliced_messages = build_teacher_steered_messages(
-            selection,
-            teacher_assistant_msg,
-            teacher_tool_messages,
-        )
-        prefix_turns = [dict(t) for t in (episode.get("turns") or [])[:selected_turn]]
-        spliced_turns = prefix_turns + [teacher_step]
-
-        # Step 3 & Step 4: Roll out M student continuations from h^+ and validate each with the LLM Judge.
-        num_continuations = steering_cfg["continuations"]
-        continuations = []
-        judge_error_seen = False
-        infra_error_seen = False
-
-        for cont_idx in range(num_continuations):
-            if stop.is_set():
-                record["status"] = "interrupted"
-                return record
+            # Build the spliced state h^+ = append(h_{s*}, tilde{a}_{s*}, tilde{o}_{s*}).
+            spliced_messages = build_teacher_steered_messages(
+                selection,
+                teacher_assistant_msg,
+                teacher_tool_messages,
+            )
+            prefix_turns = [dict(t) for t in (episode.get("turns") or [])[:selected_turn]]
+            spliced_turns = prefix_turns + [teacher_step]
+            record["spliced_state"] = {
+                "spliced_messages": spliced_messages,
+                "spliced_turns": spliced_turns,
+                "tool_calls_after_teacher": tool_calls_after_teacher,
+                "generated_tokens_after_teacher": generated_tokens_after_teacher,
+                "search_queries_after_teacher": search_queries_after_teacher,
+                "teacher_has_tool_calls": bool(t_calls),
+            }
 
             if not t_calls:
                 # If the teacher directly gave a final answer without calling tools (e.g. on a single-turn
-                # episode), evaluate that completed trajectory directly.
+                # episode), no student continuation rollout is required; transition directly to awaiting_judge.
                 t_content = teacher_assistant_msg["content"].strip()
                 if any(tag in t_content for tag in ("<tool_call>", "</tool_call>", "<tool_response>")):
                     cont_status = "unparsed_tool_call"
@@ -1467,108 +1510,159 @@ def steer_single_episode(
                 else:
                     cont_status = "empty_final_answer"
                     final_ans = None
-                cont_record = {
-                    "question_id": question_id,
-                    "attempt": attempt,
-                    "continuation": cont_idx,
-                    "task": task,
-                    "status": cont_status,
-                    "created_at_utc": utc_now(),
-                    "finished_at_utc": utc_now(),
-                    "seconds": 0.0,
-                    "final_answer": final_ans,
-                    "messages": spliced_messages,
-                    "turns": spliced_turns,
-                    "tool_calls": tool_calls_after_teacher,
-                    "generated_tokens": generated_tokens_after_teacher,
-                    "search_queries": search_queries_after_teacher,
-                    "student_continuation_turns": 0,
-                    "student_continuation_tokens": 0,
-                }
+                record["continuations"] = [
+                    {
+                        "question_id": question_id,
+                        "attempt": attempt,
+                        "continuation": cont_idx,
+                        "task": task,
+                        "status": cont_status,
+                        "created_at_utc": utc_now(),
+                        "finished_at_utc": utc_now(),
+                        "seconds": 0.0,
+                        "final_answer": final_ans,
+                        "messages": spliced_messages,
+                        "turns": spliced_turns,
+                        "tool_calls": tool_calls_after_teacher,
+                        "generated_tokens": generated_tokens_after_teacher,
+                        "search_queries": search_queries_after_teacher,
+                        "student_continuation_turns": 0,
+                        "student_continuation_tokens": 0,
+                        "grade": None,
+                    }
+                    for cont_idx in range(steering_cfg["continuations"])
+                ]
+                record["status"] = "awaiting_judge"
             else:
+                record["status"] = "awaiting_student"
+            save_json(record_path, record)
+
+        # --------------------------------------------------------------------
+        # Phase 2 (Step 3): Student Continuation Rollouts from h^+
+        # --------------------------------------------------------------------
+        if record["status"] == "awaiting_student":
+            if student is None:
+                # Student server is not currently online (e.g. single-GPU teacher pass); keep checkpointed state.
+                return record
+
+            spliced = record["spliced_state"]
+            num_continuations = steering_cfg["continuations"]
+            continuations = []
+            infra_error_seen = False
+
+            for cont_idx in range(num_continuations):
+                if stop.is_set():
+                    record["status"] = "interrupted"
+                    return record
                 cont_record = run_student_continuation(
                     config=config,
                     task=task,
                     question_id=question_id,
                     attempt=attempt,
                     continuation_idx=cont_idx,
-                    initial_messages=spliced_messages,
-                    initial_turns=spliced_turns,
-                    initial_tool_calls=tool_calls_after_teacher,
-                    initial_generated_tokens=generated_tokens_after_teacher,
-                    initial_search_queries=search_queries_after_teacher,
+                    initial_messages=spliced["spliced_messages"],
+                    initial_turns=spliced["spliced_turns"],
+                    initial_tool_calls=spliced["tool_calls_after_teacher"],
+                    initial_generated_tokens=spliced["generated_tokens_after_teacher"],
+                    initial_search_queries=spliced["search_queries_after_teacher"],
                     student=student,
                     web=web,
                     stop=stop,
                 )
-
-            # Grade the completed continuation using the exact same Judge and format rules as src/grading.py.
-            if cont_record["status"] in EXCLUDED_STATUSES:
-                infra_error_seen = True
                 cont_record["grade"] = None
-            elif cont_record["status"] == "answered":
-                grade_result = judge.evaluate(cont_record)
-                grade_result["format"] = format_assessment(cont_record)
-                if grade_result["status"] == "graded":
-                    grade_result["task_reward"] = (
-                        int(grade_result["verdict"]["correct"])
-                        + config["grading"]["format_reward_weight"] * int(grade_result["format"]["valid"])
-                    )
-                else:
-                    judge_error_seen = True
-                cont_record["grade"] = grade_result
-            else:
-                fmt = format_assessment(cont_record)
-                cont_record["grade"] = {
-                    "status": "graded",
-                    "method": "no_final_answer",
-                    "request": None,
-                    "response": None,
-                    "verdict": {
-                        "correct": False,
-                        "extracted_answer": None,
-                        "reason": "No completed final answer: " + cont_record["status"],
-                    },
-                    "format": fmt,
-                    "task_reward": config["grading"]["format_reward_weight"] * int(fmt["valid"]),
-                }
+                if cont_record["status"] in EXCLUDED_STATUSES:
+                    infra_error_seen = True
+                continuations.append(cont_record)
+                record["continuations"] = continuations
+                save_json(record_path, record)
 
-            continuations.append(cont_record)
-            record["continuations"] = continuations
+            if infra_error_seen:
+                record["status"] = "infrastructure_error"
+                return record
+
+            record["status"] = "awaiting_judge"
             save_json(record_path, record)
 
-        if infra_error_seen:
-            record["status"] = "infrastructure_error"
-            return record
-        if judge_error_seen:
-            record["status"] = "judge_error"
-            return record
+        # --------------------------------------------------------------------
+        # Phase 3 (Step 4): LLM-as-a-Judge Validation of Continuations
+        # --------------------------------------------------------------------
+        if record["status"] == "awaiting_judge":
+            if judge is None:
+                # Judge server is not currently online (e.g. single-GPU student pass); keep checkpointed state.
+                return record
 
-        # Compute empirical rescue rate Q_rescue(h_{s*}, tilde{a}_{s*}) across the M continuations.
-        successes = sum(
-            1 for c in continuations
-            if (c.get("grade") or {}).get("status") == "graded"
-            and c["grade"]["verdict"]["correct"]
-        )
-        rescue_rate = successes / len(continuations) if continuations else 0.0
-        accepted = rescue_rate >= steering_cfg["acceptance_threshold"]
+            continuations = record["continuations"]
+            judge_error_seen = False
+            for cont_record in continuations:
+                if stop.is_set():
+                    record["status"] = "interrupted"
+                    return record
+                # Skip continuations that were already graded in an earlier attempt.
+                if (cont_record.get("grade") or {}).get("status") == "graded":
+                    continue
+                if cont_record["status"] == "answered":
+                    grade_result = judge.evaluate(cont_record)
+                    grade_result["format"] = format_assessment(cont_record)
+                    if grade_result["status"] == "graded":
+                        grade_result["task_reward"] = (
+                            int(grade_result["verdict"]["correct"])
+                            + config["grading"]["format_reward_weight"] * int(grade_result["format"]["valid"])
+                        )
+                    else:
+                        judge_error_seen = True
+                    cont_record["grade"] = grade_result
+                else:
+                    fmt = format_assessment(cont_record)
+                    cont_record["grade"] = {
+                        "status": "graded",
+                        "method": "no_final_answer",
+                        "request": None,
+                        "response": None,
+                        "verdict": {
+                            "correct": False,
+                            "extracted_answer": None,
+                            "reason": "No completed final answer: " + cont_record["status"],
+                        },
+                        "format": fmt,
+                        "task_reward": config["grading"]["format_reward_weight"] * int(fmt["valid"]),
+                    }
+                save_json(record_path, record)
 
-        record["validation"] = {
-            "accepted": accepted,
-            "rescue_rate": rescue_rate,
-            "successful_continuations": successes,
-            "total_continuations": len(continuations),
-            "acceptance_threshold": steering_cfg["acceptance_threshold"],
-            "selected_turn": selected_turn,
-            "selected_turn_1based": selected_turn + 1,
-            "selected_sigma": selection["selected_sigma"],
-            "selected_d": selection["selected_d"],
-            "selected_w": selection["selected_w"],
-            "differs_from_futurebridge": selection["differs_from_futurebridge"],
-            "teacher_generated_tokens": len(t_choice["token_ids"]),
-            "teacher_tool_calls": len(t_calls),
-        }
-        record["status"] = "completed"
+            if judge_error_seen:
+                record["status"] = "judge_error"
+                return record
+
+            # Compute empirical rescue rate Q_rescue(h_{s*}, tilde{a}_{s*}) across the M continuations.
+            selection = record["selection"]
+            selected_turn = selection["selected_turn"]
+            t_step = record["teacher_intervention"]
+            t_choice = t_step["response"]["choices"][0]
+            t_calls = t_step["assistant_message"].get("tool_calls") or []
+
+            successes = sum(
+                1 for c in continuations
+                if (c.get("grade") or {}).get("status") == "graded"
+                and c["grade"]["verdict"]["correct"]
+            )
+            rescue_rate = successes / len(continuations) if continuations else 0.0
+            accepted = rescue_rate >= steering_cfg["acceptance_threshold"]
+
+            record["validation"] = {
+                "accepted": accepted,
+                "rescue_rate": rescue_rate,
+                "successful_continuations": successes,
+                "total_continuations": len(continuations),
+                "acceptance_threshold": steering_cfg["acceptance_threshold"],
+                "selected_turn": selected_turn,
+                "selected_turn_1based": selected_turn + 1,
+                "selected_sigma": selection["selected_sigma"],
+                "selected_d": selection["selected_d"],
+                "selected_w": selection["selected_w"],
+                "differs_from_futurebridge": selection["differs_from_futurebridge"],
+                "teacher_generated_tokens": len(t_choice["token_ids"]),
+                "teacher_tool_calls": len(t_calls),
+            }
+            record["status"] = "completed"
     except InfrastructureError as error:
         record["status"] = "infrastructure_error"
         record["error"] = error.details
@@ -1582,7 +1676,7 @@ def steer_single_episode(
         raise
     finally:
         record["finished_at_utc"] = utc_now()
-        record["seconds"] = time.monotonic() - started
+        record["seconds"] = prev_seconds + (time.monotonic() - started)
         save_json(record_path, record)
     return record
 
@@ -1729,8 +1823,31 @@ def _steering_summary(directory):
     return summary
 
 
+def _try_connect_service(factory):
+    """Attempt to connect a vLLM service client, returning `(client, None)` on success or `(None, error)` if offline."""
+    try:
+        return factory(), None
+    except InfrastructureError as error:
+        return None, error
+
+
 def run_steering(config, grades_dir, directory, resume, environment):
-    """Run or resume the teacher-steering and LLM-judge validation pipeline over `failed_trajectories.jsonl`."""
+    """Run or resume the teacher-steering and LLM-judge validation pipeline over `failed_trajectories.jsonl`.
+
+    Supports both:
+      - Concurrent execution when Student (`serve`) and Teacher/Judge (`serve-teacher`) servers are
+        all online simultaneously (e.g., on an 80 GB GPU or multi-GPU setup), completing all 4 stages
+        in a single command.
+      - Phased single-GPU execution when only one model fits in VRAM at a time (e.g., on a single
+        23 GiB L4 GPU):
+          Pass 1 (`serve-teacher` online): runs Teacher Drift-Onset scoring + Teacher intervention
+              + WebTools execution, saving candidates as `awaiting_student` (or `completed` if no
+              tool calls were made).
+          Pass 2 (`serve` student online, `--resume`): rolls out M student continuations from each
+              `awaiting_student` checkpoint, saving them as `awaiting_judge`.
+          Pass 3 (`serve-teacher` online, `--resume`): grades all `awaiting_judge` continuations
+              with the LLM Judge, marking them `completed` and exporting `accepted_steering.jsonl`.
+    """
     from filelock import FileLock
 
     validate_steering_config(config)
@@ -1788,25 +1905,75 @@ def run_steering(config, grades_dir, directory, resume, environment):
         student, teacher, judge, web = None, None, None, None
         stop = threading.Event()
         try:
-            jobs = []
+            # Classify each failed trajectory by what phase it currently needs.
+            all_pending = []
             for failed_row in snapshot["failed_episodes"]:
                 _, previous = latest_candidate_record(directory, failed_row["question_id"], failed_row["attempt"])
-                if previous is None or previous["status"] != "completed":
-                    jobs.append((failed_row, 0 if previous is None else previous["steer_retry"] + 1))
+                if previous is None:
+                    all_pending.append((failed_row, 0, None, "teacher"))
+                elif previous["status"] == "completed":
+                    continue
+                elif previous["status"] == "awaiting_student":
+                    all_pending.append((failed_row, previous["steer_retry"], previous, "student"))
+                elif previous["status"] in ("awaiting_judge", "judge_error"):
+                    # Reuse completed student continuations if only the judge phase remains or failed.
+                    previous["status"] = "awaiting_judge"
+                    all_pending.append((failed_row, previous["steer_retry"], previous, "judge"))
+                elif previous.get("spliced_state") and previous["status"] in ("infrastructure_error", "interrupted"):
+                    # If Phase 1 (teacher intervention) already succeeded before an interruption in student rollout,
+                    # resume from awaiting_student in a new retry record carrying the saved teacher intervention.
+                    resumed_rec = dict(previous)
+                    resumed_rec["steer_retry"] = previous["steer_retry"] + 1
+                    resumed_rec["status"] = "awaiting_student"
+                    resumed_rec["continuations"] = []
+                    resumed_rec.pop("error", None)
+                    all_pending.append((failed_row, resumed_rec["steer_retry"], resumed_rec, "student"))
+                else:
+                    all_pending.append((failed_row, previous["steer_retry"] + 1, None, "teacher"))
 
-            if jobs:
-                student = Student(config, directory)
-                teacher = Teacher(config)
-                judge = Judge(config)
-                if run["student_server"] is not None and run["student_server"] != student.server:
-                    raise ValueError("Student server identity changed")
-                if run["teacher_server"] is not None and run["teacher_server"] != teacher.identity:
-                    raise ValueError("Teacher server identity changed")
-                if run["judge_server"] is not None and run["judge_server"] != judge.identity:
-                    raise ValueError("Judge server identity changed")
-                run["student_server"] = student.server
-                run["teacher_server"] = teacher.identity
-                run["judge_server"] = judge.identity
+            if all_pending:
+                needs_teacher = any(phase == "teacher" for _, _, _, phase in all_pending)
+                needs_student = any(phase in ("teacher", "student") for _, _, _, phase in all_pending)
+                needs_judge = True
+
+                # Probe whichever servers are online so single-GPU phased execution works automatically.
+                if needs_teacher:
+                    teacher, t_err = _try_connect_service(lambda: Teacher(config, directory))
+                if needs_student:
+                    student, s_err = _try_connect_service(lambda: Student(config, directory))
+                if needs_judge:
+                    judge, j_err = _try_connect_service(lambda: Judge(config))
+
+                if teacher is not None:
+                    if run["teacher_server"] is not None and run["teacher_server"] != teacher.identity:
+                        raise ValueError("Teacher server identity changed")
+                    run["teacher_server"] = teacher.identity
+                if student is not None:
+                    if run["student_server"] is not None and run["student_server"] != student.server:
+                        raise ValueError("Student server identity changed")
+                    run["student_server"] = student.server
+                if judge is not None:
+                    if run["judge_server"] is not None and run["judge_server"] != judge.identity:
+                        raise ValueError("Judge server identity changed")
+                    run["judge_server"] = judge.identity
+
+                # Filter jobs that can make progress with the currently online server(s).
+                Runnable = []
+                for failed_row, steer_retry, existing_rec, phase in all_pending:
+                    if phase == "teacher" and teacher is not None:
+                        Runnable.append((failed_row, steer_retry, existing_rec))
+                    elif phase == "student" and student is not None:
+                        Runnable.append((failed_row, steer_retry, existing_rec))
+                    elif phase == "judge" and judge is not None:
+                        Runnable.append((failed_row, steer_retry, existing_rec))
+
+                if not Runnable:
+                    needed_phases = sorted({phase for _, _, _, phase in all_pending})
+                    raise ValueError(
+                        f"Required vLLM server(s) for pending phase(s) {needed_phases} are not reachable. "
+                        f"Start `serve-teacher` (for teacher/judge phases) or `serve` (for student continuation phase)."
+                    )
+
                 run["status"] = "running"
                 save_json(directory / "run.json", run)
 
@@ -1827,15 +1994,17 @@ def run_steering(config, grades_dir, directory, resume, environment):
                             judge,
                             web,
                             stop,
+                            existing_rec,
                         )
-                        for failed_row, steer_retry in jobs
+                        for failed_row, steer_retry, existing_rec in Runnable
                     ]
                     for future in as_completed(futures):
                         rec = future.result()
+                        sel = rec.get("selection") or {}
                         val = rec.get("validation") or {}
                         print(
                             f"{rec['question_id']} attempt {rec['attempt']}: {rec['status']} "
-                            f"(turn={val.get('selected_turn_1based')}, rescue_rate={val.get('rescue_rate')}, "
+                            f"(turn={sel.get('selected_turn_1based')}, rescue_rate={val.get('rescue_rate')}, "
                             f"accepted={val.get('accepted')})",
                             flush=True,
                         )

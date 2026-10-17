@@ -186,6 +186,11 @@ def main():
                     config, directory, output, args.resume, environment_info("steering"))
                 print(json.dumps(result, indent=2, ensure_ascii=False))
                 if not args.dry_run and not result["steering_complete"]:
+                    statuses = result.get("statuses") or {}
+                    if statuses.get("awaiting_student"):
+                        parser.exit(2, "Teacher phase complete (awaiting_student); switch to `serve` (student) and run `steer --resume`.\n")
+                    if statuses.get("awaiting_judge"):
+                        parser.exit(2, "Student continuation phase complete (awaiting_judge); switch to `serve-teacher` and run `steer --resume`.\n")
                     parser.exit(2, "Some steering candidates are incomplete; use --resume to retry them.\n")
             else:
                 if output is None:

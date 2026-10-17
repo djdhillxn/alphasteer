@@ -90,7 +90,8 @@ def serve(config, dry_run=False):
         return
     from importlib.metadata import version
 
-    if sys.platform != "linux" or version("vllm") != VLLM_VERSION:
+    # CUDA wheel metadata can append a local build suffix such as +cu129.
+    if sys.platform != "linux" or version("vllm").split("+", 1)[0] != VLLM_VERSION:
         raise ValueError("Use Linux and the pinned requirements-gpu.txt environment")
     environment = os.environ.copy()
     if environment.get("STUDENT_API_KEY"):
@@ -136,7 +137,7 @@ class Student:
         self.client = OpenAI(base_url=base, api_key=key, timeout=self.settings["timeout_seconds"], max_retries=0)
         response, _ = request_with_retries("student", lambda: self.http.get(self.root_url + "/version"), self.retries)
         self.server = {"version": response.json()["version"]}
-        if self.server["version"] != VLLM_VERSION:
+        if self.server["version"].split("+", 1)[0] != VLLM_VERSION:
             raise ValueError(f"Expected vLLM {VLLM_VERSION}; start the server using our serve command")
         models, _ = request_with_retries("student", lambda: self.client.models.list(), self.retries)
         matches = [model.model_dump(mode="json") for model in models.data if model.id == self.settings["served_model"]]

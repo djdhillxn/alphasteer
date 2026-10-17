@@ -36,6 +36,11 @@ def load_json(path):
     return json.loads(gzip.decompress(payload) if Path(path).suffix == ".gz" else payload)
 
 
+def read_jsonl(path):
+    with Path(path).open(encoding="utf-8") as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
 def json_sha256(content):
     payload = json.dumps(content, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()

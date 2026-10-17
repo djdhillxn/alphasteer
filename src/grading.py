@@ -22,11 +22,14 @@ MODEL_FAILURES = {
     "generated_token_budget_exhausted", "context_budget_exhausted", "assistant_turn_budget_exhausted",
 }
 EXCLUDED_STATUSES = {"pending", "running", "interrupted", "infrastructure_error"}
+# Order `reason` before `correct` in the JSON schema so that under `enable_thinking: False`
+# the autoregressive judge generates its explicit comparison against `reference_answers`
+# before sampling the boolean `correct` verdict token.
 JUDGE_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {"extracted_answer": {"type": ["string", "null"]},
-                   "correct": {"type": "boolean"}, "reason": {"type": "string"}},
-    "required": ["extracted_answer", "correct", "reason"],
+                   "reason": {"type": "string"}, "correct": {"type": "boolean"}},
+    "required": ["extracted_answer", "reason", "correct"],
 }
 
 

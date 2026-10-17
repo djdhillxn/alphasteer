@@ -183,23 +183,26 @@ def compute_turn_divergences_from_spans(sequence_token_divergences, assistant_tu
 # 3. Core Drift-Onset Teacher Steering Selection (Hyperparameter-Free)
 # ============================================================================
 
-def compute_drift_onset_scores(turn_divergences):
+def compute_drift_onset_scores(turn_divergences, baseline_floor=0.0):
     """Compute Turn Drift (delta_s), Prefix Trust (w_s), and Drift-Onset Score (sigma_s).
 
     Given non-negative per-turn divergences d = [d_1, d_2, ..., d_S] (with d_s >= 0):
 
     1. Turn Drift (Equation 2):
-           delta_s = max(0, d_s - d_{s-1})   with boundary condition d_0 = 0.
+           delta_s = max(0, d_s - d_{s-1})   with boundary condition d_0 = baseline_floor.
        Captures the positive upward jump in student-teacher divergence at turn s
-       (the onset of reasoning or query-formulation failure).
+       (the onset of reasoning or query-formulation failure). When `baseline_floor` is set to
+       the trajectory's minimum candidate turn divergence d_min (for |T_cand| >= 2), d_0 = d_min
+       removes the constant capacity-gap offset between student and teacher so Turn 0 is not
+       trivially favored when the student's initial turn was at its normal baseline KL level.
 
     2. Prefix Trust Weight (Equation 3):
-           w_s = 1 / (1 + sum_{k=1}^{s-1} d_k)   with w_1 = 1.
+           w_s = 1 / (1 + sum_{k=1}^{s-1} max(0, d_k - baseline_floor))   with w_1 = 1.
        Monotonically attenuates turns whose conditioning history h_s already contains
        accumulated upstream student divergence, without requiring any hyperparameter.
 
     3. Drift-Onset Score (Equation 4):
-           sigma_s = w_s * delta_s = max(0, d_s - d_{s-1}) / (1 + sum_{k=1}^{s-1} d_k).
+           sigma_s = w_s * delta_s = max(0, d_s - d_{s-1}) / (1 + sum_{k=1}^{s-1} max(0, d_k - baseline_floor)).
 
     Returns a dictionary of 1D PyTorch tensors and Python lists for full inspectability.
     """
@@ -209,17 +212,20 @@ def compute_drift_onset_scores(turn_divergences):
 
     # Enforce non-negativity d_s >= 0 so prefix trust w_s stays strictly inside (0, 1].
     d = torch.clamp_min(d, 0.0)
+    floor_val = max(0.0, float(baseline_floor))
 
-    # Prepend boundary condition d_0 = 0.0 to form [0, d_1, d_2, ..., d_{S-1}].
-    zero_prefix = torch.zeros(1, dtype=torch.float32, device=d.device)
-    d_prev = torch.cat([zero_prefix, d[:-1]], dim=0)
+    # Prepend boundary condition d_0 = floor_val to form [d_0, d_1, d_2, ..., d_{S-1}].
+    init_prefix = torch.full((1,), floor_val, dtype=torch.float32, device=d.device)
+    d_prev = torch.cat([init_prefix, d[:-1]], dim=0)
 
     # Equation (2): Turn Drift delta_s = max(0, d_s - d_{s-1}).
     delta = torch.clamp_min(d - d_prev, 0.0)
 
-    # Equation (3): Cumulative prior divergence D_{<s} = sum_{k=1}^{s-1} d_k.
+    # Equation (3): Cumulative prior excess divergence D_{<s} = sum_{k=1}^{s-1} max(0, d_k - floor_val).
     # For s = 1 (index 0), D_{<1} = 0, so w_1 = 1 / (1 + 0) = 1.0.
-    cumulative_prior_d = torch.cumsum(d_prev, dim=0)
+    zero_prefix = torch.zeros(1, dtype=torch.float32, device=d.device)
+    excess_prev = torch.cat([zero_prefix, torch.clamp_min(d[:-1] - floor_val, 0.0)], dim=0)
+    cumulative_prior_d = torch.cumsum(excess_prev, dim=0)
     w = 1.0 / (1.0 + cumulative_prior_d)
 
     # Equation (4): Drift-Onset Score sigma_s = w_s * delta_s.
@@ -231,6 +237,7 @@ def compute_drift_onset_scores(turn_divergences):
         "w_tensor": w,
         "sigma_tensor": sigma,
         "cumulative_prior_d_tensor": cumulative_prior_d,
+        "baseline_floor": floor_val,
         "d": [float(x) for x in d.tolist()],
         "delta": [float(x) for x in delta.tolist()],
         "w": [float(x) for x in w.tolist()],
@@ -274,11 +281,17 @@ def select_steering_turn(
     candidate_indices=None,
     final_turn_has_tool_calls=False,
     selection_method="drift_onset",
+    use_candidate_baseline_floor=True,
 ):
     """Select the single steering turn s* via Drift-Onset Selection (Equation 5 & Algorithm 1).
 
     Computes:
         s* = argmax_{s in T_cand} sigma_s
+
+    When |T_cand| >= 2 and `use_candidate_baseline_floor` is True (default), sets the
+    pre-trajectory reference d_0 = min_{k in T_cand} d_k so the constant capacity gap
+    between the student and teacher models does not artificially inflate Turn 0's drift
+    score over genuine mid-trajectory drift turns.
 
     Also records the raw-max baseline used by FutureBridge-OPD:
         s*_futurebridge = argmax_{s in T_cand} d_s
@@ -288,24 +301,37 @@ def select_steering_turn(
     if selection_method not in ("drift_onset", "futurebridge_max"):
         raise ValueError(f"Unsupported selection_method: {selection_method!r}")
 
-    scores = compute_drift_onset_scores(turn_divergences)
-    d_tensor = scores["d_tensor"]
-    sigma_tensor = scores["sigma_tensor"]
-    num_turns = int(d_tensor.numel())
+    d_raw = torch.clamp_min(torch.as_tensor(turn_divergences, dtype=torch.float32), 0.0)
+    if d_raw.ndim != 1 or d_raw.numel() == 0:
+        raise ValueError("turn_divergences must be a non-empty 1D sequence of per-turn divergences.")
+    num_turns = int(d_raw.numel())
 
     candidates = resolve_candidate_turn_indices(
         num_turns=num_turns,
         final_turn_has_tool_calls=final_turn_has_tool_calls,
         candidate_indices=candidate_indices,
     )
-    cand_index_tensor = torch.tensor(candidates, dtype=torch.long, device=d_tensor.device)
+    cand_index_tensor = torch.tensor(candidates, dtype=torch.long, device=d_raw.device)
+    cand_d_raw = d_raw.index_select(0, cand_index_tensor)
+
+    # When there are multiple candidate turns (|T_cand| >= 2), calibrate d_0 to the minimum
+    # divergence across T_cand (the student's empirical baseline KL floor on this episode).
+    baseline_floor = (
+        float(cand_d_raw.min().item())
+        if (use_candidate_baseline_floor and len(candidates) >= 2)
+        else 0.0
+    )
+
+    scores = compute_drift_onset_scores(turn_divergences, baseline_floor=baseline_floor)
+    d_tensor = scores["d_tensor"]
+    sigma_tensor = scores["sigma_tensor"]
 
     # Slice sigma_s and d_s onto the eligible candidate turn set T_cand.
     cand_sigma = sigma_tensor.index_select(0, cand_index_tensor)
     cand_d = d_tensor.index_select(0, cand_index_tensor)
 
     # Primary selection rule: s* = argmax_{s in T_cand} sigma_s.
-    # If all candidate sigma_s are identically 0 (e.g., all d_s == 0), fall back to argmax d_s.
+    # If all candidate sigma_s are identically 0 (e.g., all d_s == baseline_floor), fall back to argmax d_s.
     if selection_method == "futurebridge_max":
         best_cand_pos = int(torch.argmax(cand_d).item())
         selection_mode = "futurebridge_max"
@@ -345,6 +371,7 @@ def select_steering_turn(
         "selected_d": scores["d"][selected_turn],
         "selected_delta": scores["delta"][selected_turn],
         "selected_w": scores["w"][selected_turn],
+        "baseline_floor": scores["baseline_floor"],
         "futurebridge_turn": futurebridge_turn,
         "futurebridge_turn_1based": futurebridge_turn + 1,
         "futurebridge_d": scores["d"][futurebridge_turn],
@@ -856,6 +883,8 @@ def validate_steering_config(config):
         raise ValueError("Invalid teacher sampling or GPU memory settings")
     if type(teacher["top_k"]) is not int or teacher["top_k"] < -1:
         raise ValueError("teacher.top_k must be -1, 0, or positive")
+    if "system_prompt" in teacher and (not isinstance(teacher["system_prompt"], str) or not teacher["system_prompt"].strip()):
+        raise ValueError("teacher.system_prompt must be a non-empty string when provided")
     if steering["selection_method"] not in ("drift_onset", "futurebridge_max"):
         raise ValueError("steering.selection_method must be 'drift_onset' or 'futurebridge_max'")
     if steering["estimator"] not in ("k3", "abs"):
@@ -866,6 +895,9 @@ def validate_steering_config(config):
         raise ValueError("steering.workers must be a positive integer")
     if not (math.isfinite(steering["acceptance_threshold"]) and 0 < steering["acceptance_threshold"] <= 1):
         raise ValueError("steering.acceptance_threshold must be in (0, 1]")
+    if ("strip_teacher_reasoning_for_student" in steering
+            and type(steering["strip_teacher_reasoning_for_student"]) is not bool):
+        raise ValueError("steering.strip_teacher_reasoning_for_student must be a boolean")
 
 
 def teacher_server_command(config):
@@ -1394,10 +1426,14 @@ def steer_single_episode(
             # Step 2: Query the teacher at the clean prefix h_{s*} to generate a single replacement turn tilde{a}_{s*}.
             selected_turn = selection["selected_turn"]
             prefix_messages = [dict(m) for m in selection["steering_messages"]]
+            teacher_messages = [dict(m) for m in prefix_messages]
+            teacher_sys_prompt = (config["teacher"].get("system_prompt") or "").strip()
+            if teacher_sys_prompt and teacher_messages and teacher_messages[0].get("role") == "system":
+                teacher_messages[0] = {"role": "system", "content": teacher_sys_prompt}
             teacher_seed = episode_seed(config["seed"], f"{question_id}:teacher_steer", attempt, selected_turn)
             teacher_call_started = time.monotonic()
             tok = student.tokenizer if student is not None else teacher.tokenizer
-            teacher_gen = teacher.generate_intervention(prefix_messages, teacher_seed, tokenizer=tok)
+            teacher_gen = teacher.generate_intervention(teacher_messages, teacher_seed, tokenizer=tok)
             if teacher_gen.get("context_exhausted"):
                 record["status"] = "teacher_context_exhausted"
                 record["teacher_intervention"] = teacher_gen
@@ -1481,9 +1517,15 @@ def steer_single_episode(
             record["teacher_intervention"] = teacher_step
 
             # Build the spliced state h^+ = append(h_{s*}, tilde{a}_{s*}, tilde{o}_{s*}).
+            # When `strip_teacher_reasoning_for_student` is True (default), omit the teacher's raw
+            # <think> monologue from the message history handed back to the student so the student
+            # conditions cleanly on the teacher's tool call/action and retrieved observations.
+            spliced_teacher_msg = dict(teacher_assistant_msg)
+            if steering_cfg.get("strip_teacher_reasoning_for_student", True):
+                spliced_teacher_msg.pop("reasoning", None)
             spliced_messages = build_teacher_steered_messages(
                 selection,
-                teacher_assistant_msg,
+                spliced_teacher_msg,
                 teacher_tool_messages,
             )
             prefix_turns = [dict(t) for t in (episode.get("turns") or [])[:selected_turn]]
@@ -1774,13 +1816,19 @@ def _steering_summary(directory):
                 accepted_count += 1
                 t_step = record["teacher_intervention"]
                 t_choice = t_step["response"]["choices"][0]
+                t_ids = list(t_choice["token_ids"])
+                t_lps = [float(item["logprob"]) for item in t_choice["logprobs"]["content"]]
+                # In Qwen3, token ID 151668 is `</think>`. Slice post-</think> tokens so downstream
+                # steering NLL training (`ell_steer`) can supervise either the clean action/tool-call
+                # tokens (`teacher_action_token_ids`) or the full turn (`teacher_token_ids`).
+                action_start = t_ids.index(151668) + 1 if 151668 in t_ids else 0
                 accepted_rows.append({
                     **row,
                     "prompt_token_ids": t_step["response"]["prompt_token_ids"],
-                    "teacher_token_ids": t_choice["token_ids"],
-                    "teacher_token_logprobs": [
-                        float(item["logprob"]) for item in t_choice["logprobs"]["content"]
-                    ],
+                    "teacher_token_ids": t_ids,
+                    "teacher_token_logprobs": t_lps,
+                    "teacher_action_token_ids": t_ids[action_start:],
+                    "teacher_action_token_logprobs": t_lps[action_start:],
                     "teacher_assistant_message": t_step["assistant_message"],
                 })
 

@@ -1075,6 +1075,38 @@ class Teacher:
         )
         raw = response.model_dump(mode="json")
         choice = raw["choices"][0]
+        thinking_fallback_used = False
+
+        # If the teacher exhausted max_tokens_per_turn inside <think> without emitting its tool call
+        # (`finish_reason == "length"` while `enable_thinking` is True), automatically re-query at
+        # the same prefix with `enable_thinking: False` so the teacher immediately emits its tool call.
+        if choice.get("finish_reason") == "length" and template.get("enable_thinking"):
+            fallback_template = {"enable_thinking": False}
+            fb_prompt_req = {**prompt_request, "chat_template_kwargs": fallback_template}
+            fb_tok_resp, fb_tok_attempts = request_with_retries(
+                "teacher_tokenize",
+                lambda: self.http.post(self.root_url + "/tokenize", json=fb_prompt_req),
+                self.settings["retries"],
+            )
+            tokenization_attempts += fb_tok_attempts
+            fb_prompt = fb_tok_resp.json()
+            fb_context_left = self.settings["max_model_len"] - fb_prompt["count"]
+            if fb_context_left >= 1:
+                fb_options = {**options, "max_tokens": min(fb_context_left, self.settings["max_tokens_per_turn"])}
+                fb_extras = {**extras, "chat_template_kwargs": fallback_template}
+                fb_resp, fb_gen_attempts = request_with_retries(
+                    "teacher",
+                    lambda: self.client.chat.completions.create(messages=messages, **fb_options, extra_body=fb_extras),
+                    self.settings["retries"],
+                )
+                attempts += fb_gen_attempts
+                prompt = fb_prompt
+                options = fb_options
+                extras = fb_extras
+                raw = fb_resp.model_dump(mode="json")
+                choice = raw["choices"][0]
+                thinking_fallback_used = True
+
         ids = choice.get("token_ids")
         probabilities = (choice.get("logprobs") or {}).get("content")
         if not ids or not probabilities or len(ids) != len(probabilities):
@@ -1091,6 +1123,7 @@ class Teacher:
             "raw_assistant_text": raw_text,
             "tokenization_attempts": tokenization_attempts,
             "generation_attempts": attempts,
+            "thinking_fallback_used": thinking_fallback_used,
         }
 
 

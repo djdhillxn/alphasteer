@@ -2,8 +2,8 @@
   "experiment": "frames_baseline",
   "seed": 42,
   "models": {
-    "student": "Qwen/Qwen3-1.7B",
-    "student_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+    "student": "Qwen/Qwen3-4B",
+    "student_revision": "1cfa9a7208912126459214e8b04321603b3df60c",
     "teacher": "Qwen/Qwen3-8B",
     "teacher_revision": "b968826d9c46dd6066d109eabc6255188de91218",
     "target_teacher": "Qwen/Qwen3-32B",
@@ -15,7 +15,7 @@
   },
   "inference": {
     "base_url": "http://127.0.0.1:8000/v1",
-    "served_model": "qwen3-1.7b",
+    "served_model": "qwen3-4b",
     "tensor_parallel_size": 1,
     "dtype": "bfloat16",
     "max_model_len": 32768,

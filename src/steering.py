@@ -1076,11 +1076,18 @@ class Teacher:
         raw = response.model_dump(mode="json")
         choice = raw["choices"][0]
         thinking_fallback_used = False
+        fallback_reasoning = None
 
         # If the teacher exhausted max_tokens_per_turn inside <think> without emitting its tool call
         # (`finish_reason == "length"` while `enable_thinking` is True), automatically re-query at
-        # the same prefix with `enable_thinking: False` so the teacher immediately emits its tool call.
+        # the same prefix with `enable_thinking: False` so the teacher immediately emits its tool call,
+        # while preserving the clean opening problem-decomposition paragraphs from the initial <think>.
         if choice.get("finish_reason") == "length" and template.get("enable_thinking"):
+            initial_msg = choice.get("message") or {}
+            initial_reasoning = (initial_msg.get("reasoning") or initial_msg.get("reasoning_content") or "").strip()
+            if initial_reasoning:
+                paragraphs = [p.strip() for p in initial_reasoning.split("\n\n") if p.strip()]
+                fallback_reasoning = "\n\n".join(paragraphs[:2])[:1200].strip()
             fallback_template = {"enable_thinking": False}
             fb_prompt_req = {**prompt_request, "chat_template_kwargs": fallback_template}
             fb_tok_resp, fb_tok_attempts = request_with_retries(
@@ -1124,6 +1131,7 @@ class Teacher:
             "tokenization_attempts": tokenization_attempts,
             "generation_attempts": attempts,
             "thinking_fallback_used": thinking_fallback_used,
+            "fallback_reasoning": fallback_reasoning,
         }
 
 
@@ -1476,6 +1484,8 @@ def steer_single_episode(
             t_message = t_choice["message"]
             teacher_assistant_msg = {"role": "assistant", "content": t_message.get("content") or ""}
             t_reasoning = t_message.get("reasoning", t_message.get("reasoning_content"))
+            if not t_reasoning and teacher_gen.get("fallback_reasoning"):
+                t_reasoning = teacher_gen["fallback_reasoning"]
             if t_reasoning is not None:
                 teacher_assistant_msg["reasoning"] = t_reasoning
             t_calls = t_message.get("tool_calls") or []
@@ -1550,11 +1560,11 @@ def steer_single_episode(
             record["teacher_intervention"] = teacher_step
 
             # Build the spliced state h^+ = append(h_{s*}, tilde{a}_{s*}, tilde{o}_{s*}).
-            # When `strip_teacher_reasoning_for_student` is True (default), omit the teacher's raw
-            # <think> monologue from the message history handed back to the student so the student
-            # conditions cleanly on the teacher's tool call/action and retrieved observations.
+            # By default (`strip_teacher_reasoning_for_student == False`), preserve the teacher's
+            # <think> decomposition trace in `spliced_messages` so the student can see how the
+            # teacher decomposed the multi-hop problem and continue the search chain.
             spliced_teacher_msg = dict(teacher_assistant_msg)
-            if steering_cfg.get("strip_teacher_reasoning_for_student", True):
+            if steering_cfg.get("strip_teacher_reasoning_for_student", False):
                 spliced_teacher_msg.pop("reasoning", None)
             spliced_messages = build_teacher_steered_messages(
                 selection,

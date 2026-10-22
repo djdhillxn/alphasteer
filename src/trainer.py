@@ -63,6 +63,21 @@ def steering_nll(logprob, weights, denominator):
     return -(logprob * weights).sum() / max(float(denominator), 1)
 
 
+def batch_normalizers(records, samples):
+    """Normalize by target counts before applying trust or rescue weights.
+
+    Prefix trust scales the KD objective; it must not also scale its denominator.
+    Dividing by trusted token mass would cancel trust for a one-turn batch. Keep
+    these full-batch counts unchanged across verl's gradient microbatches.
+    """
+    return {
+        "steering_nll": sum(r["kind"] == "teacher" for r in records),
+        "reverse_kl_pg": sum(s["loss_mask"].sum().item() for r, s in zip(records, samples)
+                             if r["kind"] == "student" and r["teacher_logprobs"] is not None),
+        "grpo": sum(s["rl_mask"].sum().item() for s in samples),
+    }
+
+
 def verl_loss(config, actor_config, model_output, data, dp_group=None):
     """Use verl's PPO surrogate; our boundary adds masks and steering NLL only.
 
@@ -191,9 +206,7 @@ def run_training(config, directory, output, resume_from=None):
             for batch_index in range(first_batch, steps_per_epoch):
                 selected = [records[i] for i in order[batch_index * batch_size:(batch_index + 1) * batch_size]]
                 samples = [record_tensors(r, config, group_advantages) for r in selected]
-                norms = {"steering_nll": sum(r["kind"] == "teacher" for r in selected),
-                         "reverse_kl_pg": sum(s["kd_weight"].sum().item() for s in samples),
-                         "grpo": sum(s["rl_mask"].sum().item() for s in samples)}
+                norms = batch_normalizers(selected, samples)
                 batch = tu.get_tensordict(collate(samples), {"temperature": 1.0, "pad_mode": "no_padding",
                     "global_batch_size": len(selected), "objective_normalizers": norms,
                     "global_token_num": NonTensorData([len(s["input_ids"]) for s in samples]), "update_lr_scheduler": True})

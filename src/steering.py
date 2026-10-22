@@ -1470,6 +1470,13 @@ def run_student_continuation(
     }
     started = time.monotonic()
     start_turn_idx = len(record["turns"])
+    # When retaining the intervention, require its nonempty reasoning in the
+    # actual student prompt, not just the saved message dictionary. Empty teacher
+    # traces remain empty; this verifies delivery without inventing reasoning.
+    required_reasoning = None
+    if initial_turns and not config["steering"].get("strip_teacher_reasoning_for_student", True):
+        teacher_message = initial_turns[-1].get("assistant_message") or {}
+        required_reasoning = teacher_message.get("reasoning") or teacher_message.get("reasoning_content")
     try:
         for turn in range(start_turn_idx, settings["max_assistant_turns"]):
             if stop.is_set():
@@ -1488,7 +1495,7 @@ def run_student_continuation(
             before = len(record["messages"])
             call_started = time.monotonic()
             seed = episode_seed(config["seed"], f"{question_id}:steer:c{continuation_idx}", attempt, turn)
-            result = student.generate(record["messages"], seed, remaining, final_turn)
+            result = student.generate(record["messages"], seed, remaining, final_turn, required_reasoning=required_reasoning)
             if result.get("context_exhausted"):
                 record["status"] = "context_budget_exhausted"
                 record["next_prompt_token_count"] = result["prompt_token_count"]

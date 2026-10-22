@@ -87,7 +87,7 @@ def reasoning_info(step, passed_message=None):
         "requested": (step.get("request_options") or {}).get("chat_template_kwargs", {}).get("enable_thinking"),
         "has_reasoning": bool(text.strip()), "reasoning_characters": len(text.strip()),
         "tokens_through_think_end": ids.index(151668) + 1 if 151668 in ids else None,
-        "passed_to_student": bool((passed_message or {}).get("reasoning") or (passed_message or {}).get("reasoning_content")),
+        "passed_to_student": bool(((passed_message or {}).get("reasoning") or (passed_message or {}).get("reasoning_content") or "").strip()),
         "fallback_used": bool(step.get("thinking_fallback_used")),
         "generated_tokens": len(ids),
     }

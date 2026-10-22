@@ -164,7 +164,7 @@ class Student:
         self.client.close()
         self.http.close()
 
-    def generate(self, messages, seed, remaining_tokens, final_turn):
+    def generate(self, messages, seed, remaining_tokens, final_turn, required_reasoning=None):
         template = {"enable_thinking": self.settings["enable_thinking"]}
         prompt_request = {"model": self.settings["served_model"], "messages": messages,
                           "tools": TOOL_SCHEMAS, "chat_template_kwargs": template, "add_generation_prompt": True}
@@ -174,6 +174,11 @@ class Student:
         prompt = response.json()
         if prompt["max_model_len"] != self.settings["max_model_len"]:
             raise InfrastructureError("student", "Server context limit differs from configuration")
+        # A retained reasoning field is insufficient if a server's chat template
+        # drops it. Check the exact tokenized input before spending a generation
+        # call; the response below also verifies these are the generation tokens.
+        if required_reasoning and required_reasoning.strip() not in self.tokenizer.decode(prompt["tokens"], skip_special_tokens=False):
+            raise InfrastructureError("student_tokenize", "Retained teacher reasoning is missing from the rendered student prompt")
         context_left = self.settings["max_model_len"] - prompt["count"]
         if context_left < 1:
             return {"context_exhausted": True, "prompt_token_count": prompt["count"],

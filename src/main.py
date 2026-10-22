@@ -89,7 +89,7 @@ def main():
     parser.add_argument("action", nargs="?", default="setup", choices=(
         "setup", "download", "inspect", "serve", "baseline", "summary", "trajectory",
         "check-tools", "serve-judge", "grade", "grade-summary",
-        "serve-teacher", "steer", "steer-summary",
+        "serve-teacher", "steer", "steer-summary", "explore",
     ))
     parser.add_argument("--config", type=Path, help="JSON settings; resume defaults to the saved run settings")
     parser.add_argument("--show-config", action="store_true", help="Print settings without running an action")
@@ -107,6 +107,8 @@ def main():
     parser.add_argument("--attempt", type=int, default=0, help="Attempt index for trajectory inspection")
     parser.add_argument("--chatml", action="store_true", help="Print the exact prompt + generated text of one saved turn")
     parser.add_argument("--turn", type=int, default=-1, help="Assistant turn to show as ChatML; default is the last turn")
+    parser.add_argument("--runs-dir", type=Path, default=ROOT / "runs", help="Experiment folders for the local explorer")
+    parser.add_argument("--port", type=int, default=8765, help="Local explorer port (default: 8765)")
     args = parser.parse_args()
 
     try:
@@ -114,6 +116,11 @@ def main():
             raise ValueError("Use --resume with baseline, grade, or steer and --run DIRECTORY")
         if args.dry_run and args.action not in ("serve", "baseline", "serve-judge", "grade", "check-tools", "serve-teacher", "steer"):
             raise ValueError("--dry-run is available for serving, baseline, grading, steering, and tool checks")
+        if args.action == "explore":
+            from explorer import serve_explorer
+
+            serve_explorer(args.runs_dir, args.port)
+            return
         directory = ROOT / args.run.expanduser() if args.run is not None else None
         output = ROOT / args.output.expanduser() if args.output is not None else None
         if args.action == "grade" and (directory is None or (output is None and not args.dry_run)):

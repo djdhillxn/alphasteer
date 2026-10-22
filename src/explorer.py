@@ -1,0 +1,426 @@
+"""Read-only local explorer for baseline, grading, and teacher-steering artifacts.
+
+This module deliberately imports no model or API clients. The browser sees saved
+measurements, never a fresh rollout or a recomputed steering decision. Run links
+come from run.json, so several steering experiments can share the same baseline.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+from data import load_json, read_jsonl
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = Path(__file__).resolve().parent
+
+
+def contained(root, path):
+    """Confine both artifact references and symlinks to the chosen runs folder."""
+    path = Path(path).resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("Artifact reference leaves the runs directory")
+    return path
+
+
+def optional_json(path):
+    return load_json(path) if path.is_file() else {}
+
+
+def rows(path):
+    return read_jsonl(path) if path.is_file() else []
+
+
+def attempt_key(question_id, attempt):
+    # Match the collector's filename contract without importing its API clients.
+    readable = re.sub(r"[^A-Za-z0-9_-]", "_", question_id)
+    return f"{readable}-{hashlib.sha256(question_id.encode()).hexdigest()[:8]}-a{attempt}"
+
+
+def record_paths(root, directory, folder, key, marker):
+    paths = [contained(root, p) for p in (directory / folder).glob(f"{key}-{marker}*.json.gz")]
+    return sorted(paths, key=lambda p: int(p.name.rsplit(f"-{marker}", 1)[1].split(".")[0]))
+
+
+def run_chain(root, name):
+    """Follow explicit relative provenance, preserving distinct steering variants."""
+    directory = contained(root, root / name)
+    run = load_json(directory / "run.json")
+    chain = {"baseline": None, "grading": None, "steering": None}
+    stage = run.get("stage")
+    if stage == "steering":
+        chain[stage] = directory
+        directory = contained(root, directory / run["grades_directory"])
+        run = load_json(directory / "run.json")
+        stage = run.get("stage")
+    if stage == "grading":
+        chain[stage] = directory
+        directory = contained(root, directory / run["source_run"])
+        run = load_json(directory / "run.json")
+        stage = run.get("stage")
+    if stage != "baseline":
+        raise ValueError("Expected a baseline, grading, or steering run.json")
+    chain[stage] = directory
+    return chain
+
+
+def catalog(root):
+    """List terminal experiment stages; parent runs appear through their child."""
+    experiments, warnings, parents = [], [], set()
+    for path in sorted(root.glob("*/run.json")):
+        try:
+            chain = run_chain(root, path.parent.name)
+            config = optional_json(chain["baseline"] / "config.json")
+            run = load_json(path)
+            experiments.append({
+                "id": path.parent.name,
+                "stage": run["stage"],
+                "dataset": config.get("data", {}).get("name", "unknown"),
+                "student": config.get("models", {}).get("student", "unknown"),
+                "created_at": run.get("created_at_utc", ""),
+            })
+            parents.update(p.name for p in chain.values() if p and p != path.parent)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            warnings.append(f"{path.parent.name}: {error}")
+    experiments = [e for e in experiments if e["id"] not in parents]
+    experiments.sort(key=lambda e: (e["created_at"], e["id"]), reverse=True)
+    return {"runs": experiments, "warnings": warnings}
+
+
+def experiment(root, name):
+    chain = run_chain(root, name)
+    baseline = chain["baseline"]
+    run = load_json(baseline / "run.json")
+    tasks = {row["id"]: row for row in rows(baseline / "inputs.jsonl")}
+    grades = {(r["question_id"], r["attempt"]): r for r in rows(chain["grading"] / "index.jsonl")} if chain["grading"] else {}
+    candidates = {(r["question_id"], r["attempt"]): r for r in rows(chain["steering"] / "candidates.jsonl")} if chain["steering"] else {}
+    questions = []
+    for question_id in run.get("question_ids", tasks):
+        for attempt in range(run.get("attempts", 1)):
+            key = (question_id, attempt)
+            grade, candidate = grades.get(key, {}), candidates.get(key, {})
+            correct, accepted = grade.get("correct"), candidate.get("accepted")
+            if correct is True:
+                outcome = "baseline_pass"
+            elif accepted is True:
+                outcome = "accepted"
+            elif candidate.get("status") == "completed" and accepted is False:
+                outcome = "rejected"
+            elif candidate:
+                outcome = "pending"
+            elif correct is False:
+                outcome = "baseline_fail"
+            else:
+                outcome = "ungraded"
+            questions.append({
+                "id": question_id, "attempt": attempt,
+                "question": tasks.get(question_id, {}).get("question", question_id),
+                "outcome": outcome, "correct": correct,
+                "selected_turn": candidate.get("selected_turn_1based"),
+                "rescue_rate": candidate.get("rescue_rate"),
+                "successful_continuations": candidate.get("successful_continuations"),
+                "total_continuations": candidate.get("total_continuations"),
+                "differs_from_futurebridge": candidate.get("differs_from_futurebridge", False),
+                "status": candidate.get("status", grade.get("status", "ungraded")),
+            })
+    return {
+        "id": name, "questions": questions,
+        "counts": dict(Counter(q["outcome"] for q in questions)),
+        "paths": {stage: p.relative_to(root).as_posix() if p else None for stage, p in chain.items()},
+        "summaries": {stage: optional_json(p / "summary.json") for stage, p in chain.items() if p},
+        "configs": {stage: optional_json(p / "config.json") for stage, p in chain.items() if p},
+    }
+
+
+def artifacts(root, name, question_id, attempt, retry=None):
+    """Load the exact baseline referenced by a candidate or grading snapshot.
+
+    A newer baseline retry must not silently replace the trajectory that was
+    actually scored. Candidate retries remain selectable rather than overwritten.
+    """
+    chain = run_chain(root, name)
+    baseline, grading, steering = (chain[k] for k in ("baseline", "grading", "steering"))
+    run = load_json(baseline / "run.json")
+    if question_id not in run.get("question_ids", []) or attempt not in range(run.get("attempts", 1)):
+        raise ValueError("Question or attempt is not part of this experiment")
+    key = attempt_key(question_id, attempt)
+    candidate_paths = record_paths(root, steering, "candidates", key, "s") if steering else []
+    candidate_path = None
+    if candidate_paths:
+        candidate_path = candidate_paths[-1]
+        if retry is not None:
+            candidate_path = next((p for p in candidate_paths if p.name.endswith(f"-s{retry}.json.gz")), None)
+            if candidate_path is None:
+                raise ValueError("Steering retry does not exist")
+    candidate = load_json(candidate_path) if candidate_path else None
+    grade_row = next((r for r in rows(grading / "index.jsonl") if r["question_id"] == question_id and r["attempt"] == attempt), {}) if grading else {}
+    source = (candidate or {}).get("source_episode") or grade_row
+    episode_path, grade_path = None, None
+    if grading and source.get("episode_file"):
+        episode_path = contained(root, grading / source["episode_file"])
+    else:
+        paths = record_paths(root, baseline, "episodes", key, "r")
+        if paths:
+            episode_path = paths[-1]
+    if grading and source.get("grade_file"):
+        grade_path = contained(root, grading / source["grade_file"])
+    episode = load_json(episode_path) if episode_path else None
+    grade = load_json(grade_path) if grade_path else None
+    warnings = []
+    for path, expected in [(episode_path, source.get("episode_sha256")), (grade_path, source.get("grade_sha256"))]:
+        if path and expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            warnings.append(f"Checksum mismatch: {path.relative_to(root)}")
+    return {
+        "chain": chain, "episode": episode, "grade": grade, "candidate": candidate,
+        "files": {"baseline": episode_path, "grade": grade_path, "candidate": candidate_path},
+        "retries": [int(p.name.rsplit("-s", 1)[1].split(".")[0]) for p in candidate_paths],
+        "warnings": warnings,
+    }
+
+
+def choice(turn):
+    return ((turn.get("response") or {}).get("choices") or [{}])[0]
+
+
+def display_turn(turn):
+    """Keep readable text and observations; large token arrays load on demand."""
+    selected = choice(turn)
+    message = turn.get("assistant_message") or selected.get("message") or {}
+    prompt = (turn.get("response") or {}).get("prompt_text") or ""
+    header = "<|im_start|>assistant\n"
+    header_index = prompt.rfind(header)
+    return {
+        "turn": turn.get("turn", 0), "actor": turn.get("actor", "student"),
+        "content": message.get("content") or "",
+        "reasoning": message.get("reasoning") or message.get("reasoning_content") or turn.get("fallback_reasoning") or "",
+        "tool_calls": message.get("tool_calls") or [], "tool_results": turn.get("tool_results") or [],
+        "raw_text": turn.get("raw_assistant_text") or "",
+        "generation_prefix": prompt[header_index:] if header_index >= 0 else "",
+        "finish_reason": selected.get("finish_reason"), "seconds": turn.get("seconds"),
+        "model": (turn.get("response") or {}).get("model"),
+        "tokens": len(selected.get("token_ids") or []),
+        "thinking_fallback_used": turn.get("thinking_fallback_used", False),
+    }
+
+
+def transcript_turns(turns, messages):
+    """Interleave exact assistant generations with the observations they received.
+
+    A raw assistant generation ends at its message boundary, before any tool
+    executes. Tool replies live in messages, and their actual ChatML serialization
+    is saved in the following request's prompt_text. Use that exact substring
+    when it exists, rather than pretending tool output was model-generated.
+    If a run stopped before the next request, retain the saved message content
+    and explicitly label that it has no recorded ChatML wrapper.
+    """
+    displayed = []
+    for index, turn in enumerate(turns):
+        item = display_turn(turn)
+        following = []
+        next_turn = turns[index + 1] if index + 1 < len(turns) else None
+        next_prompt = ((next_turn or {}).get("response") or {}).get("prompt_text") or ""
+        start = turn.get("message_count_before", len(messages)) + 1
+        end = next_turn.get("message_count_before", len(messages)) if next_turn else len(messages)
+        pending = messages[start:end]
+        tool_names = {call.get("id"): call.get("function", {}).get("name", "tool") for call in item["tool_calls"]}
+        while pending:
+            first, *rest = pending
+            group = [first]
+            role = first.get("role", "unknown")
+            if role == "tool":
+                while rest and rest[0].get("role") == "tool":
+                    group.append(rest.pop(0))
+                expected = "<|im_start|>user" + "".join(
+                    "\n<tool_response>\n" + m.get("content", "") + "\n</tool_response>" for m in group
+                ) + "<|im_end|>\n"
+            else:
+                expected = "<|im_start|>" + role + "\n" + first.get("content", "") + "<|im_end|>\n"
+            offset = next_prompt.find(expected)
+            if offset >= 0:
+                following.append({
+                    "role": role, "raw_text": next_prompt[offset:offset + len(expected)],
+                    "source": "saved_prompt", "message_count": len(group),
+                    "names": [tool_names.get(m.get("tool_call_id"), "tool") for m in group] if role == "tool" else [],
+                })
+            else:
+                for message in group:
+                    following.append({
+                        "role": role, "raw_text": message.get("content", ""),
+                        "source": "saved_message", "message_count": 1,
+                        "names": [tool_names.get(message.get("tool_call_id"), "tool")] if role == "tool" else [],
+                    })
+            pending = rest
+        item["following_messages"] = following
+        displayed.append(item)
+    return displayed
+
+
+def trajectory(root, name, question_id, attempt, retry=None):
+    loaded = artifacts(root, name, question_id, attempt, retry)
+    episode, candidate = loaded["episode"], loaded["candidate"]
+    candidate = candidate or {}
+    selection = candidate.get("selection") or {}
+    # Never send scoring requests, repeated prefixes, or token arrays with every
+    # page load. Downloads retain the complete original JSON without projection.
+    selection = {k: v for k, v in selection.items() if k not in {
+        "turn_token_divergences", "teacher_turn_logprobs", "scoring_requests",
+        "replaced_student_turn", "prompt_token_ids", "steering_messages", "prompt_text",
+    }}
+    spliced = candidate.get("spliced_state") or {}
+    message_index = selection.get("message_count_before", 0)
+    spliced_messages = spliced.get("spliced_messages") or []
+    passed_teacher = spliced_messages[message_index] if message_index < len(spliced_messages) else None
+    # The teacher's tool observations are serialized in each continuation's
+    # first student request. Attach them to the replacement, not the original
+    # student action that was discarded at the intervention boundary.
+    teacher_display = None
+    if candidate.get("teacher_intervention"):
+        teacher_display = transcript_turns([candidate["teacher_intervention"]], spliced_messages)[0]
+    continuations = []
+    for c in candidate.get("continuations") or []:
+        # Saved continuations include the entire shared prefix and teacher turn.
+        # Display only newly generated student turns after that exact boundary.
+        boundary = len(spliced.get("spliced_turns") or [])
+        if not boundary and selection:
+            boundary = selection["selected_turn"] + 1
+        displayed = transcript_turns(c.get("turns") or [], c.get("messages") or [])
+        if teacher_display and boundary and len(displayed) >= boundary:
+            teacher_display = displayed[boundary - 1]
+        continuations.append({
+            "index": c.get("continuation", len(continuations)), "status": c.get("status"),
+            "final_answer": c.get("final_answer"), "grade": c.get("grade"),
+            "student_turns": c.get("student_continuation_turns"),
+            "student_tokens": c.get("student_continuation_tokens"),
+            "turns": displayed[boundary:],
+        })
+    return {
+        "question_id": question_id, "attempt": attempt,
+        "task": (episode or {}).get("task") or candidate.get("task"),
+        "baseline": {k: episode.get(k) for k in ["status", "retry", "final_answer", "generated_tokens", "tool_calls", "seconds"]} if episode else None,
+        "original_turns": transcript_turns((episode or {}).get("turns", []), (episode or {}).get("messages", [])),
+        "initial_messages": [m for m in (episode or {}).get("messages", []) if m.get("role") in ("system", "user")],
+        "initial_prompt": ((episode or {}).get("turns") or [{}])[0].get("response", {}).get("prompt_text"),
+        "grade": loaded["grade"], "selection": selection or None,
+        "teacher": teacher_display,
+        "passed_teacher_message": passed_teacher,
+        "teacher_prompt": (candidate.get("teacher_intervention") or {}).get("response", {}).get("prompt_text"),
+        "continuations": continuations, "validation": candidate.get("validation"),
+        "candidate_status": candidate.get("status"), "steer_retry": candidate.get("steer_retry"),
+        "retries": loaded["retries"], "warnings": loaded["warnings"],
+        "files": {kind: p.relative_to(root).as_posix() if p else None for kind, p in loaded["files"].items()},
+    }
+
+
+def token_data(loaded, turn_index):
+    episode, candidate = loaded["episode"] or {}, loaded["candidate"] or {}
+    turns = episode.get("turns") or []
+    if turn_index not in range(len(turns)):
+        raise ValueError("Turn does not exist")
+    selected = choice(turns[turn_index])
+    logprobs = (selected.get("logprobs") or {}).get("content") or []
+    selection = candidate.get("selection") or {}
+    divergences = selection.get("turn_token_divergences") or []
+    teacher = selection.get("teacher_turn_logprobs") or []
+    div = divergences[turn_index] if turn_index < len(divergences) else []
+    teacher_lp = teacher[turn_index] if turn_index < len(teacher) else []
+    ids = selected.get("token_ids") or []
+    if div and len(logprobs) != len(div):
+        raise ValueError("Saved token text and divergence arrays are not aligned")
+    return {"turn": turn_index, "tokens": [
+        {"text": p.get("token", ""), "student_logprob": p.get("logprob"),
+         "teacher_logprob": teacher_lp[i] if i < len(teacher_lp) else None,
+         "divergence": div[i] if i < len(div) else None,
+         "id": ids[i] if i < len(ids) else None}
+        for i, p in enumerate(logprobs)
+    ]}
+
+
+def serve_explorer(runs_directory=None, port=8765):
+    root = Path(runs_directory or ROOT / "runs").expanduser().resolve()
+    if not root.is_dir():
+        raise ValueError(f"Runs directory does not exist: {root}")
+
+    class Handler(BaseHTTPRequestHandler):
+        def reply(self, payload, content_type="application/json; charset=utf-8", status=200, filename=None):
+            if not isinstance(payload, bytes):
+                payload = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if filename:
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            # Only these two static assets and explicit JSON projections are
+            # served. This is not a directory server for the research checkout.
+            try:
+                url = urlsplit(self.path)
+                if url.path in ("/", "/explorer.js"):
+                    filename = "explorer.html" if url.path == "/" else "explorer.js"
+                    mime = "text/html" if filename.endswith("html") else "text/javascript"
+                    self.reply((ASSETS / filename).read_bytes(), mime + "; charset=utf-8")
+                    return
+                if url.path == "/api/runs":
+                    self.reply(catalog(root))
+                    return
+                if url.path not in ("/api/experiment", "/api/trajectory", "/api/tokens", "/api/artifact"):
+                    self.reply({"error": "Not found"}, status=404)
+                    return
+                params = {k: v[0] for k, v in parse_qs(url.query).items()}
+                name = params["run"]
+                if url.path == "/api/experiment":
+                    self.reply(experiment(root, name))
+                    return
+                qid, attempt = params["question"], int(params.get("attempt", 0))
+                retry = int(params["retry"]) if "retry" in params else None
+                if url.path == "/api/trajectory":
+                    self.reply(trajectory(root, name, qid, attempt, retry))
+                    return
+                loaded = artifacts(root, name, qid, attempt, retry)
+                if url.path == "/api/tokens":
+                    self.reply(token_data(loaded, int(params["turn"])))
+                else:
+                    kind = params["kind"]
+                    if kind not in ("baseline", "grade", "candidate") or loaded[kind if kind != "baseline" else "episode"] is None:
+                        raise ValueError("Artifact is not available")
+                    record = loaded["episode" if kind == "baseline" else kind]
+                    self.reply(record, filename=f"{attempt_key(qid, attempt)}-{kind}.json")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except FileNotFoundError as error:
+                self.reply({"error": f"Missing artifact: {error.filename}. Copy the linked baseline, grading, and steering folders together."}, status=404)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                self.reply({"error": str(error)}, status=400)
+
+        def log_message(self, format, *args):
+            # The explorer can make many requests while switching trajectories.
+            # Keep ordinary use quiet; errors remain visible in the browser.
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"Trajectory explorer: http://127.0.0.1:{server.server_port}", flush=True)
+    print(f"Reading {root}\nPress Ctrl+C to stop. No model servers or API keys needed.", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runs-dir", type=Path, default=ROOT / "runs")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    serve_explorer(args.runs_dir, args.port)

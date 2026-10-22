@@ -6,15 +6,18 @@ come from run.json, so several steering experiments can share the same baseline.
 """
 
 import argparse
+import ast
 import hashlib
+import io
 import json
 import re
+import zipfile
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from data import load_json, read_jsonl
+from data import file_sha256, json_sha256, load_json, read_jsonl, reasoning_info
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,6 +78,8 @@ def catalog(root):
     experiments, warnings, parents = [], [], set()
     for path in sorted(root.glob("*/run.json")):
         try:
+            if load_json(path).get("stage") not in ("baseline", "grading", "steering"):
+                continue
             chain = run_chain(root, path.parent.name)
             config = optional_json(chain["baseline"] / "config.json")
             run = load_json(path)
@@ -91,6 +96,145 @@ def catalog(root):
     experiments = [e for e in experiments if e["id"] not in parents]
     experiments.sort(key=lambda e: (e["created_at"], e["id"]), reverse=True)
     return {"runs": experiments, "warnings": warnings}
+
+
+def experiment_metadata(root, chain):
+    """Describe saved collection behavior, including legacy unknowns and code state.
+
+    Missing ablation choices in old configs are inferred only from their archived
+    implementation/measurements, never from the currently edited source tree.
+    Actual nonempty reasoning is audited separately from enable_thinking.
+    """
+    stages = {}
+    for stage, directory in chain.items():
+        if not directory:
+            continue
+        run, config = load_json(directory / "run.json"), optional_json(directory / "config.json")
+        environment = optional_json(directory / "environment.json")
+        stages[stage] = {"experiment": config.get("experiment"), "git": environment.get("git") or run.get("git"),
+                         "source_sha256": run.get("source_sha256", {}), "code_hash": json_sha256(run.get("source_sha256", {})),
+                         "has_full_code_archive": (directory / "provenance.json").is_file()}
+    directory = chain["steering"]
+    if directory is None:
+        return {"stages": stages, "methodology": None, "teacher_audit": [], "teacher_counts": {}}
+    run, config = load_json(directory / "run.json"), load_json(directory / "config.json")
+    settings = config.get("steering", {})
+    method = run.get("methodology") or {k: settings.get(k) for k in
+        ("selection_method", "estimator", "turn_aggregation", "think_weight", "use_candidate_baseline_floor", "prefix_trust")}
+    inferred = []
+    source = directory / "source/steering.py"
+    defaults = {}
+    if source.is_file():
+        tree = ast.parse(source.read_text())
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef):
+                for argument, default in zip(node.args.args[-len(node.args.defaults):], node.args.defaults):
+                    try:
+                        defaults[(node.name, argument.arg)] = ast.literal_eval(default)
+                    except ValueError:
+                        pass
+    audit = []
+    candidate_rows = rows(directory / "candidates.jsonl")
+    for row in candidate_rows:
+        if not row.get("candidate_file"):
+            continue
+        record = load_json(contained(root, directory / row["candidate_file"]))
+        teacher = record.get("teacher_intervention")
+        if not teacher or not teacher.get("response"):
+            continue
+        messages = (record.get("spliced_state") or {}).get("spliced_messages") or []
+        index = (record.get("selection") or {}).get("message_count_before", len(messages))
+        passed = messages[index] if index < len(messages) else None
+        audit.append({"question_id": record["question_id"], "attempt": record["attempt"], **reasoning_info(teacher, passed)})
+    legacy = {
+        "turn_aggregation": "segment_balanced" if any(r.get("d_think") for r in candidate_rows) else "token_mean",
+        "think_weight": defaults.get(("compute_segment_turn_divergence", "think_weight")),
+        "use_candidate_baseline_floor": defaults.get(("select_steering_turn", "use_candidate_baseline_floor"), False) if source.is_file() else None,
+        "prefix_trust": "excess" if ("compute_drift_onset_scores", "baseline_floor") in defaults else "raw" if source.is_file() else None,
+    }
+    for key, value in legacy.items():
+        if method.get(key) is None:
+            method[key] = value
+            inferred.append(key)
+    method.update({"teacher_thinking_enabled": config.get("teacher", {}).get("enable_thinking"),
+                   "strip_teacher_reasoning_for_student": settings.get("strip_teacher_reasoning_for_student"),
+                   "thinking_fallback": config.get("teacher", {}).get("thinking_fallback", "legacy; inspect saved source"),
+                   "continuations": settings.get("continuations"), "acceptance_threshold": settings.get("acceptance_threshold"),
+                   "inferred_legacy_fields": inferred})
+    counts = {"interventions": len(audit), "nonempty_reasoning": sum(r["has_reasoning"] for r in audit),
+              "empty_reasoning": sum(not r["has_reasoning"] for r in audit),
+              "reasoning_passed_to_student": sum(r["passed_to_student"] for r in audit),
+              "fallbacks": sum(r["fallback_used"] for r in audit),
+              "correct_continuations": sum(r.get("successful_continuations", 0) for r in candidate_rows),
+              "total_continuations": sum(r.get("total_continuations", 0) for r in candidate_rows)}
+    return {"stages": stages, "methodology": method, "teacher_audit": audit, "teacher_counts": counts}
+
+
+def compare_runs(root, left, right):
+    """Pair exact question/attempt snapshots, not merely equal question counts."""
+    experiments = [experiment(root, name) for name in (left, right)]
+    cohorts, episodes = [], []
+    for name in (left, right):
+        chain = run_chain(root, name)
+        cohorts.append({t["id"]: json_sha256(t) for t in rows(chain["baseline"] / "inputs.jsonl")})
+        source = optional_json(chain["grading"] / "run.json").get("source", {}) if chain["grading"] else {}
+        episodes.append({(r["question_id"], r["attempt"]): r.get("sha256") for r in source.get("episodes", [])})
+    questions = [{(q["id"], q["attempt"]): q for q in e["questions"]} for e in experiments]
+    common = sorted(set(questions[0]) & set(questions[1]), key=lambda key: list(questions[0]).index(key))
+    paired = [{"question_id": key[0], "attempt": key[1], "left": questions[0][key], "right": questions[1][key],
+               "same_task": cohorts[0].get(key[0]) == cohorts[1].get(key[0]),
+               "same_baseline_episode": bool(episodes[0].get(key)) and episodes[0].get(key) == episodes[1].get(key)} for key in common]
+    same_cohort = cohorts[0] == cohorts[1] and set(questions[0]) == set(questions[1])
+    same_baseline = same_cohort and all(p["same_baseline_episode"] for p in paired) and bool(paired)
+    warnings = []
+    for item in experiments:
+        if item["summaries"].get("steering") and not item["summaries"]["steering"].get("steering_complete"):
+            warnings.append(f"{item['id']}: steering is incomplete; its outcome counts are partial.")
+    if not same_cohort:
+        warnings.append("Question cohorts differ. Aggregate rates have different denominators; only shared matching tasks can be paired.")
+    if not same_baseline:
+        warnings.append("The saved original trajectory snapshots differ or cannot be verified. This is not a controlled steering-only comparison.")
+    if experiments[0]["configs"].get("grading") != experiments[1]["configs"].get("grading"):
+        warnings.append("Baseline grading configurations differ; check the judge settings before interpreting outcome changes.")
+    for key in ("grading", "judge"):
+        if (experiments[0]["configs"].get("steering") or {}).get(key) != (experiments[1]["configs"].get("steering") or {}).get(key):
+            warnings.append("Steering judge/rubric settings differ. Rescue outcomes use different evaluation configurations.")
+            break
+    def flatten(value, prefix=""):
+        if isinstance(value, dict):
+            result = {}
+            for key, item in value.items():
+                result.update(flatten(item, f"{prefix}.{key}" if prefix else key))
+            return result
+        return {prefix: value}
+    configurations = [flatten(e["configs"].get("steering") or e["configs"]["baseline"]) for e in experiments]
+    differences = [{"setting": key, "left": configurations[0].get(key), "right": configurations[1].get(key)}
+                   for key in sorted(set(configurations[0]) | set(configurations[1])) if configurations[0].get(key) != configurations[1].get(key)]
+    return {"left": experiments[0], "right": experiments[1], "same_cohort": same_cohort,
+            "same_baseline": same_baseline, "paired": paired, "warnings": warnings, "differences": differences}
+
+
+def code_archive(root, name, stage):
+    """Download the archived implementation with its config and code identity."""
+    directory = run_chain(root, name).get(stage)
+    if directory is None:
+        raise ValueError("That experiment stage is not available")
+    provenance = optional_json(directory / "provenance.json")
+    run = load_json(directory / "run.json")
+    sources = provenance.get("files") or {"source/" + k: v for k, v in run.get("source_sha256", {}).items()}
+    payload = io.BytesIO()
+    with zipfile.ZipFile(payload, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, expected in sources.items():
+            if Path(name).is_absolute() or ".." in Path(name).parts:
+                raise ValueError("Unsafe path in saved source manifest")
+            path = contained(root, directory / ("code" if provenance else "") / name)
+            if file_sha256(path) != expected:
+                raise ValueError(f"Source checksum mismatch: {name}")
+            archive.writestr(name, path.read_bytes())
+        for name in ("config.json", "environment.json", "run.json", "provenance.json"):
+            if (directory / name).is_file():
+                archive.writestr(name, (directory / name).read_bytes())
+    return payload.getvalue()
 
 
 def experiment(root, name):
@@ -135,6 +279,7 @@ def experiment(root, name):
         "paths": {stage: p.relative_to(root).as_posix() if p else None for stage, p in chain.items()},
         "summaries": {stage: optional_json(p / "summary.json") for stage, p in chain.items() if p},
         "configs": {stage: optional_json(p / "config.json") for stage, p in chain.items() if p},
+        "metadata": experiment_metadata(root, chain),
     }
 
 
@@ -176,6 +321,10 @@ def artifacts(root, name, question_id, attempt, retry=None):
     for path, expected in [(episode_path, source.get("episode_sha256")), (grade_path, source.get("grade_sha256"))]:
         if path and expected and hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             warnings.append(f"Checksum mismatch: {path.relative_to(root)}")
+    if candidate_path and steering:
+        row = next((r for r in rows(steering / "candidates.jsonl") if r.get("candidate_file") == candidate_path.relative_to(steering).as_posix()), {})
+        if row.get("candidate_sha256") and file_sha256(candidate_path) != row["candidate_sha256"]:
+            warnings.append(f"Checksum mismatch: {candidate_path.relative_to(root)}")
     return {
         "chain": chain, "episode": episode, "grade": grade, "candidate": candidate,
         "files": {"baseline": episode_path, "grade": grade_path, "candidate": candidate_path},
@@ -299,6 +448,9 @@ def trajectory(root, name, question_id, attempt, retry=None):
             "student_tokens": c.get("student_continuation_tokens"),
             "turns": displayed[boundary:],
         })
+    if teacher_display:
+        teacher_display["reasoning_info"] = reasoning_info(candidate["teacher_intervention"], passed_teacher)
+        teacher_display["generation_history"] = [display_turn(step) for step in candidate["teacher_intervention"].get("generation_history", [])]
     return {
         "question_id": question_id, "attempt": attempt,
         "task": (episode or {}).get("task") or candidate.get("task"),
@@ -373,11 +525,20 @@ def serve_explorer(runs_directory=None, port=8765):
                 if url.path == "/api/runs":
                     self.reply(catalog(root))
                     return
-                if url.path not in ("/api/experiment", "/api/trajectory", "/api/tokens", "/api/artifact"):
+                if url.path not in ("/api/experiment", "/api/trajectory", "/api/tokens", "/api/artifact", "/api/compare", "/api/code"):
                     self.reply({"error": "Not found"}, status=404)
                     return
                 params = {k: v[0] for k, v in parse_qs(url.query).items()}
+                if url.path == "/api/compare":
+                    self.reply(compare_runs(root, params["left"], params["right"]))
+                    return
                 name = params["run"]
+                if url.path == "/api/code":
+                    stage = params["stage"]
+                    if stage not in ("baseline", "grading", "steering"):
+                        raise ValueError("Unknown experiment stage")
+                    self.reply(code_archive(root, name, stage), "application/zip", filename=f"{stage}-code.zip")
+                    return
                 if url.path == "/api/experiment":
                     self.reply(experiment(root, name))
                     return

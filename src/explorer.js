@@ -7,7 +7,7 @@ const pretty = value => typeof value === "string" ? value : JSON.stringify(value
 const num = value => value == null ? "—" : Number(value).toFixed(4);
 const pct = value => value == null ? "—" : `${Math.round(value * 100)}%`;
 const labels = {baseline_pass:"Baseline passed",accepted:"Accepted",rejected:"Rejected",baseline_fail:"Baseline failed",pending:"Incomplete",ungraded:"Ungraded"};
-const state = {runs:[], experiment:null, current:null, data:null, tab:"trajectories", continuation:0, turn:0, request:0, experimentRequest:0, tokenRequest:0};
+const state = {runs:[], experiment:null, current:null, data:null, tab:"trajectories", view:"experiment", comparison:null, continuation:0, turn:0, request:0, experimentRequest:0, tokenRequest:0, comparisonRequest:0};
 const colors = {d:"#176c67", sigma:"#7155a1", delta:"#bb7622", d_think:"#467cb0", d_action:"#b85c65"};
 
 function badge(text, kind="") { return `<span class="tag ${kind}">${escapeHTML(text)}</span>`; }
@@ -55,6 +55,7 @@ function showError(error) {
   el.hidden = false; el.className = "notice error"; el.textContent = error.message;
 }
 function saveLocation() {
+  if (state.view === "comparison") return;
   const params = new URLSearchParams({run:state.experiment.id, question:state.current.id, attempt:state.current.attempt, tab:state.tab});
   if (state.data?.steer_retry != null) params.set("retry", state.data.steer_retry);
   history.replaceState(null, "", `#${params}`);
@@ -73,6 +74,7 @@ async function refreshRuns() {
     el.hidden = !data.warnings.length; el.className = "notice"; el.textContent = data.warnings.join("\n");
     const hash = new URLSearchParams(location.hash.slice(1));
     await filterRuns(state.experiment?.id || hash.get("run"), hash);
+    if (hash.get("view") === "comparison") await showComparison(hash.get("left"), hash.get("right"));
   } catch (error) { showError(error); }
 }
 async function filterRuns(preferred, hash=null) {
@@ -89,6 +91,10 @@ async function filterRuns(preferred, hash=null) {
   await loadExperiment($("#run-select").value, hash);
 }
 async function loadExperiment(name, hash=null) {
+  state.view = "experiment";
+  $("#stats").hidden = false;
+  ++state.comparisonRequest;
+  $("#compare-runs").setAttribute("aria-pressed", "false");
   const request = ++state.experimentRequest;
   ++state.request; ++state.tokenRequest;
   $("#detail").innerHTML = '<p class="empty">Loading experiment…</p>';
@@ -131,6 +137,10 @@ function renderQuestions() {
   }).join("") || '<p class="empty">No matching questions.</p>';
 }
 async function loadQuestion(q, retry=null) {
+  state.view = "experiment";
+  $("#stats").hidden = false;
+  ++state.comparisonRequest;
+  $("#compare-runs").setAttribute("aria-pressed", "false");
   const request = ++state.request;
   ++state.tokenRequest;
   state.current = q; state.data = null; state.continuation = 0;
@@ -164,7 +174,9 @@ function turnCard(t, kind="", note="") {
     <div class="turn-head"><div class="row between"><strong>${label} · Assistant turn ${t.turn + 1}</strong>${badge(note || action, t.actor === "teacher" ? "teacher" : "student")}</div>
       <div class="small muted">${escapeHTML(t.model || "")}${t.tokens ? ` · ${t.tokens.toLocaleString()} generated tokens` : ""}${t.seconds != null ? ` · ${Number(t.seconds).toFixed(1)}s` : ""} · ${escapeHTML(t.finish_reason || "unknown finish")}</div></div>
     ${t.raw_text ? rawCode((t.generation_prefix || "") + t.raw_text, "assistant-transcript") : '<p class="empty">No raw generation was saved. Download the artifact to inspect the available fields.</p>'}
+    ${t.reasoning_info ? `<div class="reasoning-status">Thinking requested: ${t.reasoning_info.requested === true ? "yes" : t.reasoning_info.requested === false ? "no" : "unknown"} · Generated reasoning: ${t.reasoning_info.has_reasoning ? `${t.reasoning_info.reasoning_characters.toLocaleString()} characters` : "empty"} · Reasoning in student input: ${t.reasoning_info.passed_to_student ? "present" : "absent"}</div>` : ""}
     ${t.thinking_fallback_used ? `<div class="small muted fallback-note">Thinking fallback used; the recorded raw generation is shown above.</div>` : ""}
+    ${t.generation_history?.length ? rawDisclosure("Earlier teacher generation before fallback",t.generation_history.map(h => (h.generation_prefix || "") + h.raw_text).join("\n")) : ""}
     </article>${following}`;
 }
 function transcriptIntro() {
@@ -254,22 +266,95 @@ function renderSelection() {
   const rule = mode === "futurebridge_max" ? "This run selects the largest raw turn divergence (FutureBridge mode)." : mode === "fallback_max_divergence" ? "All eligible drift scores are zero; this run falls back to the largest raw divergence." : "This run selects the eligible turn with the largest drift-onset score σ. Ties go to the first eligible turn in the saved candidate order.";
   const floor = sel.baseline_floor ?? 0;
   const estimator = state.experiment.configs.steering?.steering?.estimator || "not recorded";
-  const balanced = sel.d_think?.length;
+  const method = sel.methodology || state.experiment.metadata?.methodology || {};
+  const aggregation = method.turn_aggregation;
+  const balanced = aggregation === "segment_balanced";
+  const weight = method.think_weight;
+  const divergenceFormula = balanced ? `dₛ = ${weight ?? "recorded reasoning weight"} × d_think + ${weight == null ? "recorded action weight" : Number((1-weight).toFixed(6))} × d_action (use the available segment if one is absent)` : aggregation === "token_mean" ? "dₛ = mean divergence over all assistant-generated tokens" : aggregation === "thinking_only" ? "dₛ = d_think (thinking segment)" : aggregation === "action_only" ? "dₛ = d_action (action segment)" : "dₛ = saved turn divergence; aggregation was not recorded";
+  const trustFormula = method.prefix_trust === "none" ? "wₛ = 1 (prefix attenuation disabled)" : method.prefix_trust === "raw" ? "wₛ = 1 / (1 + Σₖ<ₛ dₖ)" : "wₛ = 1 / (1 + Σₖ<ₛ max(0, dₖ − b))";
   return `<section class="panel"><h2>Why assistant turn ${sel.selected_turn + 1} was selected</h2><p>${escapeHTML(rule)}</p>
     <div class="row">${badge(`Selected: assistant turn ${sel.selected_turn+1}`,"teacher")}${badge(`FutureBridge: assistant turn ${sel.futurebridge_turn+1}`)}${badge(sel.differs_from_futurebridge ? "Different selections" : "Same selection")}${badge(`Mode: ${mode}`)}</div>
     <p class="small muted" style="margin-top:12px">Eligible turns: ${sel.candidate_turns.map(i => `Assistant turn ${i+1}`).join(", ")}. Baseline floor b = ${num(floor)}. Estimator: ${escapeHTML(estimator)}. Prompt and tool-observation tokens are excluded.</p>
-    <div class="formula">${balanced ? "dₛ = 0.5 × d_think + 0.5 × d_action (when both segments exist; otherwise use the available segment)" : "dₛ = saved mean divergence over the assistant turn"}
+    <div class="formula">${escapeHTML(divergenceFormula)}
 δₛ = max(0, dₛ − dₛ₋₁), with the pre-first-turn boundary d₀ = b
-wₛ = 1 / (1 + Σₖ&lt;ₛ max(0, dₖ − b))
+${escapeHTML(trustFormula)}
 σₛ = wₛ × δₛ; select argmax over eligible turns
 FutureBridge comparison: argmax dₛ over eligible turns</div>
-    <p class="small muted" style="margin-top:9px">These are saved measurements on the original student trajectory, not a divergence score for the teacher replacement. The current selector uses the minimum eligible divergence as b when at least two turns are eligible; older runs may use b = 0. A divergence spike is a selection signal, not proof of the cause of failure.</p></section>
+    <p class="small muted" style="margin-top:9px">These are saved measurements on the original student trajectory, not a divergence score for the teacher replacement. This run uses ${method.use_candidate_baseline_floor === true ? "the minimum eligible divergence as b when there are at least two eligible turns" : method.use_candidate_baseline_floor === false ? "a zero baseline floor" : "the recorded baseline floor"}, with prefix trust ${escapeHTML(method.prefix_trust || "not recorded")}. A divergence spike is a selection signal, not proof of the cause of failure.</p></section>
     <section class="panel"><h3>Drift and selection score</h3><div class="chart-legend">${[["d","Turn divergence d"],["delta","Positive drift δ"],["sigma","Selection score σ"]].map(([key,label]) => `<span><span class="dot" style="background:${colors[key]}"></span>${label}</span>`).join("")}<span>Dashed: selected turn / baseline floor</span></div>${chartSVG(sel)}
-      <div class="scroll-table"><table id="metrics-table"><thead><tr><th>Original turn</th><th>Eligible</th><th>d think</th><th>d action</th><th>d all</th><th>${balanced ? "d balanced" : "Turn d"}</th><th>Drift δ</th><th>Prior excess</th><th>Trust w</th><th>Score σ</th><th>Think / action tokens</th></tr></thead><tbody>${metrics.map(m => `<tr data-turn="${m.turn}" class="${m.turn === sel.selected_turn ? "chosen" : ""} ${m.turn === state.turn ? "inspected" : ""}"><td><button data-turn="${m.turn}" class="turn-button">Assistant turn ${m.turn+1}${m.turn === sel.selected_turn ? " · selected" : ""}${m.turn === sel.futurebridge_turn ? " · FutureBridge" : ""}</button></td><td>${m.is_candidate ? "Yes" : "No"}</td><td>${num(m.d_think)}</td><td>${num(m.d_action)}</td><td>${num(m.d_all)}</td><td>${num(m.d_s)}</td><td>${num(m.delta_s)}</td><td>${num(m.cumulative_prior_d)}</td><td>${num(m.w_s)}</td><td><strong>${num(m.sigma_s)}</strong></td><td>${m.think_tokens ?? "—"} / ${m.action_tokens ?? "—"}</td></tr>`).join("")}</tbody></table></div></section>
-    ${balanced ? `<details class="panel"><summary>Reasoning vs action divergence</summary><div class="chart-legend">${[["d_think","Reasoning"],["d_action","Action"],["d","Balanced"]].map(([key,label]) => `<span><span class="dot" style="background:${colors[key]}"></span>${label}</span>`).join("")}</div>${chartSVG(sel,true)}</details>` : ""}
+      <div class="scroll-table"><table id="metrics-table"><thead><tr><th>Original turn</th><th>Eligible</th><th>d think</th><th>d action</th><th>d all</th><th>${balanced ? "d balanced" : "Turn d"}</th><th>Drift δ</th><th>Prior ${method.prefix_trust === "excess" ? "excess" : "divergence"}</th><th>Trust w</th><th>Score σ</th><th>Think / action tokens</th></tr></thead><tbody>${metrics.map(m => `<tr data-turn="${m.turn}" class="${m.turn === sel.selected_turn ? "chosen" : ""} ${m.turn === state.turn ? "inspected" : ""}"><td><button data-turn="${m.turn}" class="turn-button">Assistant turn ${m.turn+1}${m.turn === sel.selected_turn ? " · selected" : ""}${m.turn === sel.futurebridge_turn ? " · FutureBridge" : ""}</button></td><td>${m.is_candidate ? "Yes" : "No"}</td><td>${num(m.d_think)}</td><td>${num(m.d_action)}</td><td>${num(m.d_all)}</td><td>${num(m.d_s)}</td><td>${num(m.delta_s)}</td><td>${num(m.cumulative_prior_d)}</td><td>${num(m.w_s)}</td><td><strong>${num(m.sigma_s)}</strong></td><td>${m.think_tokens ?? "—"} / ${m.action_tokens ?? "—"}</td></tr>`).join("")}</tbody></table></div></section>
+    ${sel.d_think?.length ? `<details class="panel"><summary>Reasoning vs action divergence</summary><div class="chart-legend">${[["d_think","Reasoning"],["d_action","Action"],["d","Balanced"]].map(([key,label]) => `<span><span class="dot" style="background:${colors[key]}"></span>${label}</span>`).join("")}</div>${chartSVG(sel,true)}</details>` : ""}
     <section class="panel"><div class="row between"><h3>Inspect original assistant turn ${state.turn+1}</h3><button id="compare-turn">Show in trajectory comparison</button></div><p class="small muted">Choose a turn in the chart or table. Token colors use the saved estimator and include only generated assistant tokens.</p>
       ${d.original_turns.find(t => t.turn === state.turn) ? turnCard(d.original_turns.find(t => t.turn === state.turn)) : ""}
       <button id="load-tokens">Load token divergence heatmap for assistant turn ${state.turn+1}</button><div id="token-view"></div></section>`;
+}
+const methodLabels = {selection_method:"Steering selector",estimator:"Token divergence estimator",turn_aggregation:"Turn divergence aggregation",think_weight:"Reasoning weight (balanced aggregation)",use_candidate_baseline_floor:"Minimum-candidate baseline floor",prefix_trust:"Prefix trust",teacher_thinking_enabled:"Teacher thinking enabled",strip_teacher_reasoning_for_student:"Strip teacher reasoning from student input",thinking_fallback:"Thinking fallback",continuations:"Student continuations per intervention",acceptance_threshold:"Acceptance threshold"};
+function settingValue(value) { return value == null ? "Not recorded" : typeof value === "boolean" ? (value ? "Yes" : "No") : pretty(value); }
+function methodologyRows(method) {
+  return Object.entries(methodLabels).map(([key,title]) => `<tr><th>${title}</th><td>${escapeHTML(settingValue(method?.[key]))}${method?.inferred_legacy_fields?.includes(key) ? ' <span class="muted small">(inferred from saved source/measurements)</span>' : ""}</td></tr>`).join("");
+}
+function metadataPanel(experiment) {
+  const meta = experiment.metadata;
+  if (!meta) return "";
+  const config = experiment.configs.steering;
+  const stages = Object.entries(meta.stages).map(([stage,info]) => `<details><summary>${escapeHTML(stage)} · ${escapeHTML(info.experiment)} · Git ${escapeHTML(info.git?.commit?.slice(0,12) || "unknown")}${info.git?.dirty === true ? " · uncommitted changes were present" : ""}</summary>
+    <p class="small code-hash"><strong>Git commit:</strong> ${escapeHTML(info.git?.commit || "Not recorded")}<br><strong>Saved source fingerprint:</strong> ${escapeHTML(info.code_hash)}</p>
+    <p class="small muted">${info.git?.dirty ? "The commit alone does not reproduce the run. Use the archived sources and configuration." : "The saved implementation and configuration identify the code used for this stage."} ${info.has_full_code_archive ? "A full runtime/dependency snapshot is available." : "This legacy archive contains the source files saved by the original runner."}</p>
+    <a href="${escapeHTML(apiURL('/api/code',{stage}))}" download>Download ${escapeHTML(stage)} code and configuration</a>${disclosure("Per-file source hashes",info.source_sha256)}</details>`).join("");
+  const counts = meta.teacher_counts;
+  return `<section class="panel"><h2>Experiment methodology</h2><table class="method-table"><tbody>${methodologyRows(meta.methodology)}</tbody></table>
+    ${config ? `${disclosure("Teacher system instructions",config.teacher?.system_prompt)}${disclosure("Student system instructions",config.inference?.system_prompt)}` : ""}</section>
+    ${meta.teacher_audit.length ? `<section class="panel"><h3>Teacher reasoning audit</h3><p>${counts.nonempty_reasoning}/${counts.interventions} interventions generated nonempty reasoning; ${counts.reasoning_passed_to_student} passed reasoning to the student. ${counts.fallbacks} used a thinking fallback.</p><p class="small muted">Enabled thinking and nonempty generated reasoning are separate measurements. Tag tokens around an empty scratchpad do not count as reasoning text.</p>
+      <div class="scroll-table"><table><thead><tr><th>Question</th><th>Thinking requested</th><th>Reasoning characters</th><th>Present in student input</th><th>Fallback</th></tr></thead><tbody>${meta.teacher_audit.map(r => `<tr><td>${escapeHTML(r.question_id)} · attempt ${r.attempt+1}</td><td>${settingValue(r.requested)}</td><td>${r.reasoning_characters}</td><td>${r.passed_to_student ? "Yes" : "No"}</td><td>${r.fallback_used ? "Yes" : "No"}</td></tr>`).join("")}</tbody></table></div></section>` : ""}
+    <section class="panel"><h3>Code provenance</h3>${stages}</section>`;
+}
+async function showComparison(left=null,right=null) {
+  if (!state.runs.length) return;
+  state.view = "comparison";
+  $("#stats").hidden = true;
+  ++state.request; ++state.experimentRequest; ++state.tokenRequest;
+  const request = ++state.comparisonRequest;
+  left = state.runs.some(r=>r.id === left) ? left : state.experiment?.id || state.runs[0].id;
+  right = state.runs.some(r=>r.id === right) ? right : state.runs.find(r=>r.id !== left)?.id || left;
+  $("#compare-runs").setAttribute("aria-pressed","true");
+  $("#detail").innerHTML = '<p class="empty">Comparing saved run configurations, code snapshots, and matching trajectories…</p>';
+  history.replaceState(null,"",`#${new URLSearchParams({view:"comparison",left,right})}`);
+  try {
+    const data = await getJSON(`/api/compare?${new URLSearchParams({left,right})}`);
+    if (request !== state.comparisonRequest || state.view !== "comparison") return;
+    state.comparison = data;
+    renderComparison();
+  } catch(error) { if(request === state.comparisonRequest) $("#detail").innerHTML = notice(error.message); }
+}
+function renderComparison() {
+  const data = state.comparison, a = data.left, b = data.right;
+  const picker = (id,value) => `<label for="${id}">${id === "compare-left" ? "First experiment" : "Second experiment"}<select id="${id}">${state.runs.map(r=>`<option value="${escapeHTML(r.id)}" ${r.id === value ? "selected" : ""}>${escapeHTML(r.id)}</option>`).join("")}</select></label>`;
+  const metrics = [
+    ["Question attempts",e=>e.questions.length],
+    ["Dataset",e=>`${e.configs.baseline.data.name} · ${e.configs.baseline.data.split}`],
+    ["Student model",e=>e.configs.baseline.models.student],
+    ["Teacher model",e=>e.configs.steering?.teacher?.model || "—"],
+    ["Baseline judge passes",e=>`${e.counts.baseline_pass || 0}/${e.questions.length}`],
+    ["Accepted interventions",e=>e.summaries.steering ? `${e.summaries.steering.accepted_candidates}/${e.summaries.steering.failed_trajectories_total}` : "—"],
+    ["Completed steering candidates",e=>e.summaries.steering?.completed_candidates ?? "—"],
+    ["Correct continuations",e=>`${e.metadata.teacher_counts.correct_continuations ?? 0}/${e.metadata.teacher_counts.total_continuations ?? 0}`],
+    ["Teacher generated reasoning",e=>`${e.metadata.teacher_counts.nonempty_reasoning ?? 0}/${e.metadata.teacher_counts.interventions ?? 0}`],
+    ["Reasoning passed to student",e=>e.metadata.teacher_counts.reasoning_passed_to_student ?? "—"],
+    ["Collection experiment name",e=>e.configs.steering?.experiment || e.configs.baseline.experiment],
+    ["Code commit",e=>e.metadata.stages.steering?.git?.commit || e.metadata.stages.baseline?.git?.commit || "Not recorded"],
+    ["Uncommitted changes",e=>settingValue((e.metadata.stages.steering || e.metadata.stages.baseline).git?.dirty)],
+    ["Saved source fingerprint",e=>(e.metadata.stages.steering || e.metadata.stages.baseline).code_hash],
+  ];
+  const pairedCell = (q,run) => `<button data-open-run="${escapeHTML(run)}" data-open-question="${escapeHTML(q.id)}" data-open-attempt="${q.attempt}">${escapeHTML(labels[q.outcome])}</button><div class="small muted">${q.selected_turn != null ? `Teacher at assistant turn ${q.selected_turn}` : "No intervention"}${q.total_continuations != null ? ` · ${q.successful_continuations}/${q.total_continuations} correct` : ""}</div>`;
+  $("#detail").innerHTML = `<h2>Run comparison</h2><div class="comparison-controls">${picker("compare-left",a.id)}${picker("compare-right",b.id)}</div>
+    <p class="small muted">Run settings, code, and metrics are read from their saved artifacts. Equal question counts alone do not establish a matched experiment.</p>
+    ${data.warnings.map(notice).join("")}${data.same_baseline ? '<p class="tag pass">Matched question cohort and identical original trajectory snapshots</p>' : ""}
+    <section class="panel"><div class="scroll-table"><table class="run-comparison-table"><thead><tr><th>Measure</th><th>${escapeHTML(a.id)}</th><th>${escapeHTML(b.id)}</th></tr></thead><tbody>
+      ${metrics.map(([title,get])=>`<tr><th>${title}</th><td class="code-hash">${escapeHTML(get(a))}</td><td class="code-hash">${escapeHTML(get(b))}</td></tr>`).join("")}
+      ${Object.entries(methodLabels).map(([key,title])=>`<tr><th>${title}</th><td>${escapeHTML(settingValue(a.metadata.methodology?.[key]))}</td><td>${escapeHTML(settingValue(b.metadata.methodology?.[key]))}</td></tr>`).join("")}
+    </tbody></table></div><p class="small muted">Accepted interventions are candidate-level results; continuation verdicts are reported separately. These are collection/adaptation results on the benchmark, not held-out trained-model accuracy. Legacy missing settings are inferred from archived sources/measurements where available; see each run's Artifacts & settings.</p></section>
+    <details class="panel"><summary>Configuration differences · ${data.differences.length} settings</summary><div class="scroll-table"><table class="run-comparison-table"><thead><tr><th>Setting</th><th>First experiment</th><th>Second experiment</th></tr></thead><tbody>${data.differences.map(d=>`<tr><th>${escapeHTML(d.setting)}</th><td><pre>${escapeHTML(settingValue(d.left))}</pre></td><td><pre>${escapeHTML(settingValue(d.right))}</pre></td></tr>`).join("")}</tbody></table></div></details>
+    <section class="panel"><h3>Shared question attempts · ${data.paired.length}</h3><div class="scroll-table"><table class="run-comparison-table"><thead><tr><th>Question / original snapshot</th><th>First experiment</th><th>Second experiment</th></tr></thead><tbody>${data.paired.map(p=>`<tr><td><strong>${escapeHTML(p.question_id)}</strong> · attempt ${p.attempt+1}<div class="small muted">${p.same_task ? "Same question record" : "Question record differs"} · ${p.same_baseline_episode ? "same original trajectory" : "original trajectories differ / unverified"}</div></td><td>${pairedCell(p.left,a.id)}</td><td>${pairedCell(p.right,b.id)}</td></tr>`).join("")}</tbody></table></div></section>`;
 }
 function renderArtifacts() {
   const d = state.data, experiment = state.experiment;
@@ -279,7 +364,7 @@ function renderArtifacts() {
     catch { return escapeHTML(url); }
     return `<a href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">${escapeHTML(url)}</a>`;
   }).join("<br>");
-  return `<section class="panel"><h2>Reading the transcript</h2>${transcriptIntro()}</section>
+  return `${metadataPanel(experiment)}<section class="panel"><h2>Reading the transcript</h2>${transcriptIntro()}</section>
     <section class="panel"><h2>Artifact provenance</h2><p class="small muted">Downloads contain the complete saved JSON, including prompts, token IDs, log probabilities, tool observations, and judge requests. The explorer does not modify these files.</p><div class="downloads">${links}</div>${disclosure("Linked run folders",experiment.paths,true)}${disclosure("Original task record",d.task)}${refs ? `<details><summary>Dataset reference pages</summary>${refs}</details>` : ""}</section>
     <section class="panel"><h3>Context and grading</h3>${disclosure("Original system and user messages",d.initial_messages)}${d.teacher_prompt ? rawDisclosure("Exact teacher request prompt",d.teacher_prompt) : ""}${d.passed_teacher_message ? disclosure("Teacher message in the student's spliced history",d.passed_teacher_message) : ""}${d.grade ? disclosure("Original judge record",d.grade) : ""}${d.continuations.map(c => disclosure(`Continuation ${c.index+1} judge record`,c.grade)).join("")}${d.validation ? disclosure("Saved validation",d.validation) : ""}</section>
     ${Object.entries(experiment.configs).map(([stage,config]) => `<section class="panel"><h3>${escapeHTML(stage)} settings</h3>${disclosure("Saved configuration",config)}${disclosure("Saved summary",experiment.summaries[stage],true)}</section>`).join("")}`;
@@ -323,6 +408,7 @@ function inspectTurn(turn) {
 }
 
 $("#refresh").addEventListener("click", refreshRuns);
+$("#compare-runs").addEventListener("click", () => state.view === "comparison" ? (state.current ? loadQuestion(state.current) : loadExperiment($("#run-select").value)) : showComparison());
 $("#run-select").addEventListener("change", event => loadExperiment(event.target.value));
 for (const id of ["dataset-filter","student-filter"]) $(`#${id}`).addEventListener("change", () => filterRuns(state.experiment?.id).catch(showError));
 for (const id of ["search","outcome-filter"]) $(`#${id}`).addEventListener("input", renderQuestions);
@@ -332,9 +418,17 @@ $("#questions").addEventListener("click", event => {
   loadQuestion(q);
 });
 $("#detail").addEventListener("change", event => {
+  if (["compare-left","compare-right"].includes(event.target.id)) showComparison($("#compare-left").value,$("#compare-right").value);
   if (event.target.id === "retry-select") loadQuestion(state.current, event.target.value);
 });
 $("#detail").addEventListener("click", event => {
+  const linked = event.target.closest("[data-open-run]");
+  if(linked) {
+    $("#dataset-filter").value = ""; $("#student-filter").value = ""; $("#search").value = ""; $("#outcome-filter").value = "";
+    state.tab = "trajectories";
+    filterRuns(linked.dataset.openRun,new URLSearchParams({question:linked.dataset.openQuestion,attempt:linked.dataset.openAttempt})).catch(showError);
+    return;
+  }
   const tab = event.target.closest("[data-tab]");
   if (tab) { ++state.tokenRequest; state.tab = tab.dataset.tab; renderDetail(); saveLocation(); return; }
   const continuation = event.target.closest("[data-continuation]");

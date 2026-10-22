@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from agent import ROOT, VLLM_VERSION, attempt_key, episode_seed, latest_episode, utc_now
-from data import file_sha256, json_sha256, load_json, save_bytes, save_json
+from data import file_sha256, json_sha256, load_json, save_bytes, save_json, save_provenance
 from tools import InfrastructureError, public_url, request_with_retries
 
 
@@ -408,6 +408,7 @@ def grade_run(config, source, directory, resume, environment):
                 shutil.copyfile(ROOT / "src" / name, directory / "source" / name)
             save_json(directory / "config.json", config)
             save_json(directory / "environment.json", environment)
+            save_provenance(directory, environment)
             run = {"schema_version": 1, "stage": "grading", "created_at_utc": utc_now(),
                    "source_run": os.path.relpath(source, directory), "source": snapshot,
                    "config_sha256": json_sha256(config), "source_sha256": hashes, "judge_server": None}

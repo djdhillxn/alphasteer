@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from data import file_sha256, json_sha256, load_frames, load_json, save_bytes, save_json
+from data import file_sha256, json_sha256, load_frames, load_json, save_bytes, save_json, save_provenance
 from tools import InfrastructureError, REQUIRED_ENV, TOOL_SCHEMAS, WebTools, public_url, request_with_retries, tool_environment
 
 
@@ -386,6 +386,7 @@ def run_baseline(config, directory, resume, environment):
                 shutil.copyfile(ROOT / "src" / name, directory / "source" / name)
             save_json(directory / "config.json", config)
             save_json(directory / "environment.json", environment)
+            save_provenance(directory, environment)
             save_json(directory / "data_manifest.json", manifest)
             save_json(directory / "tool_schemas.json", TOOL_SCHEMAS)
             save_bytes(directory / "inputs.jsonl", "".join(json.dumps(task, ensure_ascii=False) + "\n" for task in tasks).encode("utf-8"))

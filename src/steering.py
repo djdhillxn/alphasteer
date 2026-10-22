@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from agent import ROOT, VLLM_VERSION, Student, attempt_key, episode_seed, utc_now, validate_config
-from data import file_sha256, json_sha256, load_json, read_jsonl, save_bytes, save_json
+from data import file_sha256, json_sha256, load_json, read_jsonl, save_bytes, save_json, save_provenance, steering_methodology
 from grading import (
     EXCLUDED_STATUSES,
     MODEL_FAILURES,
@@ -164,6 +164,7 @@ def compute_segment_turn_divergence(
     assistant_token_ids=None,
     think_end_token_id=THINK_END_TOKEN_ID,
     think_weight=0.5,
+    aggregation="segment_balanced",
 ):
     """Compute segment-demarcated turn divergences (d_think, d_action, d_all, and balanced d_s).
 
@@ -183,6 +184,10 @@ def compute_segment_turn_divergence(
     reasoning drift inside `<think>` and tool-call/premature-stopping drift in `<tool_call>`
     contribute equally to the turn divergence `d_s`.
     """
+    if aggregation not in ("segment_balanced", "token_mean", "thinking_only", "action_only"):
+        raise ValueError(f"Unknown turn aggregation: {aggregation}")
+    if not math.isfinite(think_weight) or not 0 <= think_weight <= 1:
+        raise ValueError("think_weight must be between 0 and 1")
     div_tensor = torch.as_tensor(token_divergences, dtype=torch.float32)
     total_tokens = int(div_tensor.numel())
     if total_tokens == 0:
@@ -218,8 +223,12 @@ def compute_segment_turn_divergence(
         d_action = d_all
         d_balanced = d_all
 
+    # The diagnostic segment means remain available for every ablation. Only d,
+    # the scalar passed to the selector, changes with the configured aggregation.
+    selected_d = {"segment_balanced": d_balanced, "token_mean": d_all,
+                  "thinking_only": d_think, "action_only": d_action}[aggregation]
     return {
-        "d": float(d_balanced),
+        "d": float(selected_d),
         "d_all": float(d_all),
         "d_think": float(d_think),
         "d_action": float(d_action),
@@ -255,7 +264,7 @@ def compute_turn_divergences_from_spans(sequence_token_divergences, assistant_tu
 # 3. Core Drift-Onset Teacher Steering Selection (Hyperparameter-Free)
 # ============================================================================
 
-def compute_drift_onset_scores(turn_divergences, baseline_floor=0.0):
+def compute_drift_onset_scores(turn_divergences, baseline_floor=0.0, prefix_trust="excess"):
     """Compute Turn Drift (delta_s), Prefix Trust (w_s), and Drift-Onset Score (sigma_s).
 
     Given non-negative per-turn divergences d = [d_1, d_2, ..., d_S] (with d_s >= 0):
@@ -298,6 +307,12 @@ def compute_drift_onset_scores(turn_divergences, baseline_floor=0.0):
     zero_prefix = torch.zeros(1, dtype=torch.float32, device=d.device)
     excess_prev = torch.cat([zero_prefix, torch.clamp_min(d[:-1] - floor_val, 0.0)], dim=0)
     cumulative_prior_d = torch.cumsum(excess_prev, dim=0)
+    if prefix_trust == "raw":
+        cumulative_prior_d = torch.cumsum(torch.cat([zero_prefix, d[:-1]]), dim=0)
+    elif prefix_trust == "none":
+        cumulative_prior_d = torch.zeros_like(d)
+    elif prefix_trust != "excess":
+        raise ValueError(f"Unknown prefix trust mode: {prefix_trust}")
     w = 1.0 / (1.0 + cumulative_prior_d)
 
     # Equation (4): Drift-Onset Score sigma_s = w_s * delta_s.
@@ -362,6 +377,7 @@ def select_steering_turn(
     final_turn_has_tool_calls=False,
     selection_method="drift_onset",
     use_candidate_baseline_floor=True,
+    prefix_trust="excess",
 ):
     """Select the single steering turn s* via Drift-Onset Selection (Equation 5 & Algorithm 1).
 
@@ -402,7 +418,7 @@ def select_steering_turn(
         else 0.0
     )
 
-    scores = compute_drift_onset_scores(turn_divergences, baseline_floor=baseline_floor)
+    scores = compute_drift_onset_scores(turn_divergences, baseline_floor=baseline_floor, prefix_trust=prefix_trust)
     d_tensor = scores["d_tensor"]
     sigma_tensor = scores["sigma_tensor"]
 
@@ -536,6 +552,8 @@ def score_episode_with_hf_teacher(
     student_model=None,
     estimator="k3",
     device=None,
+    aggregation="segment_balanced",
+    think_weight=0.5,
 ):
     """Score each assistant turn I_s of a saved episode using a HuggingFace CausalLM teacher.
 
@@ -636,7 +654,7 @@ def score_episode_with_hf_teacher(
                 estimator=estimator,
             )
 
-        seg = compute_segment_turn_divergence(token_div, assistant_ids)
+        seg = compute_segment_turn_divergence(token_div, assistant_ids, think_weight=think_weight, aggregation=aggregation)
         turn_divergences.append(seg["d"])
         turn_all_divergences.append(seg["d_all"])
         turn_think_divergences.append(seg["d_think"])
@@ -663,6 +681,8 @@ def score_episode_with_vllm_teacher(
     estimator="k3",
     timeout_s=120,
     retries=2,
+    aggregation="segment_balanced",
+    think_weight=0.5,
 ):
     """Score each assistant turn I_s of a saved episode via a vLLM /v1/completions endpoint.
 
@@ -772,7 +792,7 @@ def score_episode_with_vllm_teacher(
             teacher_token_logprobs=teacher_lp,
             estimator=estimator,
         )
-        seg = compute_segment_turn_divergence(token_div, assistant_ids)
+        seg = compute_segment_turn_divergence(token_div, assistant_ids, think_weight=think_weight, aggregation=aggregation)
         turn_divergences.append(seg["d"])
         turn_all_divergences.append(seg["d_all"])
         turn_think_divergences.append(seg["d_think"])
@@ -877,6 +897,10 @@ def select_episode_steering_point(
     candidate_indices=None,
     selection_method="drift_onset",
     turn_segment_stats=None,
+    aggregation="segment_balanced",
+    think_weight=0.5,
+    use_candidate_baseline_floor=True,
+    prefix_trust="excess",
 ):
     """Run Drift-Onset Selection on a failed student episode and return the steering package.
 
@@ -922,7 +946,7 @@ def select_episode_steering_point(
                 teacher_token_logprobs=teacher_lp,
                 estimator=estimator,
             )
-            seg = compute_segment_turn_divergence(token_div, assistant_ids)
+            seg = compute_segment_turn_divergence(token_div, assistant_ids, think_weight=think_weight, aggregation=aggregation)
             turn_divergences.append(seg["d"])
             turn_segment_stats.append(seg)
 
@@ -935,6 +959,8 @@ def select_episode_steering_point(
         candidate_indices=candidate_indices,
         final_turn_has_tool_calls=final_turn_has_tool_calls,
         selection_method=selection_method,
+        use_candidate_baseline_floor=use_candidate_baseline_floor,
+        prefix_trust=prefix_trust,
     )
 
     if turn_segment_stats and len(turn_segment_stats) == len(selection["per_turn_metrics"]):
@@ -1046,6 +1072,19 @@ def validate_steering_config(config):
         raise ValueError("steering.selection_method must be 'drift_onset' or 'futurebridge_max'")
     if steering["estimator"] not in ("k3", "abs"):
         raise ValueError("steering.estimator must be 'k3' or 'abs'")
+    choices = steering_methodology(config)
+    if choices["turn_aggregation"] not in ("segment_balanced", "token_mean", "thinking_only", "action_only"):
+        raise ValueError("Unknown steering.turn_aggregation")
+    if not math.isfinite(choices["think_weight"]) or not 0 <= choices["think_weight"] <= 1:
+        raise ValueError("steering.think_weight must be in [0, 1]")
+    if choices["prefix_trust"] not in ("excess", "raw", "none"):
+        raise ValueError("steering.prefix_trust must be excess, raw, or none")
+    if type(choices["use_candidate_baseline_floor"]) is not bool:
+        raise ValueError("steering.use_candidate_baseline_floor must be a boolean")
+    if choices["thinking_fallback"] not in ("disabled", "retry_without_thinking"):
+        raise ValueError("teacher.thinking_fallback must be disabled or retry_without_thinking")
+    if type(teacher["enable_thinking"]) is not bool:
+        raise ValueError("teacher.enable_thinking must be a boolean")
     if type(steering["continuations"]) is not int or steering["continuations"] < 1:
         raise ValueError("steering.continuations must be a positive integer")
     if type(steering["workers"]) is not int or steering["workers"] < 1:
@@ -1172,6 +1211,8 @@ class Teacher:
             estimator=estimator,
             timeout_s=self.settings["timeout_seconds"],
             retries=self.settings["retries"],
+            aggregation=self.config["steering"].get("turn_aggregation", "segment_balanced"),
+            think_weight=self.config["steering"].get("think_weight", 0.5),
         )
 
     def generate_intervention(self, messages, seed, tokenizer=None):
@@ -1239,7 +1280,12 @@ class Teacher:
         # (`finish_reason == "length"` while `enable_thinking` is True), automatically re-query at
         # the same prefix with `enable_thinking: False` so the teacher immediately emits its tool call,
         # while preserving the clean opening problem-decomposition paragraphs from the initial <think>.
-        if choice.get("finish_reason") == "length" and template.get("enable_thinking"):
+        generation_history = []
+        if (choice.get("finish_reason") == "length" and template.get("enable_thinking")
+                and self.settings.get("thinking_fallback", "retry_without_thinking") == "retry_without_thinking"):
+            # Retain the full unsuccessful response, not just the short pedagogical
+            # excerpt used by the legacy fallback. This keeps every generated token.
+            generation_history.append({"request_options": {**options, **extras}, "response": raw})
             initial_msg = choice.get("message") or {}
             initial_reasoning = (initial_msg.get("reasoning") or initial_msg.get("reasoning_content") or "").strip()
             if initial_reasoning:
@@ -1281,6 +1327,9 @@ class Teacher:
             raise InfrastructureError("teacher", "Teacher server returned invalid token log-probabilities")
         active_tokenizer = tokenizer if tokenizer is not None else self.tokenizer
         raw_text = active_tokenizer.decode(ids, skip_special_tokens=False) if active_tokenizer is not None else ""
+        for previous in generation_history:
+            previous_ids = previous["response"]["choices"][0].get("token_ids") or []
+            previous["raw_assistant_text"] = active_tokenizer.decode(previous_ids, skip_special_tokens=False) if active_tokenizer else ""
         return {
             "request_options": {**options, **extras},
             "response": raw,
@@ -1289,6 +1338,7 @@ class Teacher:
             "generation_attempts": attempts,
             "thinking_fallback_used": thinking_fallback_used,
             "fallback_reasoning": fallback_reasoning,
+            "generation_history": generation_history,
         }
 
 
@@ -1352,6 +1402,7 @@ def steering_plan(config, grades_dir):
             for row in snapshot["failed_episodes"]
         ],
         "selection_method": config["steering"]["selection_method"],
+        "methodology": steering_methodology(config),
         "estimator": config["steering"]["estimator"],
         "continuations_per_candidate": config["steering"]["continuations"],
         "acceptance_threshold": config["steering"]["acceptance_threshold"],
@@ -1611,7 +1662,12 @@ def steer_single_episode(
                 estimator=steering_cfg["estimator"],
                 selection_method=steering_cfg["selection_method"],
                 turn_segment_stats=scoring.get("turn_segment_stats"),
+                aggregation=steering_cfg.get("turn_aggregation", "segment_balanced"),
+                think_weight=steering_cfg.get("think_weight", 0.5),
+                use_candidate_baseline_floor=steering_cfg.get("use_candidate_baseline_floor", True),
+                prefix_trust=steering_cfg.get("prefix_trust", "excess"),
             )
+            selection["methodology"] = steering_methodology(config)
             selection["turn_token_divergences"] = scoring["turn_token_divergences"]
             selection["teacher_turn_logprobs"] = scoring["teacher_turn_logprobs"]
             selection["scoring_requests"] = scoring["scoring_requests"]
@@ -2051,6 +2107,10 @@ def _steering_summary(directory):
                 t_usage = record["teacher_intervention"]["response"].get("usage") or {}
                 usage["teacher_intervention_prompt_tokens"] += t_usage.get("prompt_tokens", 0)
                 usage["teacher_intervention_completion_tokens"] += t_usage.get("completion_tokens", 0)
+                for previous in record["teacher_intervention"].get("generation_history", []):
+                    previous_usage = previous.get("response", {}).get("usage") or {}
+                    usage["teacher_intervention_prompt_tokens"] += previous_usage.get("prompt_tokens", 0)
+                    usage["teacher_intervention_completion_tokens"] += previous_usage.get("completion_tokens", 0)
             for cont in record.get("continuations") or []:
                 usage["student_continuation_tokens"] += cont.get("student_continuation_tokens", 0)
                 usage["student_continuation_turns"] += cont.get("student_continuation_turns", 0)
@@ -2144,6 +2204,7 @@ def run_steering(config, grades_dir, directory, resume, environment):
                 shutil.copyfile(ROOT / "src" / name, directory / "source" / name)
             save_json(directory / "config.json", config)
             save_json(directory / "environment.json", environment)
+            save_provenance(directory, environment)
             save_json(directory / "tool_schemas.json", TOOL_SCHEMAS)
             run = {
                 "schema_version": 1,
@@ -2151,6 +2212,8 @@ def run_steering(config, grades_dir, directory, resume, environment):
                 "created_at_utc": utc_now(),
                 "grades_directory": os.path.relpath(grades_dir, directory),
                 "source_grades": snapshot,
+                "methodology": steering_methodology(config),
+                "git": environment.get("git"),
                 "config_sha256": json_sha256(config),
                 "source_sha256": hashes,
                 "reader": identity,

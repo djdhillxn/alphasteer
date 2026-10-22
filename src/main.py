@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from importlib.metadata import distributions
 from pathlib import Path
 
-from data import download_frames, load_frames, save_json
+from data import download_frames, load_frames, save_json, save_provenance
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -78,7 +78,9 @@ def prepare_run(config):
     output = ROOT / "runs" / datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_%f")
     output.mkdir(parents=True, exist_ok=False)
     save_json(output / "config.json", config)
-    save_json(output / "environment.json", environment_info("setup"))
+    environment = environment_info("setup")
+    save_json(output / "environment.json", environment)
+    save_provenance(output, environment)
     print(f"Prepared {config['experiment']}: {output}")
     print("Saved config.json and environment.json. No models loaded or training started.")
     return output
@@ -89,7 +91,7 @@ def main():
     parser.add_argument("action", nargs="?", default="setup", choices=(
         "setup", "download", "inspect", "serve", "baseline", "summary", "trajectory",
         "check-tools", "serve-judge", "grade", "grade-summary",
-        "serve-teacher", "steer", "steer-summary", "explore",
+        "serve-teacher", "steer", "steer-summary", "explore", "prepare-training", "training-plan",
     ))
     parser.add_argument("--config", type=Path, help="JSON settings; resume defaults to the saved run settings")
     parser.add_argument("--show-config", action="store_true", help="Print settings without running an action")
@@ -120,6 +122,20 @@ def main():
             from explorer import serve_explorer
 
             serve_explorer(args.runs_dir, args.port)
+            return
+        if args.action in ("prepare-training", "training-plan"):
+            from training import prepare_training_data, training_plan
+
+            if args.run is None:
+                raise ValueError("Supply --run STEERING_OR_PREPARED_DATA_DIRECTORY")
+            if args.action == "prepare-training":
+                if args.output is None:
+                    raise ValueError("Supply --output NEW_TRAINING_DATA_DIRECTORY")
+                result = prepare_training_data(ROOT / args.run.expanduser(), ROOT / args.output.expanduser())
+            else:
+                settings = load_config(args.config or ROOT / "configs/training.json", args.experiment, args.seed)
+                result = training_plan(settings, ROOT / args.run.expanduser())
+            print(json.dumps(result, indent=2, ensure_ascii=False))
             return
         directory = ROOT / args.run.expanduser() if args.run is not None else None
         output = ROOT / args.output.expanduser() if args.output is not None else None

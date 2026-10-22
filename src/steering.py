@@ -156,6 +156,78 @@ def compute_turn_divergence(token_divergences, action_mask=None):
     return float((masked_sum / active_token_count).item())
 
 
+THINK_END_TOKEN_ID = 151668
+
+
+def compute_segment_turn_divergence(
+    token_divergences,
+    assistant_token_ids=None,
+    think_end_token_id=THINK_END_TOKEN_ID,
+    think_weight=0.5,
+):
+    """Compute segment-demarcated turn divergences (d_think, d_action, d_all, and balanced d_s).
+
+    In Qwen3 (`--reasoning-parser qwen3`), every completed assistant turn I_s is demarcated by
+    the special closing tag `</think>` (token ID 151668) into two distinct semantic segments:
+      1. Thinking segment I_{s,think} = token_ids[:think_end_pos]:
+         The internal Chain-of-Thought scratchpad (`<think> ... </think>`), which typically
+         spans 500 to 3,500 tokens.
+      2. Action segment I_{s,action} = token_ids[think_end_pos:]:
+         The externalized ReAct decision (`<tool_call>...</tool_call>` or final answer),
+         which typically spans only 40 to 150 tokens.
+
+    An unweighted average over all tokens in I_s (`d_all`) gives ~95% weight to `<think>`
+    verbosity and only ~5% weight to the actual tool-call/action decision. By computing
+    the mean Reverse-KL divergence separately on `I_{s,think}` (`d_think`) and `I_{s,action}`
+    (`d_action`) and combining them with equal segment weight (`think_weight = 0.5`), both
+    reasoning drift inside `<think>` and tool-call/premature-stopping drift in `<tool_call>`
+    contribute equally to the turn divergence `d_s`.
+    """
+    div_tensor = torch.as_tensor(token_divergences, dtype=torch.float32)
+    total_tokens = int(div_tensor.numel())
+    if total_tokens == 0:
+        return {
+            "d": 0.0,
+            "d_all": 0.0,
+            "d_think": 0.0,
+            "d_action": 0.0,
+            "think_tokens": 0,
+            "action_tokens": 0,
+        }
+
+    d_all = compute_turn_divergence(div_tensor)
+    ids = list(assistant_token_ids) if assistant_token_ids is not None else []
+    if len(ids) == total_tokens and think_end_token_id in ids:
+        think_end_pos = ids.index(think_end_token_id) + 1
+        think_slice = div_tensor[:think_end_pos]
+        action_slice = div_tensor[think_end_pos:]
+        think_tokens = int(think_slice.numel())
+        action_tokens = int(action_slice.numel())
+        d_think = compute_turn_divergence(think_slice) if think_tokens > 0 else 0.0
+        d_action = compute_turn_divergence(action_slice) if action_tokens > 0 else 0.0
+        if think_tokens > 0 and action_tokens > 0:
+            w_t = float(think_weight)
+            d_balanced = w_t * d_think + (1.0 - w_t) * d_action
+        else:
+            d_balanced = d_all
+    else:
+        # Either thinking was disabled (no </think> token) or generation truncated inside <think>.
+        think_tokens = total_tokens
+        action_tokens = 0
+        d_think = d_all
+        d_action = d_all
+        d_balanced = d_all
+
+    return {
+        "d": float(d_balanced),
+        "d_all": float(d_all),
+        "d_think": float(d_think),
+        "d_action": float(d_action),
+        "think_tokens": think_tokens,
+        "action_tokens": action_tokens,
+    }
+
+
 def compute_turn_divergences_from_spans(sequence_token_divergences, assistant_turn_spans):
     """Compute [d_1, ..., d_S] from a full trajectory token divergence tensor and turn spans.
 
@@ -246,19 +318,28 @@ def compute_drift_onset_scores(turn_divergences, baseline_floor=0.0):
     }
 
 
-def resolve_candidate_turn_indices(num_turns, final_turn_has_tool_calls=False, candidate_indices=None):
+def resolve_candidate_turn_indices(
+    num_turns,
+    final_turn_has_tool_calls=False,
+    candidate_indices=None,
+    exclude_final_answer_turn=False,
+):
     """Determine the candidate steering turn set T_cand (0-indexed).
 
-    In our paper formulation, for a standard S-turn trajectory where turns 0 .. S-2
-    issue search/browse tool calls and the final turn S-1 synthesizes the final answer,
-    T_cand = {0, ..., S-2} (or {1, ..., S-1} in 1-based notation) so that at least one
-    student continuation turn follows the teacher's single-turn intervention.
+    In failed multi-turn ReAct episodes, two distinct failure topologies occur:
+      1. Upstream query/reasoning failure at an early turn s < S-1.
+      2. Premature termination at the final turn s = S-1, where the student made valid
+         tool calls on turns 0 .. S-2 and then prematurely emitted a wrong final answer on
+         turn S-1 instead of issuing the required next-hop search/browse tool call.
+    Keeping all turns {0, ..., num_turns - 1} in T_cand by default (`exclude_final_answer_turn=False`)
+    allows the teacher to intervene at turn S-1 with a corrective next-hop tool call while
+    preserving the student's valid earlier turns 0 .. S-2, after which the student resumes at
+    turn S to synthesize the verified final answer.
 
     Edge cases handled gracefully:
     - If `candidate_indices` is explicitly supplied, validate and use it directly.
-    - If `num_turns == 1` or `final_turn_has_tool_calls` is True (e.g., an episode that
-      exhausted its turn budget while still calling tools), all turns {0, ..., num_turns - 1}
-      are eligible candidates.
+    - If `exclude_final_answer_turn` is True and `num_turns > 1` and `not final_turn_has_tool_calls`,
+      returns `list(range(num_turns - 1))`.
     """
     if num_turns <= 0:
         raise ValueError("num_turns must be >= 1.")
@@ -269,11 +350,10 @@ def resolve_candidate_turn_indices(num_turns, final_turn_has_tool_calls=False, c
             raise ValueError(f"No valid candidate_indices in {candidate_indices} for num_turns={num_turns}.")
         return valid
 
-    if num_turns == 1 or final_turn_has_tool_calls:
-        return list(range(num_turns))
+    if exclude_final_answer_turn and num_turns > 1 and not final_turn_has_tool_calls:
+        return list(range(num_turns - 1))
 
-    # Standard multi-turn episode ending in a final answer turn: exclude the final answer turn.
-    return list(range(num_turns - 1))
+    return list(range(num_turns))
 
 
 def select_steering_turn(
@@ -484,6 +564,10 @@ def score_episode_with_hf_teacher(
         device = next(teacher_model.parameters()).device
 
     turn_divergences = []
+    turn_all_divergences = []
+    turn_think_divergences = []
+    turn_action_divergences = []
+    turn_segment_stats = []
     turn_token_divergences = []
     teacher_turn_logprobs = []
 
@@ -495,6 +579,17 @@ def score_episode_with_hf_teacher(
 
         if prefix_len == 0 or assistant_len == 0:
             turn_divergences.append(0.0)
+            turn_all_divergences.append(0.0)
+            turn_think_divergences.append(0.0)
+            turn_action_divergences.append(0.0)
+            turn_segment_stats.append({
+                "d": 0.0,
+                "d_all": 0.0,
+                "d_think": 0.0,
+                "d_action": 0.0,
+                "think_tokens": 0,
+                "action_tokens": 0,
+            })
             turn_token_divergences.append([])
             teacher_turn_logprobs.append([])
             continue
@@ -541,11 +636,20 @@ def score_episode_with_hf_teacher(
                 estimator=estimator,
             )
 
-        turn_divergences.append(compute_turn_divergence(token_div))
+        seg = compute_segment_turn_divergence(token_div, assistant_ids)
+        turn_divergences.append(seg["d"])
+        turn_all_divergences.append(seg["d_all"])
+        turn_think_divergences.append(seg["d_think"])
+        turn_action_divergences.append(seg["d_action"])
+        turn_segment_stats.append(seg)
         turn_token_divergences.append([float(x) for x in token_div.cpu().tolist()])
 
     return {
         "turn_divergences": turn_divergences,
+        "turn_all_divergences": turn_all_divergences,
+        "turn_think_divergences": turn_think_divergences,
+        "turn_action_divergences": turn_action_divergences,
+        "turn_segment_stats": turn_segment_stats,
         "turn_token_divergences": turn_token_divergences,
         "teacher_turn_logprobs": teacher_turn_logprobs,
     }
@@ -579,6 +683,10 @@ def score_episode_with_vllm_teacher(
 
     endpoint = f"{base_url.rstrip('/')}/completions"
     turn_divergences = []
+    turn_all_divergences = []
+    turn_think_divergences = []
+    turn_action_divergences = []
+    turn_segment_stats = []
     turn_token_divergences = []
     teacher_turn_logprobs = []
     scoring_requests = []
@@ -592,6 +700,17 @@ def score_episode_with_vllm_teacher(
 
         if prefix_len == 0 or assistant_len == 0:
             turn_divergences.append(0.0)
+            turn_all_divergences.append(0.0)
+            turn_think_divergences.append(0.0)
+            turn_action_divergences.append(0.0)
+            turn_segment_stats.append({
+                "d": 0.0,
+                "d_all": 0.0,
+                "d_think": 0.0,
+                "d_action": 0.0,
+                "think_tokens": 0,
+                "action_tokens": 0,
+            })
             turn_token_divergences.append([])
             teacher_turn_logprobs.append([])
             continue
@@ -653,19 +772,30 @@ def score_episode_with_vllm_teacher(
             teacher_token_logprobs=teacher_lp,
             estimator=estimator,
         )
-        turn_divergences.append(compute_turn_divergence(token_div))
+        seg = compute_segment_turn_divergence(token_div, assistant_ids)
+        turn_divergences.append(seg["d"])
+        turn_all_divergences.append(seg["d_all"])
+        turn_think_divergences.append(seg["d_think"])
+        turn_action_divergences.append(seg["d_action"])
+        turn_segment_stats.append(seg)
         turn_token_divergences.append([float(x) for x in token_div.tolist()])
         teacher_turn_logprobs.append(teacher_lp)
         scoring_requests.append({
             "turn": item["turn"],
             "prefix_tokens": prefix_len,
             "assistant_tokens": assistant_len,
+            "think_tokens": seg["think_tokens"],
+            "action_tokens": seg["action_tokens"],
             "attempts": attempts,
             "usage": payload.get("usage") or {},
         })
 
     return {
         "turn_divergences": turn_divergences,
+        "turn_all_divergences": turn_all_divergences,
+        "turn_think_divergences": turn_think_divergences,
+        "turn_action_divergences": turn_action_divergences,
+        "turn_segment_stats": turn_segment_stats,
         "turn_token_divergences": turn_token_divergences,
         "teacher_turn_logprobs": teacher_turn_logprobs,
         "scoring_requests": scoring_requests,
@@ -746,6 +876,7 @@ def select_episode_steering_point(
     estimator="k3",
     candidate_indices=None,
     selection_method="drift_onset",
+    turn_segment_stats=None,
 ):
     """Run Drift-Onset Selection on a failed student episode and return the steering package.
 
@@ -771,17 +902,29 @@ def select_episode_steering_point(
             )
 
         turn_divergences = []
+        turn_segment_stats = []
         for item, teacher_lp in zip(turn_data, teacher_turn_logprobs):
             student_lp = item["student_token_logprobs"]
+            assistant_ids = item["assistant_token_ids"]
             if len(student_lp) == 0 or len(teacher_lp) == 0:
                 turn_divergences.append(0.0)
+                turn_segment_stats.append({
+                    "d": 0.0,
+                    "d_all": 0.0,
+                    "d_think": 0.0,
+                    "d_action": 0.0,
+                    "think_tokens": 0,
+                    "action_tokens": 0,
+                })
                 continue
             token_div = compute_token_reverse_kl_from_logprobs(
                 student_token_logprobs=student_lp,
                 teacher_token_logprobs=teacher_lp,
                 estimator=estimator,
             )
-            turn_divergences.append(compute_turn_divergence(token_div))
+            seg = compute_segment_turn_divergence(token_div, assistant_ids)
+            turn_divergences.append(seg["d"])
+            turn_segment_stats.append(seg)
 
     # Check whether the final turn in the episode issued tool calls (e.g. turn budget exhausted)
     # or whether it was a terminal answer synthesis turn.
@@ -793,6 +936,20 @@ def select_episode_steering_point(
         final_turn_has_tool_calls=final_turn_has_tool_calls,
         selection_method=selection_method,
     )
+
+    if turn_segment_stats and len(turn_segment_stats) == len(selection["per_turn_metrics"]):
+        selection["d_all"] = [float(s["d_all"]) for s in turn_segment_stats]
+        selection["d_think"] = [float(s["d_think"]) for s in turn_segment_stats]
+        selection["d_action"] = [float(s["d_action"]) for s in turn_segment_stats]
+        for idx, seg in enumerate(turn_segment_stats):
+            selection["per_turn_metrics"][idx].update({
+                "d_all": float(seg["d_all"]),
+                "d_think": float(seg["d_think"]),
+                "d_action": float(seg["d_action"]),
+                "think_tokens": int(seg["think_tokens"]),
+                "action_tokens": int(seg["action_tokens"]),
+                "has_tool_calls": bool(turn_data[idx]["has_tool_calls"]),
+            })
 
     context = extract_steering_context(episode, selection["selected_turn"])
     return {
@@ -1453,6 +1610,7 @@ def steer_single_episode(
                 turn_divergences=scoring["turn_divergences"],
                 estimator=steering_cfg["estimator"],
                 selection_method=steering_cfg["selection_method"],
+                turn_segment_stats=scoring.get("turn_segment_stats"),
             )
             selection["turn_token_divergences"] = scoring["turn_token_divergences"]
             selection["teacher_turn_logprobs"] = scoring["teacher_turn_logprobs"]
@@ -1560,11 +1718,13 @@ def steer_single_episode(
             record["teacher_intervention"] = teacher_step
 
             # Build the spliced state h^+ = append(h_{s*}, tilde{a}_{s*}, tilde{o}_{s*}).
-            # By default (`strip_teacher_reasoning_for_student == False`), preserve the teacher's
-            # <think> decomposition trace in `spliced_messages` so the student can see how the
-            # teacher decomposed the multi-hop problem and continue the search chain.
+            # By default (`strip_teacher_reasoning_for_student == True`), strip the teacher's
+            # internal <think> scratchpad from `spliced_messages` before passing to the student so
+            # unverified intermediate guesses inside the teacher's <think> cannot anchor or mislead
+            # the student's continuation turns, while still preserving the full teacher reasoning
+            # and token IDs in `record["teacher_intervention"]` and `accepted_steering.jsonl`.
             spliced_teacher_msg = dict(teacher_assistant_msg)
-            if steering_cfg.get("strip_teacher_reasoning_for_student", False):
+            if steering_cfg.get("strip_teacher_reasoning_for_student", True):
                 spliced_teacher_msg.pop("reasoning", None)
             spliced_messages = build_teacher_steered_messages(
                 selection,
@@ -1839,9 +1999,17 @@ def _steering_summary(directory):
                 "selected_d": sel["selected_d"],
                 "selected_delta": sel["selected_delta"],
                 "selected_w": sel["selected_w"],
+                "baseline_floor": sel.get("baseline_floor"),
                 "futurebridge_turn": sel["futurebridge_turn"],
                 "differs_from_futurebridge": sel["differs_from_futurebridge"],
                 "selection_mode": sel["selection_mode"],
+                "d": sel.get("d"),
+                "d_all": sel.get("d_all"),
+                "d_think": sel.get("d_think"),
+                "d_action": sel.get("d_action"),
+                "delta": sel.get("delta"),
+                "w": sel.get("w"),
+                "sigma": sel.get("sigma"),
             })
 
         if record and status == "completed" and record.get("validation"):

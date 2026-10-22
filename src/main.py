@@ -205,7 +205,7 @@ def main():
                 if args.dry_run:
                     print(json.dumps(plan(config), indent=2))
                 else:
-                    directory = directory or ROOT / "runs" / datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_%f")
+                    directory = directory or output or ROOT / "runs" / datetime.now(timezone.utc).strftime("%Y-%m-%d_%H-%M-%S_%f")
                     print(f"Run directory: {directory}", flush=True)
                     summary = run_baseline(config, directory, args.resume, environment_info("baseline"))
                     print(json.dumps(summary, indent=2))

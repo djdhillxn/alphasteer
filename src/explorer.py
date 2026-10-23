@@ -3,6 +3,9 @@
 This module deliberately imports no model or API clients. The browser sees saved
 measurements, never a fresh rollout or a recomputed steering decision. Run links
 come from run.json, so several steering experiments can share the same baseline.
+
+The optional browser calculator labels hypothetical decisions separately from
+recorded artifacts and never assigns them unobserved continuation outcomes.
 """
 
 import argparse
@@ -10,6 +13,7 @@ import ast
 import hashlib
 import io
 import json
+import math
 import re
 import zipfile
 from collections import Counter
@@ -22,6 +26,19 @@ from data import file_sha256, json_sha256, load_json, read_jsonl, reasoning_info
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = Path(__file__).resolve().parent
+
+
+def selection_projection(selection):
+    """Send scalar turn measurements without copying large causal contexts.
+
+    The browser's what-if calculator consumes this projection. Recorded selection
+    and validation stay authoritative; hypothetical choices never acquire the
+    rescue outcome observed at a different intervention boundary.
+    """
+    return {key: value for key, value in selection.items() if key not in {
+        "turn_token_divergences", "teacher_turn_logprobs", "scoring_requests",
+        "replaced_student_turn", "prompt_token_ids", "steering_messages", "prompt_text",
+    }}
 
 
 def contained(root, path):
@@ -133,12 +150,21 @@ def experiment_metadata(root, chain):
                         defaults[(node.name, argument.arg)] = ast.literal_eval(default)
                     except ValueError:
                         pass
-    audit = []
+    audit, selection_records = [], []
     candidate_rows = rows(directory / "candidates.jsonl")
     for row in candidate_rows:
         if not row.get("candidate_file"):
             continue
         record = load_json(contained(root, directory / row["candidate_file"]))
+        if record.get("selection"):
+            continuations = record.get("continuations") or []
+            selection_records.append({
+                "question_id": record["question_id"], "attempt": record["attempt"],
+                "status": record.get("status"), "validation": record.get("validation"),
+                "selection": selection_projection(record["selection"]),
+                "student_resumed": any(c.get("student_continuation_turns", 0) > 0 for c in continuations),
+                "has_continuations": bool(continuations),
+            })
         teacher = record.get("teacher_intervention")
         if not teacher or not teacher.get("response"):
             continue
@@ -167,7 +193,8 @@ def experiment_metadata(root, chain):
               "fallbacks": sum(r["fallback_used"] for r in audit),
               "correct_continuations": sum(r.get("successful_continuations", 0) for r in candidate_rows),
               "total_continuations": sum(r.get("total_continuations", 0) for r in candidate_rows)}
-    return {"stages": stages, "methodology": method, "teacher_audit": audit, "teacher_counts": counts}
+    return {"stages": stages, "methodology": method, "teacher_audit": audit, "teacher_counts": counts,
+            "selection_records": selection_records}
 
 
 def compare_runs(root, left, right):
@@ -417,10 +444,7 @@ def trajectory(root, name, question_id, attempt, retry=None):
     selection = candidate.get("selection") or {}
     # Never send scoring requests, repeated prefixes, or token arrays with every
     # page load. Downloads retain the complete original JSON without projection.
-    selection = {k: v for k, v in selection.items() if k not in {
-        "turn_token_divergences", "teacher_turn_logprobs", "scoring_requests",
-        "replaced_student_turn", "prompt_token_ids", "steering_messages", "prompt_text",
-    }}
+    selection = selection_projection(selection)
     spliced = candidate.get("spliced_state") or {}
     message_index = selection.get("message_count_before", 0)
     spliced_messages = spliced.get("spliced_messages") or []
@@ -459,14 +483,73 @@ def trajectory(root, name, question_id, attempt, retry=None):
         "initial_messages": [m for m in (episode or {}).get("messages", []) if m.get("role") in ("system", "user")],
         "initial_prompt": ((episode or {}).get("turns") or [{}])[0].get("response", {}).get("prompt_text"),
         "grade": loaded["grade"], "selection": selection or None,
+        "divergence_diagnostics": divergence_diagnostics(loaded),
         "teacher": teacher_display,
         "passed_teacher_message": passed_teacher,
         "teacher_prompt": (candidate.get("teacher_intervention") or {}).get("response", {}).get("prompt_text"),
         "continuations": continuations, "validation": candidate.get("validation"),
         "candidate_status": candidate.get("status"), "steer_retry": candidate.get("steer_retry"),
+        "infrastructure_errors": [
+            {"continuation": c.get("continuation"), "service": c["error"].get("service"),
+             "message": c["error"].get("message")}
+            for c in candidate.get("continuations") or []
+            if isinstance(c.get("error"), dict)
+        ],
         "retries": loaded["retries"], "warnings": loaded["warnings"],
         "files": {kind: p.relative_to(root).as_posix() if p else None for kind, p in loaded["files"].items()},
     }
+
+
+def divergence_diagnostics(loaded):
+    """Summarize only aligned saved tokens; never infer full-vocabulary KL.
+
+    A sum of turn means measures a different quantity from a sum over generated
+    tokens. Return both, with strict-before and through-current prefixes, so the
+    explorer can demonstrate the distinction without treating tool observations
+    as generated tokens. The signed log-ratio is k1; saved nonnegative scores may
+    be k3 or absolute gaps depending on the original collection configuration.
+    """
+    selection = (loaded["candidate"] or {}).get("selection") or {}
+    scores = selection.get("turn_token_divergences") or []
+    teacher = selection.get("teacher_turn_logprobs") or []
+    turns = (loaded["episode"] or {}).get("turns") or []
+    result, cumulative_score, cumulative_gap, cumulative_tokens, cumulative_turn_d = [], 0.0, 0.0, 0, 0.0
+    for index, turn in enumerate(turns):
+        student = [p.get("logprob") for p in (choice(turn).get("logprobs") or {}).get("content") or []]
+        div = scores[index] if index < len(scores) else []
+        teacher_lp = teacher[index] if index < len(teacher) else []
+        if not div or len(div) != len(student) or len(div) != len(teacher_lp):
+            result.append({"turn": index, "available": False})
+            # Once a turn is unmeasured, no later prefix may silently omit it.
+            cumulative_score = cumulative_gap = cumulative_tokens = cumulative_turn_d = None
+            continue
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in div + student + teacher_lp):
+            result.append({"turn": index, "available": False})
+            cumulative_score = cumulative_gap = cumulative_tokens = cumulative_turn_d = None
+            continue
+        gaps = [s - t for s, t in zip(student, teacher_lp)]
+        mass, gap, count = sum(div), sum(gaps), len(div)
+        item = {
+            "turn": index, "available": True, "tokens": count,
+            "token_score_sum": mass, "signed_gap_sum": gap, "signed_gap_mean": gap / count,
+            "max_token_score": max(div), "top_token_share": max(div) / mass if mass else 0.0,
+            "exp_cap_tokens": sum(t - s > 20 for s, t in zip(student, teacher_lp)),
+            "prior_token_score_sum": cumulative_score, "prior_signed_gap_sum": cumulative_gap,
+            "prior_tokens": cumulative_tokens, "prior_turn_d_sum": cumulative_turn_d,
+        }
+        if cumulative_tokens is not None:
+            cumulative_score += mass
+            cumulative_gap += gap
+            cumulative_tokens += count
+            saved_d = selection.get("d") or []
+            cumulative_turn_d = (cumulative_turn_d + saved_d[index]
+                                 if cumulative_turn_d is not None and index < len(saved_d) else None)
+        item.update({"through_token_score_sum": cumulative_score, "through_signed_gap_sum": cumulative_gap,
+                     "through_tokens": cumulative_tokens, "through_turn_d_sum": cumulative_turn_d,
+                     "through_token_score_mean": cumulative_score / cumulative_tokens if cumulative_tokens else None,
+                     "through_signed_gap_mean": cumulative_gap / cumulative_tokens if cumulative_tokens else None})
+        result.append(item)
+    return result
 
 
 def token_data(loaded, turn_index):

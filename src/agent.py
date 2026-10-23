@@ -60,6 +60,80 @@ def validate_config(config):
         raise ValueError("inference.top_k must be -1, 0, or a positive integer")
     if not all(public_url(tools[key]) for key in ("search_url", "jina_url")):
         raise ValueError("Search and Jina endpoints must be HTTP(S) URLs")
+    validate_cuda_devices(settings, "inference")
+    performance_server_options(settings)
+
+
+def validate_cuda_devices(settings, section):
+    """Check the optional GPU pinning of one vLLM server.
+
+    `cuda_visible_devices` is a comma-separated list of physical GPU indices such as "0" or
+    "0,1", or null to inherit the shell's CUDA_VISIBLE_DEVICES. Pinning lets the 32B
+    teacher/judge and the 4B student occupy separate GPUs of one VM, so every steering phase
+    runs in a single command instead of stopping one server to start the other. Tensor
+    parallelism needs at least as many visible GPUs as shards.
+    """
+    devices = settings.get("cuda_visible_devices")
+    if devices is None:
+        return
+    if not isinstance(devices, str) or not re.fullmatch(r"\d+(,\d+)*", devices):
+        raise ValueError(f"{section}.cuda_visible_devices must be null or a list such as \"0\" or \"0,1\"")
+    if len(devices.split(",")) < settings["tensor_parallel_size"]:
+        raise ValueError(f"{section}.cuda_visible_devices exposes fewer GPUs than tensor_parallel_size")
+    if len(set(devices.split(","))) != len(devices.split(",")):
+        raise ValueError(f"{section}.cuda_visible_devices must contain distinct GPU indices")
+
+
+def performance_server_options(settings):
+    """Keep the throughput controls consistent across the three serving entry points.
+
+    Chunking schedules a long prefill across iterations without shortening its prompt.
+    BF16 weights and the automatic (model dtype) KV cache retain the existing precision.
+    The token budget controls work per scheduler iteration, not the context/output budget.
+    Missing settings preserve compatibility with saved configurations from earlier runs.
+    """
+    budget = settings.get("max_num_batched_tokens", 8192)
+    if type(budget) is not int or budget < settings["max_num_seqs"]:
+        raise ValueError("max_num_batched_tokens must be an integer at least max_num_seqs")
+    return ["--enable-chunked-prefill", "--max-num-batched-tokens", str(budget),
+            "--kv-cache-dtype", "auto"]
+
+
+def model_api_key(config, role):
+    """Resolve authentication consistently when teacher and judge share one server.
+
+    A single server has one credential. Either role's environment variable can supply it;
+    conflicting values are rejected before requests or server startup. Secrets remain in
+    memory and the process environment, outside saved configurations and dry-run output.
+    """
+    key = os.environ.get(role.upper() + "_API_KEY")
+    teacher, judge = config.get("teacher"), config.get("judge")
+    if (role in ("teacher", "judge") and teacher and judge
+            and teacher["base_url"].rstrip("/") == judge["base_url"].rstrip("/")):
+        other = os.environ.get("JUDGE_API_KEY" if role == "teacher" else "TEACHER_API_KEY")
+        if key and other and key != other:
+            raise ValueError("A shared teacher/judge server requires matching TEACHER_API_KEY and JUDGE_API_KEY, or only one set")
+        key = key or other
+    return key
+
+
+def server_environment(settings, api_key):
+    """Build the environment for a local vLLM server process.
+
+    The configured GPU list overrides an inherited CUDA_VISIBLE_DEVICES so that the saved
+    configuration, not shell state, records where each model ran. FlashInfer's optional
+    top-k/top-p sampler stays disabled by default because its warmup needs nvcc (see GCP.md);
+    vLLM then uses its other GPU sampler with the same sampling parameters.
+    """
+    environment = os.environ.copy()
+    environment.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    if settings.get("cuda_visible_devices") is not None:
+        environment["CUDA_VISIBLE_DEVICES"] = settings["cuda_visible_devices"]
+    if api_key:
+        environment["VLLM_API_KEY"] = api_key
+    else:
+        environment.pop("VLLM_API_KEY", None)
+    return environment
 
 
 def server_command(config):
@@ -80,23 +154,28 @@ def server_command(config):
         "--max-num-seqs", str(settings["max_num_seqs"]),
         "--enable-auto-tool-choice", "--tool-call-parser", "hermes", "--reasoning-parser", "qwen3",
         "--generation-config", "vllm", "--logprobs-mode", "raw_logprobs",
-    ]
+        # Every agent turn resends the whole conversation. Prefix caching reuses the KV blocks
+        # of the unchanged history, so only the newest assistant/tool tokens are prefilled.
+        # It is vLLM V1's default; stating it keeps the saved command explicit. Cached blocks
+        # hold the same keys/values, so prompts, sampling, and budgets are unchanged.
+        "--enable-prefix-caching",
+    ] + performance_server_options(settings)
 
 
 def serve(config, dry_run=False):
     command = server_command(config)
+    key = model_api_key(config, "student")
+    devices = config["inference"].get("cuda_visible_devices")
+    prefix = f"CUDA_VISIBLE_DEVICES={devices} " if devices is not None else ""
     if dry_run:
-        print(shlex.join(command))
+        print(prefix + "VLLM_USE_FLASHINFER_SAMPLER=0 " + shlex.join(command))
         return
     from importlib.metadata import version
 
     # CUDA wheel metadata can append a local build suffix such as +cu129.
     if sys.platform != "linux" or version("vllm").split("+", 1)[0] != VLLM_VERSION:
         raise ValueError("Use Linux and the pinned requirements-gpu.txt environment")
-    environment = os.environ.copy()
-    if environment.get("STUDENT_API_KEY"):
-        environment["VLLM_API_KEY"] = environment["STUDENT_API_KEY"]
-    subprocess.run(command, env=environment, check=True)
+    subprocess.run(command, env=server_environment(config["inference"], key), check=True)
 
 
 def selected_records(config):
@@ -131,7 +210,7 @@ class Student:
         self.settings = config["inference"]
         self.retries = config["tools"]["retries"]
         base = self.settings["base_url"].rstrip("/")
-        key = os.environ.get("STUDENT_API_KEY", "EMPTY")
+        key = model_api_key(config, "student") or "EMPTY"
         self.http = httpx.Client(headers={"Authorization": "Bearer " + key}, timeout=self.settings["timeout_seconds"])
         self.root_url = base[:-3]
         self.client = OpenAI(base_url=base, api_key=key, timeout=self.settings["timeout_seconds"], max_retries=0)

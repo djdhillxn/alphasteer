@@ -145,12 +145,9 @@ def main():
             raise ValueError("Supply steer --run GRADES --output STEERING (output is optional for --dry-run)")
         if args.resume and args.action in ("grade", "steer") and output is None:
             raise ValueError(f"{args.action} --resume requires --output DIRECTORY")
-        if args.action in ("serve-judge", "grade"):
-            default_config = ROOT / "configs/judge.json"
-        elif args.action in ("serve-teacher", "steer"):
-            default_config = ROOT / "configs/steering.json"
-        else:
-            default_config = ROOT / "configs/default.json"
+        # One configuration file describes the student, teacher, judge, tools, and dataset
+        # for every collection stage. Resume still reads the run's own saved config.json.
+        default_config = ROOT / "configs/default.json"
         saved_config = (output if args.action in ("grade", "steer") else directory) / "config.json" if args.resume else default_config
         config_path = args.config or saved_config
         config = load_config(config_path, args.experiment, args.seed)
@@ -188,6 +185,8 @@ def main():
             from grading import grade_run, grading_plan, grading_summary, serve_judge
 
             if args.action == "serve-judge":
+                # The same Qwen3-32B process grades and steers; start it once with the
+                # teacher launcher so `steer` can also use it without a restart.
                 serve_judge(config, args.dry_run)
             elif args.action == "grade":
                 result = grading_plan(config, directory) if args.dry_run else grade_run(

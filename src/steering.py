@@ -18,13 +18,14 @@ from urllib.parse import urlparse
 import torch
 import torch.nn.functional as F
 
-from agent import ROOT, VLLM_VERSION, Student, attempt_key, episode_seed, utc_now, validate_config
+from agent import ROOT, VLLM_VERSION, Student, attempt_key, episode_seed, model_api_key, performance_server_options, server_environment, utc_now, validate_config, validate_cuda_devices
 from data import file_sha256, json_sha256, load_json, read_jsonl, save_bytes, save_json, save_provenance, steering_methodology
 from grading import (
     EXCLUDED_STATUSES,
     MODEL_FAILURES,
     Judge,
     format_assessment,
+    judge_shares_teacher_server,
     validate_judge_config,
 )
 from tools import InfrastructureError, REQUIRED_ENV, TOOL_SCHEMAS, WebTools, public_url, request_with_retries, tool_environment
@@ -774,7 +775,11 @@ def score_episode_with_vllm_teacher(
             if token_info is None:
                 token_info = entry.get(token_id)
             if token_info is None:
-                token_info = next(iter(entry.values()))
+                # A top-ranked alternative is not the sampled student's token. Substituting
+                # it would silently corrupt the KL estimate and intervention selection.
+                raise InfrastructureError(
+                    "teacher_score", f"Missing sampled token {token_id} at position {pos}.", attempts,
+                )
             if isinstance(token_info, dict) and "logprob" in token_info:
                 val = float(token_info["logprob"])
             else:
@@ -1094,6 +1099,10 @@ def validate_steering_config(config):
     if ("strip_teacher_reasoning_for_student" in steering
             and type(steering["strip_teacher_reasoning_for_student"]) is not bool):
         raise ValueError("steering.strip_teacher_reasoning_for_student must be a boolean")
+    validate_cuda_devices(teacher, "teacher")
+    performance_server_options(teacher)
+    # Raises if teacher and judge share an endpoint but disagree on the model they expect there.
+    judge_shares_teacher_server(config)
 
 
 def teacher_server_command(config):
@@ -1123,26 +1132,27 @@ def teacher_server_command(config):
         "--max-num-seqs", str(settings["max_num_seqs"]),
         "--enable-auto-tool-choice", "--tool-call-parser", "hermes", "--reasoning-parser", "qwen3",
         "--generation-config", "vllm", "--logprobs-mode", "raw_logprobs",
-    ]
+        # Interventions, judge requests, and continuations reuse long shared prefixes. vLLM
+        # recomputes (rather than reads from cache) any request that asks for prompt
+        # log-probabilities, so drift scoring still receives every prompt position.
+        "--enable-prefix-caching",
+    ] + performance_server_options(settings)
 
 
 def serve_teacher(config, dry_run=False):
     """Launch the teacher vLLM OpenAI-compatible server on Linux GPU machines."""
     command = teacher_server_command(config)
+    key = model_api_key(config, "teacher")
+    devices = config["teacher"].get("cuda_visible_devices")
+    prefix = f"CUDA_VISIBLE_DEVICES={devices} " if devices is not None else ""
     if dry_run:
-        print("VLLM_USE_FLASHINFER_SAMPLER=0 " + shlex.join(command))
+        print(prefix + "VLLM_USE_FLASHINFER_SAMPLER=0 " + shlex.join(command))
         return
     from importlib.metadata import version
 
     if sys.platform != "linux" or version("vllm").split("+", 1)[0] != VLLM_VERSION:
         raise ValueError("Use Linux and the pinned requirements-gpu.txt environment")
-    environment = os.environ.copy()
-    environment.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
-    if environment.get("TEACHER_API_KEY"):
-        environment["VLLM_API_KEY"] = environment["TEACHER_API_KEY"]
-    else:
-        environment.pop("VLLM_API_KEY", None)
-    subprocess.run(command, env=environment, check=True)
+    subprocess.run(command, env=server_environment(config["teacher"], key), check=True)
 
 
 class Teacher:
@@ -1157,7 +1167,7 @@ class Teacher:
         self.config = config
         self.settings = config["teacher"]
         base = self.settings["base_url"].rstrip("/")
-        key = os.environ.get("TEACHER_API_KEY", "EMPTY")
+        key = model_api_key(config, "teacher") or "EMPTY"
         self.http = httpx.Client(headers={"Authorization": "Bearer " + key}, timeout=self.settings["timeout_seconds"])
         self.client = OpenAI(base_url=base, api_key=key, timeout=self.settings["timeout_seconds"], max_retries=0)
         self.root_url = base[:-3]
@@ -1855,34 +1865,54 @@ def steer_single_episode(
 
             spliced = record["spliced_state"]
             num_continuations = steering_cfg["continuations"]
-            continuations = []
-            infra_error_seen = False
+            if stop.is_set():
+                record["status"] = "interrupted"
+                return record
 
-            for cont_idx in range(num_continuations):
-                if stop.is_set():
-                    record["status"] = "interrupted"
-                    return record
-                cont_record = run_student_continuation(
-                    config=config,
-                    task=task,
-                    question_id=question_id,
-                    attempt=attempt,
-                    continuation_idx=cont_idx,
-                    initial_messages=spliced["spliced_messages"],
-                    initial_turns=spliced["spliced_turns"],
-                    initial_tool_calls=spliced["tool_calls_after_teacher"],
-                    initial_generated_tokens=spliced["generated_tokens_after_teacher"],
-                    initial_search_queries=spliced["search_queries_after_teacher"],
-                    student=student,
-                    web=web,
-                    stop=stop,
-                )
-                cont_record["grade"] = None
-                if cont_record["status"] in EXCLUDED_STATUSES:
-                    infra_error_seen = True
-                continuations.append(cont_record)
-                record["continuations"] = continuations
-                save_json(record_path, record)
+            # The M Monte Carlo continuations are independent given h^+: each has its own
+            # deterministic seed (keyed by continuation index), its own message list, and
+            # shares only the thread-safe student client and tool cache. Running them
+            # concurrently lets vLLM batch their decoding instead of idling the GPU while
+            # one rollout waits on a web tool. Results are stored by index, so ordering,
+            # seeds, and the rescue-rate estimate are identical to sequential execution.
+            # Seeds and the estimator definition are preserved; changed GPU batching and
+            # live web timing can still change sampled outputs and the observed rescue rate.
+            continuations = [None] * num_continuations
+            pool = ThreadPoolExecutor(max_workers=num_continuations)
+            try:
+                futures = {
+                    pool.submit(
+                        run_student_continuation,
+                        config=config,
+                        task=task,
+                        question_id=question_id,
+                        attempt=attempt,
+                        continuation_idx=cont_idx,
+                        initial_messages=spliced["spliced_messages"],
+                        initial_turns=spliced["spliced_turns"],
+                        initial_tool_calls=spliced["tool_calls_after_teacher"],
+                        initial_generated_tokens=spliced["generated_tokens_after_teacher"],
+                        initial_search_queries=spliced["search_queries_after_teacher"],
+                        student=student,
+                        web=web,
+                        stop=stop,
+                    ): cont_idx
+                    for cont_idx in range(num_continuations)
+                }
+                for future in as_completed(futures):
+                    cont_record = future.result()
+                    cont_record["grade"] = None
+                    continuations[futures[future]] = cont_record
+                    # Checkpoint finished rollouts as they arrive, in continuation order.
+                    record["continuations"] = [c for c in continuations if c is not None]
+                    save_json(record_path, record)
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+
+            if stop.is_set():
+                record["status"] = "interrupted"
+                return record
+            infra_error_seen = any(c["status"] in EXCLUDED_STATUSES for c in continuations)
 
             if infra_error_seen:
                 record["status"] = "infrastructure_error"

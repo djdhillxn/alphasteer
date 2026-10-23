@@ -9,10 +9,11 @@ import shutil
 import subprocess
 import sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse
 
-from agent import ROOT, VLLM_VERSION, attempt_key, episode_seed, latest_episode, utc_now
+from agent import ROOT, VLLM_VERSION, attempt_key, episode_seed, latest_episode, model_api_key, performance_server_options, server_environment, utc_now, validate_cuda_devices
 from data import file_sha256, json_sha256, load_json, save_bytes, save_json, save_provenance
 from tools import InfrastructureError, public_url, request_with_retries
 
@@ -57,6 +58,34 @@ def validate_judge_config(config):
         raise ValueError("Unsupported grading policy")
     if not grading["system_prompt"].strip() or not 0 <= grading["format_reward_weight"] <= 1:
         raise ValueError("Invalid grading prompt or format reward weight")
+    # Older saved grading configurations have no worker count; they graded one answer at a time.
+    if type(grading.get("workers", 1)) is not int or grading.get("workers", 1) < 1:
+        raise ValueError("grading.workers must be a positive integer")
+    validate_cuda_devices(settings, "judge")
+    performance_server_options(settings)
+    judge_shares_teacher_server(config)
+    model_api_key(config, "judge")
+
+
+def judge_shares_teacher_server(config):
+    """Return True when the judge uses the teacher's vLLM server.
+
+    One Qwen3-32B process then serves both roles: teacher scoring/intervention and answer
+    grading. The teacher launcher is a superset of the judge launcher (it adds tool parsing
+    and raw log-probabilities, which judge requests do not use), so `serve-judge` starts that
+    same command. Sharing an endpoint with a different model or revision is a configuration
+    error, not something to resolve silently.
+    """
+    teacher, judge = config.get("teacher"), config["judge"]
+    if teacher is None or teacher["base_url"].rstrip("/") != judge["base_url"].rstrip("/"):
+        return False
+    for key in ("model", "revision", "served_model", "max_model_len", "dtype",
+                "tensor_parallel_size", "gpu_memory_utilization", "max_num_seqs", "cuda_visible_devices"):
+        if teacher.get(key) != judge.get(key):
+            raise ValueError(f"teacher and judge share {judge['base_url']} but differ in {key}")
+    if performance_server_options(teacher) != performance_server_options(judge):
+        raise ValueError("A shared teacher/judge server requires matching max_num_batched_tokens")
+    return True
 
 
 def judge_server_command(config):
@@ -75,25 +104,29 @@ def judge_server_command(config):
         "--gpu-memory-utilization", str(settings["gpu_memory_utilization"]),
         "--max-num-seqs", str(settings["max_num_seqs"]),
         "--reasoning-parser", "qwen3", "--generation-config", "vllm",
-    ]
+        # Judge prompts share the long grading system prompt; reuse its cached KV blocks.
+        "--enable-prefix-caching",
+    ] + performance_server_options(settings)
 
 
 def serve_judge(config, dry_run=False):
+    if judge_shares_teacher_server(config):
+        # Function-local import avoids the grading/steering module dependency cycle.
+        from steering import serve_teacher
+
+        return serve_teacher(config, dry_run)
     command = judge_server_command(config)
+    key = model_api_key(config, "judge")
+    devices = config["judge"].get("cuda_visible_devices")
+    prefix = f"CUDA_VISIBLE_DEVICES={devices} " if devices is not None else ""
     if dry_run:
-        print("VLLM_USE_FLASHINFER_SAMPLER=0 " + shlex.join(command))
+        print(prefix + "VLLM_USE_FLASHINFER_SAMPLER=0 " + shlex.join(command))
         return
     from importlib.metadata import version
 
     if sys.platform != "linux" or version("vllm").split("+", 1)[0] != VLLM_VERSION:
         raise ValueError("Use Linux and the pinned requirements-gpu.txt environment")
-    environment = os.environ.copy()
-    environment.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
-    if environment.get("JUDGE_API_KEY"):
-        environment["VLLM_API_KEY"] = environment["JUDGE_API_KEY"]
-    else:
-        environment.pop("VLLM_API_KEY", None)
-    subprocess.run(command, env=environment, check=True)
+    subprocess.run(command, env=server_environment(config["judge"], key), check=True)
 
 
 def reference_answers(task):
@@ -153,6 +186,7 @@ def grading_plan(config, directory):
     snapshot = source_snapshot(directory)
     statuses = Counter(entry["status"] for entry in snapshot["episodes"])
     return {"source_run": str(directory), "dataset": snapshot["dataset"],
+            "workers": config["grading"].get("workers", 1),
             "question_ids": list(dict.fromkeys(e["question_id"] for e in snapshot["episodes"])),
             "statuses": dict(statuses), "judge_requests": statuses["answered"],
             "deterministic_no_answer_failures": sum(statuses[s] for s in MODEL_FAILURES),
@@ -215,7 +249,7 @@ class Judge:
         self.config = config
         self.settings = config["judge"]
         base = self.settings["base_url"].rstrip("/")
-        key = os.environ.get("JUDGE_API_KEY", "EMPTY")
+        key = model_api_key(config, "judge") or "EMPTY"
         self.http = httpx.Client(headers={"Authorization": "Bearer " + key}, timeout=self.settings["timeout_seconds"])
         self.client = OpenAI(base_url=base, api_key=key, timeout=self.settings["timeout_seconds"], max_retries=0)
         self.root_url = base[:-3]
@@ -415,23 +449,34 @@ def grade_run(config, source, directory, resume, environment):
             save_json(directory / "run.json", run)
         judge = None
         try:
+            jobs = []
             for entry in snapshot["episodes"]:
                 if entry["status"] in EXCLUDED_STATUSES:
                     continue
                 _, previous = latest_grade(directory, entry)
                 if previous and previous["status"] == "graded":
                     continue
+                jobs.append((entry, previous))
+            # Connect once, before any worker starts, and only if some answer needs the judge.
+            if any(entry["status"] == "answered" for entry, _ in jobs):
+                judge = Judge(config)
+                if run["judge_server"] is not None and run["judge_server"] != judge.identity:
+                    raise ValueError("Judge server identity changed")
+                run["judge_server"] = judge.identity
+                save_json(directory / "run.json", run)
+
+            def grade_entry(entry, previous):
+                """Grade one attempt and write its own record file.
+
+                Each attempt has an independent request, seed, and output path, so attempts can
+                be graded concurrently. vLLM batches the concurrent requests on the GPU; the
+                temperature-0 rubric, prompt, and schema are the same as sequential grading.
+                """
                 path = source / entry["file"]
                 if file_sha256(path) != entry["sha256"]:
                     raise ValueError("Trajectory changed while grading")
                 episode = load_json(path)
                 if entry["status"] == "answered":
-                    if judge is None:
-                        judge = Judge(config)
-                        if run["judge_server"] is not None and run["judge_server"] != judge.identity:
-                            raise ValueError("Judge server identity changed")
-                        run["judge_server"] = judge.identity
-                        save_json(directory / "run.json", run)
                     result = judge.evaluate(episode)
                 else:
                     # Completed model failures have no submitted answer. Never grade an unfinished thought as an answer.
@@ -444,7 +489,16 @@ def grade_run(config, source, directory, resume, environment):
                     result["task_reward"] = int(result["verdict"]["correct"]) + config["grading"]["format_reward_weight"] * int(result["format"]["valid"])
                 output = directory / "records" / f"{attempt_key(entry['question_id'], entry['attempt'])}-g{result['grade_retry']}.json.gz"
                 save_json(output, result)
-                print(f"{entry['question_id']} attempt {entry['attempt']}: {result['status']}", flush=True)
+                return entry, result
+
+            pool = ThreadPoolExecutor(max_workers=config["grading"].get("workers", 1))
+            try:
+                futures = [pool.submit(grade_entry, entry, previous) for entry, previous in jobs]
+                for future in as_completed(futures):
+                    entry, result = future.result()
+                    print(f"{entry['question_id']} attempt {entry['attempt']}: {result['status']}", flush=True)
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
         finally:
             if judge is not None:
                 judge.close()

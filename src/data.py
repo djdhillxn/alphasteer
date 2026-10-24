@@ -1,14 +1,17 @@
 """Download FRAMES and expose readable question records for later student runs."""
 
 import ast
+import base64
 import csv
 import gzip
 import hashlib
 import json
+import os
 import re
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.request import urlopen
 
 
 def save_bytes(path, content):
@@ -227,4 +230,218 @@ def load_frames(settings, directory):
         records = [json.loads(line) for line in handle if line.strip()]
     if len(records) != manifest["record_count"] or len(records) != settings["expected_rows"]:
         raise ValueError("FRAMES question count differs from the manifest or configuration")
+    return records, manifest
+
+
+def dataset_settings(name):
+    """Read download choices without changing the active experiment configuration.
+
+    Official revisions and split sizes live in plain JSON. The registry is for
+    preparation/inspection; adding a download adapter does not silently enable a
+    new benchmark's modalities or replace its official evaluation protocol.
+    """
+    registry = load_json(Path(__file__).resolve().parents[1] / "configs/datasets.json")
+    if name not in registry["datasets"]:
+        raise ValueError(f"Unknown dataset: {name}")
+    return registry["datasets"][name]
+
+
+def decrypt_browsecomp(ciphertext, canary):
+    """Use the official SHA256-derived repeated-key XOR release convention.
+
+    This is the benchmark publisher's contamination-obfuscation format, not a
+    credential mechanism. Retain the original ciphertext and canary in the raw
+    source and source_record; only the decoded question reaches a future solver.
+    """
+    encrypted = base64.b64decode(ciphertext, validate=True)
+    key = hashlib.sha256(canary.encode("utf-8")).digest()
+    return bytes(value ^ key[index % len(key)] for index, value in enumerate(encrypted)).decode("utf-8")
+
+
+def read_browsecomp(path, settings):
+    """Preserve every official CSV field and use stable release-row identities."""
+    result = []
+    with Path(path).open(encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if not {"problem", "answer", "canary"}.issubset(reader.fieldnames or []):
+            raise ValueError("BrowseComp CSV is missing required release fields")
+        for index, row in enumerate(reader):
+            if not row["canary"]:
+                raise ValueError(f"Missing BrowseComp canary on row {index}")
+            question = decrypt_browsecomp(row["problem"], row["canary"])
+            answer = decrypt_browsecomp(row["answer"], row["canary"])
+            if not question.strip() or not answer.strip():
+                raise ValueError(f"Empty decoded BrowseComp question/answer on row {index}")
+            result.append({"id": f"browsecomp:{index}", "source_row": index,
+                           "dataset": "browsecomp", "source_split": "test",
+                           "question": question, "answer": answer, "answer_available": True,
+                           "source_revision": settings["source_sha256"], "source_record": row})
+    if len(result) != settings["expected_rows"]:
+        raise ValueError(f"Expected {settings['expected_rows']} BrowseComp rows, found {len(result)}")
+    return result
+
+
+def write_question_records(path, records):
+    """Write normalized records atomically while retaining full original fields."""
+    payload = "".join(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n" for row in records)
+    save_bytes(path, payload.encode("utf-8"))
+
+
+def download_browsecomp(settings, directory):
+    """Pin the publisher's mutable CSV URL by its independently verified SHA256."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    source = directory / "browse_comp_test_set.csv"
+    if not source.is_file() or file_sha256(source) != settings["source_sha256"]:
+        with urlopen(settings["url"], timeout=60) as response:
+            payload = response.read()
+        if hashlib.sha256(payload).hexdigest() != settings["source_sha256"]:
+            raise ValueError("Official BrowseComp release checksum changed; review the release before updating its pin")
+        save_bytes(source, payload)
+    records = read_browsecomp(source, settings)
+    prepared = directory / "questions.jsonl"
+    write_question_records(prepared, records)
+    manifest = {"format_version": 2, "name": "browsecomp", "split": "test",
+                "source_url": settings["url"], "source_revision": settings["source_sha256"],
+                "decoder_reference": settings["decoder_reference"],
+                "source_files": {source.name: file_sha256(source)},
+                "records_file": prepared.name, "records_sha256": file_sha256(prepared),
+                "record_count": len(records), "official_training_split": False,
+                "prepared_at_utc": datetime.now(timezone.utc).isoformat()}
+    save_json(directory / "manifest.json", manifest)
+    return manifest
+
+
+def read_gaia_metadata(path, settings, split, raw_directory):
+    """Normalize the official Parquet table without executing dataset-supplied code.
+
+    Test answers are hidden by the publisher: represent them as unavailable and
+    keep the original placeholder in source_record. Attachments stay on disk as
+    inert assets; downloading a .py or archive never executes or extracts it.
+    Attachment-free is a mechanical file filter, not the literature's curated
+    103-question text-only GAIA evaluation protocol.
+    """
+    import pyarrow.parquet as parquet
+
+    rows = parquet.read_table(path).to_pylist()
+    if len(rows) != settings["split_counts"][split]:
+        raise ValueError(f"GAIA {split}: expected {settings['split_counts'][split]} rows, found {len(rows)}")
+    records, seen = [], set()
+    for row in rows:
+        if not {"task_id", "Question", "Level", "Final answer", "file_name"}.issubset(row):
+            raise ValueError("GAIA metadata lacks required official columns")
+        task_id, question = row["task_id"], row["Question"]
+        if not isinstance(task_id, str) or not task_id or task_id in seen or not isinstance(question, str) or not question.strip():
+            raise ValueError("GAIA metadata contains an invalid or duplicate task")
+        seen.add(task_id)
+        answer = row["Final answer"] if split == "validation" else None
+        if split == "validation" and (not isinstance(answer, str) or not answer.strip() or answer.strip() == "?"):
+            raise ValueError(f"GAIA validation answer is unavailable for {task_id}")
+        filename = row.get("file_name") or ""
+        if not isinstance(filename, str) or (filename and (Path(filename).name != filename or filename in (".", ".."))):
+            raise ValueError(f"Unsafe GAIA attachment name for {task_id}")
+        attachment = f"{settings['release']}/{split}/{filename}" if filename else None
+        if attachment and not (Path(raw_directory) / attachment).is_file():
+            raise ValueError(f"Missing GAIA attachment for {task_id}: {attachment}")
+        records.append({"id": f"gaia:{task_id}", "source_id": task_id, "dataset": "gaia",
+                        "source_split": split, "source_revision": settings["revision"],
+                        "question": question, "answer": answer, "answer_available": split == "validation",
+                        "level": str(row["Level"]), "attachment": "raw/" + attachment if attachment else None,
+                        "attachment_free": not bool(filename), "source_record": row})
+    return records
+
+
+def download_gaia(settings, directory):
+    """Download the gated official release with explicit environment authentication.
+
+    Keep both official splits and every attachment referenced by the release.
+    Authentication stays in HF_TOKEN, never in settings, normalized rows, or
+    manifests. The dataset's own gate must be accepted on Hugging Face first.
+    """
+    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub.errors import HfHubHTTPError
+
+    token = os.environ.get("HF_TOKEN")
+    if not token:
+        raise ValueError("GAIA requires HF_TOKEN after accepting access at https://huggingface.co/datasets/gaia-benchmark/GAIA")
+    if not re.fullmatch(r"[0-9a-f]{40}", settings["revision"]):
+        raise ValueError("GAIA revision must be a full immutable Hugging Face commit")
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    raw = directory / "raw"
+    try:
+        info = HfApi().dataset_info(settings["repo_id"], revision=settings["revision"], token=token)
+        files = [entry.rfilename for entry in info.siblings if entry.rfilename == "README.md" or
+                 any(entry.rfilename.startswith(f"{settings['release']}/{split}/") and
+                     (not Path(entry.rfilename).name.startswith("metadata.") or Path(entry.rfilename).name == "metadata.parquet")
+                     for split in settings["split_counts"])]
+        if any(Path(name).is_absolute() or ".." in Path(name).parts for name in files):
+            raise ValueError("GAIA release contains an unsafe relative path")
+        snapshot_download(repo_id=settings["repo_id"], repo_type="dataset", revision=settings["revision"],
+                          allow_patterns=files, local_dir=raw, token=token)
+    except HfHubHTTPError as error:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        raise ValueError(f"Official GAIA download failed (HTTP {status}); check HF_TOKEN and accept the dataset gate. No mirror is used.") from None
+    splits = {}
+    for split in settings["split_counts"]:
+        records = read_gaia_metadata(raw / settings["release"] / split / "metadata.parquet", settings, split, raw)
+        prepared = directory / f"questions-{split}.jsonl"
+        write_question_records(prepared, records)
+        splits[split] = {"records_file": prepared.name, "records_sha256": file_sha256(prepared),
+                         "record_count": len(records), "answers_available": split == "validation",
+                         "attachment_free_count": sum(row["attachment_free"] for row in records)}
+    manifest = {"format_version": 2, "name": "gaia", "repo_id": settings["repo_id"],
+                "revision": settings["revision"], "release": settings["release"], "splits": splits,
+                "source_files": {f"raw/{name}": file_sha256(raw / name) for name in sorted(files)},
+                "official_training_split": False, "redistribution": "Private or gated storage only; see official dataset card",
+                "prepared_at_utc": datetime.now(timezone.utc).isoformat()}
+    save_json(directory / "manifest.json", manifest)
+    return manifest
+
+
+def download_dataset(settings, directory):
+    """Dispatch preparation only; no student, teacher, judge, or optimizer starts."""
+    adapters = {"frames": download_frames, "browsecomp": download_browsecomp, "gaia": download_gaia}
+    if settings["name"] not in adapters:
+        raise ValueError(f"Unsupported dataset: {settings['name']}")
+    return adapters[settings["name"]](settings, directory)
+
+
+def load_dataset(settings, directory, split=None):
+    """Verify local source and normalized checksums before returning a named split."""
+    split = split or settings["split"]
+    if settings["name"] == "frames":
+        if split != settings["split"]:
+            raise ValueError("FRAMES supplies only its official test split")
+        return load_frames(settings, directory)
+    directory = Path(directory)
+    manifest = load_json(directory / "manifest.json")
+    if manifest.get("format_version") != 2 or manifest.get("name") != settings["name"]:
+        raise ValueError("Prepared dataset identity/format differs from settings")
+    if settings["name"] == "gaia":
+        if manifest.get("repo_id") != settings["repo_id"] or manifest.get("revision") != settings["revision"] or manifest.get("release") != settings["release"]:
+            raise ValueError("Prepared GAIA release differs from configured source")
+        if split not in settings["split_counts"] or split not in manifest["splits"]:
+            raise ValueError("GAIA split must be validation or test; there is no official train split")
+        entry = manifest["splits"][split]
+        expected_count = settings["split_counts"][split]
+    elif settings["name"] == "browsecomp":
+        if (split != "test" or manifest.get("source_revision") != settings["source_sha256"]
+                or manifest.get("source_files", {}).get("browse_comp_test_set.csv") != settings["source_sha256"]):
+            raise ValueError("BrowseComp supplies only the pinned official test release")
+        entry, expected_count = manifest, settings["expected_rows"]
+    else:
+        raise ValueError("Unsupported prepared dataset")
+    for filename, expected in manifest["source_files"].items():
+        path = (directory / filename).resolve()
+        if not path.is_relative_to(directory.resolve()) or file_sha256(path) != expected:
+            raise ValueError(f"Dataset source checksum/path mismatch: {filename}")
+    filename = entry["records_file"]
+    if Path(filename).name != filename or file_sha256(directory / filename) != entry["records_sha256"]:
+        raise ValueError("Prepared question records checksum/path mismatch")
+    records = read_jsonl(directory / filename)
+    if len(records) != expected_count or entry["record_count"] != expected_count:
+        raise ValueError("Prepared question count differs from the pinned official split")
+    if len({row["id"] for row in records}) != len(records) or any(row.get("source_split") != split for row in records):
+        raise ValueError("Prepared questions have duplicate IDs or incorrect source splits")
     return records, manifest

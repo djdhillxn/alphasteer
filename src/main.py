@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from importlib.metadata import distributions
 from pathlib import Path
 
-from data import download_frames, load_frames, save_json, save_provenance
+from data import dataset_settings, download_dataset, load_dataset, load_json, save_json, save_provenance
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,7 +91,7 @@ def main():
     parser.add_argument("action", nargs="?", default="setup", choices=(
         "setup", "download", "inspect", "serve", "baseline", "summary", "trajectory",
         "check-tools", "serve-judge", "grade", "grade-summary",
-        "serve-teacher", "steer", "steer-summary", "explore", "prepare-training", "training-plan",
+        "serve-teacher", "steer", "steer-summary", "explore", "prepare-training", "combine-training", "training-plan",
     ))
     parser.add_argument("--config", type=Path, help="JSON settings; resume defaults to the saved run settings")
     parser.add_argument("--show-config", action="store_true", help="Print settings without running an action")
@@ -106,6 +106,9 @@ def main():
     for name in ("limit", "offset", "attempts", "workers"):
         parser.add_argument("--" + name, type=int, help=f"Override baseline.{name}")
     parser.add_argument("--question-id", help="Question ID for trajectory inspection, e.g. frames:0")
+    parser.add_argument("--dataset", choices=("frames", "browsecomp", "gaia"), help="Dataset to download/inspect; does not change experiment defaults")
+    parser.add_argument("--split", choices=("test", "validation"), help="Official split to inspect; download prepares the full configured release")
+    parser.add_argument("--subset", choices=("all", "attachment_free"), default="all", help="Inspection-only GAIA file filter; not the curated 103-question text-only benchmark")
     parser.add_argument("--attempt", type=int, default=0, help="Attempt index for trajectory inspection")
     parser.add_argument("--chatml", action="store_true", help="Print the exact prompt + generated text of one saved turn")
     parser.add_argument("--turn", type=int, default=-1, help="Assistant turn to show as ChatML; default is the last turn")
@@ -114,6 +117,12 @@ def main():
     args = parser.parse_args()
 
     try:
+        if args.dataset and args.action not in ("download", "inspect"):
+            raise ValueError("--dataset is for download/inspect only; FRAMES remains the active collection experiment")
+        if args.split and args.action != "inspect":
+            raise ValueError("--split selects an inspection view; download preserves every configured official split")
+        if args.subset != "all" and args.action != "inspect":
+            raise ValueError("--subset is an inspection-only view")
         if args.resume and (args.action not in ("baseline", "grade", "steer") or args.run is None):
             raise ValueError("Use --resume with baseline, grade, or steer and --run DIRECTORY")
         if args.dry_run and args.action not in ("serve", "baseline", "serve-judge", "grade", "check-tools", "serve-teacher", "steer"):
@@ -123,12 +132,16 @@ def main():
 
             serve_explorer(args.runs_dir, args.port)
             return
-        if args.action in ("prepare-training", "training-plan"):
-            from training import prepare_training_data, training_plan
+        if args.action in ("prepare-training", "combine-training", "training-plan"):
+            from training import combine_training_data, prepare_training_data, training_plan
 
-            if args.run is None:
+            if args.action == "combine-training":
+                if args.config is None or args.output is None:
+                    raise ValueError("Supply combine-training --config COLLECTION_JSON --output NEW_DIRECTORY")
+                result = combine_training_data(load_json(args.config), ROOT / args.output.expanduser())
+            elif args.run is None:
                 raise ValueError("Supply --run STEERING_OR_PREPARED_DATA_DIRECTORY")
-            if args.action == "prepare-training":
+            elif args.action == "prepare-training":
                 if args.output is None:
                     raise ValueError("Supply --output NEW_TRAINING_DATA_DIRECTORY")
                 result = prepare_training_data(ROOT / args.run.expanduser(), ROOT / args.output.expanduser())
@@ -161,15 +174,21 @@ def main():
         elif args.action == "setup":
             prepare_run(config)
         elif args.action in ("download", "inspect"):
-            directory = ROOT / Path(config["data"]["directory"]).expanduser()
+            settings = dataset_settings(args.dataset) if args.dataset else config["data"]
+            directory = ROOT / Path(settings["directory"]).expanduser()
             if args.action == "download":
-                manifest = download_frames(config["data"], directory)
-                print(f"Prepared {manifest['record_count']} FRAMES questions in {directory}")
+                manifest = download_dataset(settings, directory)
+                count = manifest.get("record_count", sum(s["record_count"] for s in manifest.get("splits", {}).values()))
+                print(f"Prepared {count} {settings['name']} questions in {directory}")
             else:
-                records, manifest = load_frames(config["data"], directory)
+                records, manifest = load_dataset(settings, directory, args.split)
+                if args.subset == "attachment_free":
+                    if settings["name"] != "gaia":
+                        raise ValueError("attachment_free is only a GAIA inspection filter")
+                    records = [record for record in records if record["attachment_free"]]
                 if args.index < 0 or args.index >= len(records) or args.count < 1:
                     raise ValueError(f"Choose --index between 0 and {len(records) - 1} and --count at least 1")
-                print(f"FRAMES: {len(records)} questions; source split: {manifest['split']}; revision: {manifest['revision']}")
+                print(f"{settings['name']}: {len(records)} questions; source split: {args.split or settings['split']}; revision: {manifest.get('revision', manifest.get('source_revision'))}; view: {args.subset}")
                 for record in records[args.index:args.index + args.count]:
                     print(json.dumps(record, indent=2, ensure_ascii=False))
         elif args.action == "check-tools":

@@ -38,7 +38,7 @@ def record_tensors(record, config, group_advantages=None):
     kd_mask = mask if record["kind"] == "student" and record["teacher_logprobs"] is not None else [0] * size
     trust = record.get("turn_metrics", {}).get("w_s", 1) if config.get("prefix_trusted_kd", False) else 1
     rescue_weight = record.get("validation", {}).get("rescue_rate", 1) if config.get("weight_steering_by_rescue_rate", False) else 1
-    advantage = (group_advantages or {}).get((record["source"]["question_id"], record["source"]["attempt"]), 0)
+    advantage = (group_advantages or {}).get((record["source"]["question_id"], record["source"].get("group_attempt", record["source"]["attempt"])), 0)
     values = {
         "input_ids": torch.tensor(prompt + response, dtype=torch.long),
         "position_ids": torch.arange(prefix + size),

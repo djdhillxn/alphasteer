@@ -4,6 +4,7 @@ openai==2.54.0
 filelock==4.2.0
 tokenizers==0.22.2
 tiktoken==0.14.0
+pyarrow==24.0.0
 
 # Base training framework; GPU engine dependencies follow the cluster setup.
 verl==0.9.1; sys_platform == "linux"

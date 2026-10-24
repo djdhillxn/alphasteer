@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "datasets": {
+    "frames": {
+      "name": "frames",
+      "repo_id": "google/frames-benchmark",
+      "revision": "58d9fb6330f3ab1316d1eca12e5e8ef23dcc22ef",
+      "filename": "test.tsv",
+      "split": "test",
+      "expected_rows": 824,
+      "directory": "data/frames"
+    },
+    "browsecomp": {
+      "name": "browsecomp",
+      "directory": "data/browsecomp",
+      "split": "test",
+      "expected_rows": 1266,
+      "url": "https://openaipublic.blob.core.windows.net/simple-evals/browse_comp_test_set.csv",
+      "source_sha256": "7b24471cd5b3eb2a46830a14802b5c029ea62f488ff75a0f88af7923d1454abf",
+      "decoder_reference": "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py"
+    },
+    "gaia": {
+      "name": "gaia",
+      "directory": "data/gaia",
+      "repo_id": "gaia-benchmark/GAIA",
+      "revision": "682dd723ee1e1697e00360edccf2366dc8418dd9",
+      "release": "2023",
+      "split": "validation",
+      "split_counts": {
+        "validation": 165,
+        "test": 301
+      }
+    }
+  }
+}

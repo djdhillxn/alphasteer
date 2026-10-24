@@ -179,6 +179,8 @@ def serve(config, dry_run=False):
 
 
 def selected_records(config):
+    if config["data"]["name"] != "frames":
+        raise ValueError("Collection remains FRAMES-only; BrowseComp/GAIA currently support download and inspection")
     records, manifest = load_frames(config["data"], ROOT / config["data"]["directory"])
     start, count = config["baseline"]["offset"], config["baseline"]["limit"]
     if start >= len(records) or start + count > len(records):

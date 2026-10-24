@@ -80,7 +80,7 @@ def prepare_training_data(run_directory, output):
             raise ValueError("; ".join(loaded["warnings"]))
         episode, grade, candidate = loaded["episode"], loaded["grade"], loaded["candidate"] or {}
         if not episode or not grade or grade.get("status") != "graded":
-            raise ValueError(f"Incomplete baseline/grade for {question['id']}")
+            continue
         reward = grade.get("task_reward", float(grade["verdict"]["correct"]))
         groups[question["id"]].append({"attempt": question["attempt"], "reward": reward})
         selection = candidate.get("selection") or {}

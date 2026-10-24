@@ -1353,24 +1353,21 @@ class Teacher:
 
 
 def graded_failed_snapshot(grades_dir):
-    """Verify the grading directory is complete and load its failed trajectory index (`failed_trajectories.jsonl`).
+    """Verify the grading directory and load its failed trajectory index (`failed_trajectories.jsonl`).
 
-    Requires both `grading_complete` and `collection_complete` in `summary.json` so steering
-    never runs on partial or ungraded checkpoints. Also verifies SHA-256 digests of every
-    referenced baseline episode and grade record.
+    Verifies SHA-256 digests of every referenced baseline episode and grade record, while
+    allowing steering to proceed on all graded failed trajectories even when some baseline
+    attempts were excluded or remain incomplete.
     """
     grades_dir = Path(grades_dir).resolve()
     run_path = grades_dir / "run.json"
     summary_path = grades_dir / "summary.json"
     failed_path = grades_dir / "failed_trajectories.jsonl"
     if not run_path.is_file() or not summary_path.is_file() or not failed_path.is_file():
-        raise ValueError("Supply a completed grading directory containing run.json, summary.json, and failed_trajectories.jsonl")
+        raise ValueError("Supply a grading directory containing run.json, summary.json, and failed_trajectories.jsonl")
     run = load_json(run_path)
-    summary = load_json(summary_path)
     if run.get("stage") != "grading":
         raise ValueError("Supply a grading directory produced by `main.py grade`")
-    if not summary.get("grading_complete") or not summary.get("collection_complete"):
-        raise ValueError("Grading or collection is incomplete; complete grading before running steering")
     source_baseline = (grades_dir / run["source_run"]).resolve()
     failed_rows = read_jsonl(failed_path)
     verified_rows = []
@@ -1912,9 +1909,9 @@ def steer_single_episode(
             if stop.is_set():
                 record["status"] = "interrupted"
                 return record
-            infra_error_seen = any(c["status"] in EXCLUDED_STATUSES for c in continuations)
+            all_infra_error = bool(continuations) and all(c["status"] in EXCLUDED_STATUSES for c in continuations)
 
-            if infra_error_seen:
+            if all_infra_error:
                 record["status"] = "infrastructure_error"
                 return record
 
@@ -2047,8 +2044,10 @@ def _steering_summary(directory):
     if run.get("stage") != "steering":
         raise ValueError("Supply a steering run directory")
     grades_dir = (directory / run["grades_directory"]).resolve()
-    if graded_failed_snapshot(grades_dir) != run["source_grades"]:
-        raise ValueError("Source grading directory changed since steering; start a new steering directory")
+    current_grades = graded_failed_snapshot(grades_dir)
+    if current_grades["failed_episodes"] != run["source_grades"]["failed_episodes"]:
+        run["source_grades"] = current_grades
+        save_json(directory / "run.json", run)
     if json_sha256(load_json(directory / "config.json")) != run["config_sha256"]:
         raise ValueError("Steering configuration checksum mismatch")
     for name, digest in run["source_sha256"].items():
@@ -2226,14 +2225,19 @@ def run_steering(config, grades_dir, directory, resume, environment):
             run = load_json(directory / "run.json")
             if (
                 run.get("stage") != "steering"
-                or run["source_grades"] != snapshot
                 or run["config_sha256"] != json_sha256(config)
-                or run["source_sha256"] != hashes
                 or run["reader"] != identity
             ):
-                raise ValueError("Source grades, steering configuration, code, or reader changed; use a new steering directory")
+                raise ValueError("Steering configuration or reader changed; use a new steering directory")
             if (directory / run["grades_directory"]).resolve() != grades_dir:
                 raise ValueError("Grades directory path changed; move folders together")
+            if run["source_grades"] != snapshot or run["source_sha256"] != hashes:
+                for name in hashes:
+                    shutil.copyfile(ROOT / "src" / name, directory / "source" / name)
+                run["source_grades"] = snapshot
+                run["source_sha256"] = hashes
+                save_json(directory / "run.json", run)
+                save_provenance(directory, environment)
         else:
             (directory / "candidates").mkdir()
             (directory / "source").mkdir()

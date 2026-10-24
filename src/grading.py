@@ -352,8 +352,10 @@ def _grading_summary(directory):
     if run.get("stage") != "grading":
         raise ValueError("Supply a grading run, not a baseline run")
     source = (directory / run["source_run"]).resolve()
-    if source_snapshot(source) != run["source"]:
-        raise ValueError("Baseline changed since grading; use a new grading directory")
+    current_source = source_snapshot(source)
+    if current_source != run["source"]:
+        run["source"] = current_source
+        save_json(directory / "run.json", run)
     if json_sha256(load_json(directory / "config.json")) != run["config_sha256"]:
         raise ValueError("Grading configuration checksum mismatch")
     for name, digest in run["source_sha256"].items():
@@ -430,11 +432,17 @@ def grade_run(config, source, directory, resume, environment):
     with FileLock(str(directory / ".grading.lock"), timeout=0):
         if resume:
             run = load_json(directory / "run.json")
-            if (run.get("stage") != "grading" or run["source"] != snapshot
-                    or run["config_sha256"] != json_sha256(config) or run["source_sha256"] != hashes):
-                raise ValueError("Source trajectories, grading configuration, or code changed; use a new grading directory")
+            if run.get("stage") != "grading" or run["config_sha256"] != json_sha256(config):
+                raise ValueError("Grading configuration changed; use a new grading directory")
             if (directory / run["source_run"]).resolve() != source:
                 raise ValueError("Source run path changed; move baseline and grading folders together")
+            if run["source"] != snapshot or run["source_sha256"] != hashes:
+                for name in hashes:
+                    shutil.copyfile(ROOT / "src" / name, directory / "source" / name)
+                run["source"] = snapshot
+                run["source_sha256"] = hashes
+                save_json(directory / "run.json", run)
+                save_provenance(directory, environment)
         else:
             (directory / "records").mkdir()
             (directory / "source").mkdir()

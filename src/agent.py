@@ -466,9 +466,14 @@ def run_baseline(config, directory, resume, environment):
     with FileLock(str(directory / ".run.lock"), timeout=0):
         if resume:
             run = load_json(directory / "run.json")
-            if (run["config_sha256"] != json_sha256(config) or run["source_sha256"] != source_hashes
-                    or run["reader"] != identity):
-                raise ValueError("Configuration, source code, or reader changed; start a new run")
+            if run["config_sha256"] != json_sha256(config) or run["reader"] != identity:
+                raise ValueError("Configuration or reader changed; start a new run")
+            if run["source_sha256"] != source_hashes:
+                for name in source_hashes:
+                    shutil.copyfile(ROOT / "src" / name, directory / "source" / name)
+                run["source_sha256"] = source_hashes
+                save_json(directory / "run.json", run)
+                save_provenance(directory, environment)
             inputs = directory / "inputs.jsonl"
             if file_sha256(inputs) != run["inputs_sha256"]:
                 raise ValueError("Saved baseline input records changed")

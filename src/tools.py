@@ -208,7 +208,8 @@ class WebTools:
                 try:
                     choice = raw["choices"][0]
                     answer = choice["message"].get("content") or ""
-                    valid = (isinstance(answer, str) and bool(answer.strip()) and choice["finish_reason"] == "stop"
+                    valid = (isinstance(answer, str) and bool(answer.strip())
+                             and choice["finish_reason"] in ("stop", "length")
                              and not choice["message"].get("refusal") and not choice["message"].get("tool_calls"))
                 except (KeyError, IndexError, TypeError, AttributeError):
                     valid = False

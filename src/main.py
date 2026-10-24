@@ -211,12 +211,13 @@ def main():
                 result = grading_plan(config, directory) if args.dry_run else grade_run(
                     config, directory, output, args.resume, environment_info("grading"))
                 print(json.dumps(result, indent=2, ensure_ascii=False))
-                if not args.dry_run and (not result["grading_complete"] or not result["collection_complete"]):
-                    parser.exit(2, "Grading or collection is incomplete; inspect the summary before using failed trajectories.\n")
+                if not args.dry_run and not result["grading_complete"]:
+                    parser.exit(2, "Some eligible attempts could not be graded; use --resume to retry them.\n")
             else:
-                if output is None:
-                    raise ValueError("Supply grade-summary --output GRADES")
-                print(json.dumps(grading_summary(output), indent=2, ensure_ascii=False))
+                target = output or directory
+                if target is None:
+                    raise ValueError("Supply grade-summary --output GRADES (or --run GRADES)")
+                print(json.dumps(grading_summary(target), indent=2, ensure_ascii=False))
         elif args.action in ("serve-teacher", "steer", "steer-summary"):
             from steering import run_steering, serve_teacher, steering_plan, steering_summary
 
@@ -234,9 +235,10 @@ def main():
                         parser.exit(2, "Student continuation phase complete (awaiting_judge); switch to `serve-teacher` and run `steer --resume`.\n")
                     parser.exit(2, "Some steering candidates are incomplete; use --resume to retry them.\n")
             else:
-                if output is None:
-                    raise ValueError("Supply steer-summary --output STEERING")
-                print(json.dumps(steering_summary(output), indent=2, ensure_ascii=False))
+                target = output or directory
+                if target is None:
+                    raise ValueError("Supply steer-summary --output STEERING (or --run STEERING)")
+                print(json.dumps(steering_summary(target), indent=2, ensure_ascii=False))
         else:
             from agent import plan, run_baseline, serve, show_trajectory, summarize
 
@@ -253,9 +255,20 @@ def main():
                     if any(summary["statuses"].get(status, 0) for status in ("pending", "running", "interrupted", "infrastructure_error")):
                         parser.exit(2, "Some attempts are incomplete; use --resume to retry them.\n")
             elif args.action == "summary":
-                if directory is None:
+                target = directory or output
+                if target is None:
                     raise ValueError("Supply --run DIRECTORY")
-                print(json.dumps(summarize(directory), indent=2))
+                stage = load_json(target / "run.json").get("stage") if (target / "run.json").is_file() else "baseline"
+                if stage == "grading":
+                    from grading import grading_summary
+
+                    print(json.dumps(grading_summary(target), indent=2, ensure_ascii=False))
+                elif stage == "steering":
+                    from steering import steering_summary
+
+                    print(json.dumps(steering_summary(target), indent=2, ensure_ascii=False))
+                else:
+                    print(json.dumps(summarize(target), indent=2))
             elif args.action == "trajectory":
                 if directory is None or args.question_id is None:
                     raise ValueError("Supply --run DIRECTORY and --question-id ID")

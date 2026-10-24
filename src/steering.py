@@ -379,6 +379,7 @@ def select_steering_turn(
     selection_method="drift_onset",
     use_candidate_baseline_floor=True,
     prefix_trust="excess",
+    exclude_final_answer_turn=False,
 ):
     """Select the single steering turn s* via Drift-Onset Selection (Equation 5 & Algorithm 1).
 
@@ -407,6 +408,7 @@ def select_steering_turn(
         num_turns=num_turns,
         final_turn_has_tool_calls=final_turn_has_tool_calls,
         candidate_indices=candidate_indices,
+        exclude_final_answer_turn=exclude_final_answer_turn,
     )
     cand_index_tensor = torch.tensor(candidates, dtype=torch.long, device=d_raw.device)
     cand_d_raw = d_raw.index_select(0, cand_index_tensor)
@@ -906,6 +908,7 @@ def select_episode_steering_point(
     think_weight=0.5,
     use_candidate_baseline_floor=True,
     prefix_trust="excess",
+    exclude_final_answer_turn=False,
 ):
     """Run Drift-Onset Selection on a failed student episode and return the steering package.
 
@@ -966,6 +969,7 @@ def select_episode_steering_point(
         selection_method=selection_method,
         use_candidate_baseline_floor=use_candidate_baseline_floor,
         prefix_trust=prefix_trust,
+        exclude_final_answer_turn=exclude_final_answer_turn,
     )
 
     if turn_segment_stats and len(turn_segment_stats) == len(selection["per_turn_metrics"]):
@@ -1086,6 +1090,8 @@ def validate_steering_config(config):
         raise ValueError("steering.prefix_trust must be excess, raw, or none")
     if type(choices["use_candidate_baseline_floor"]) is not bool:
         raise ValueError("steering.use_candidate_baseline_floor must be a boolean")
+    if type(choices["exclude_final_answer_turn"]) is not bool:
+        raise ValueError("steering.exclude_final_answer_turn must be a boolean")
     if choices["thinking_fallback"] not in ("disabled", "retry_without_thinking"):
         raise ValueError("teacher.thinking_fallback must be disabled or retry_without_thinking")
     if type(teacher["enable_thinking"]) is not bool:
@@ -1680,6 +1686,7 @@ def steer_single_episode(
                 think_weight=steering_cfg.get("think_weight", 0.5),
                 use_candidate_baseline_floor=steering_cfg.get("use_candidate_baseline_floor", True),
                 prefix_trust=steering_cfg.get("prefix_trust", "excess"),
+                exclude_final_answer_turn=steering_cfg.get("exclude_final_answer_turn", False),
             )
             selection["methodology"] = steering_methodology(config)
             selection["turn_token_divergences"] = scoring["turn_token_divergences"]

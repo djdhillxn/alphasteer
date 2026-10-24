@@ -65,6 +65,7 @@ def steering_methodology(config):
         "turn_aggregation": settings.get("turn_aggregation", "segment_balanced"),
         "think_weight": settings.get("think_weight", 0.5),
         "use_candidate_baseline_floor": settings.get("use_candidate_baseline_floor", True),
+        "exclude_final_answer_turn": settings.get("exclude_final_answer_turn", False),
         "prefix_trust": settings.get("prefix_trust", "excess"),
         "teacher_thinking_enabled": config.get("teacher", {}).get("enable_thinking"),
         "thinking_fallback": config.get("teacher", {}).get("thinking_fallback", "retry_without_thinking"),
@@ -406,8 +407,58 @@ NON_ENGLISH_SCRIPT_RE = re.compile(
 )
 
 
+def stratify_deepforge_records(records, settings):
+    """Deterministically stratify strict-English DeepForge records across depths 1..4."""
+    schedule = [int(depth) for depth in settings["depth_schedule"]]
+    if not schedule or any(depth not in (1, 2, 3, 4) for depth in schedule):
+        raise ValueError("DeepForge depth_schedule must be a non-empty list of depths in 1..4")
+    schedule_counts = Counter(schedule)
+    by_depth = {1: [], 2: [], 3: [], 4: []}
+    for row in sorted(records, key=lambda item: int(item["source_row"])):
+        by_depth[int(row["depth"])].append({**row, "source_split": "train"})
+    actual_depths = {str(depth): len(by_depth[depth]) for depth in (1, 2, 3, 4)}
+    if actual_depths != settings["depth_counts"]:
+        raise ValueError(f"DeepForge strict-English depth counts {actual_depths} differ from pinned {settings['depth_counts']}")
+    rng = random.Random(settings["stratification_seed"])
+    for depth in (1, 2, 3, 4):
+        rng.shuffle(by_depth[depth])
+    cursors = {1: 0, 2: 0, 3: 0, 4: 0}
+    full_blocks = min(
+        len(by_depth[depth]) // count
+        for depth, count in schedule_counts.items()
+        if count > 0
+    )
+    train_records = []
+    for _ in range(full_blocks):
+        for depth in schedule:
+            item = dict(by_depth[depth][cursors[depth]])
+            item["stratified_index"] = len(train_records)
+            train_records.append(item)
+            cursors[depth] += 1
+    stratified_prefix_rows = len(train_records)
+    if "stratified_prefix_rows" in settings and stratified_prefix_rows != settings["stratified_prefix_rows"]:
+        raise ValueError(f"Expected {settings['stratified_prefix_rows']} stratified prefix rows, built {stratified_prefix_rows}")
+    active_depths = [depth for depth in (1, 2, 3, 4) if schedule_counts[depth] > 0]
+    while any(cursors[depth] < len(by_depth[depth]) for depth in active_depths):
+        for depth in schedule:
+            if cursors[depth] < len(by_depth[depth]):
+                item = dict(by_depth[depth][cursors[depth]])
+                item["stratified_index"] = len(train_records)
+                train_records.append(item)
+                cursors[depth] += 1
+    for depth in (1, 2, 3, 4):
+        while cursors[depth] < len(by_depth[depth]):
+            item = dict(by_depth[depth][cursors[depth]])
+            item["stratified_index"] = len(train_records)
+            train_records.append(item)
+            cursors[depth] += 1
+    if len(train_records) != settings["expected_rows"]:
+        raise ValueError(f"Expected {settings['expected_rows']} strict-English DeepForge rows, built {len(train_records)}")
+    return train_records, {"depth_counts": actual_depths, "stratified_prefix_rows": stratified_prefix_rows}
+
+
 def read_deepforge(path, settings):
-    """Normalize OffSeeker/DeepForge QA and build the SSPO-stratified English training pool.
+    """Normalize OffSeeker/DeepForge QA and build the stratified English training pool.
 
     The upstream repository (OffSeeker/DeepForge) bundles deepforge-qa.jsonl (~66K QA
     pairs), deepforge-sft.jsonl, and deepforge-dpo.jsonl into a single root directory
@@ -425,14 +476,13 @@ def read_deepforge(path, settings):
         `answer`, `original_question`, `entity`, `extra_info.transition_path`, or any
         scraped property string in `extra_info.entity_dict`.
 
-    Depth stratification (SSPO 1.5 : 3.5 : 3.5 : 1.5 ratio):
-        Following SSPO (Wu et al., 2026, §4.1), we stratify the strict English pool
-        across reasoning depths 1, 2, 3, and 4 in the exact ratio 1.5 : 3.5 : 3.5 : 1.5
-        (equivalently 3 : 7 : 7 : 3 per 20-question block). Within each depth bucket,
-        questions are deterministically shuffled using `stratification_seed` and then
-        interleaved using the 20-element `depth_schedule` so that any contiguous
-        `offset`/`limit` slice (e.g. 100, 500, or 3,000 questions) has the same
-        15% / 35% / 35% / 15% multi-hop difficulty mix.
+    Depth stratification:
+        Within each depth bucket (1..4), strict-English questions are deterministically
+        shuffled using `stratification_seed` and interleaved using `depth_schedule`
+        (by default the Phase-1 40% / 50% / 10% / 0% 1-hop/2-hop-heavy schedule
+        `[1, 2, 1, 2, 3, 1, 2, 1, 2, 2, 1, 2, 1, 2, 3, 1, 2, 1, 2, 2]`, or the SSPO
+        1.5 : 3.5 : 3.5 : 1.5 schedule) so that any contiguous `offset`/`limit` slice
+        (e.g. 100, 500, or 3,000 questions) has a consistent multi-hop difficulty mix.
 
     Compact task payload:
         The raw `extra_info.entity_dict` (~7 KB of scraped entity descriptions per row)
@@ -441,10 +491,7 @@ def read_deepforge(path, settings):
         and never carry unredacted synthesis graph dumps.
     """
     required = {"question", "answer", "original_question", "entity", "depth", "extra_info", "source"}
-    schedule = [int(depth) for depth in settings["depth_schedule"]]
-    if len(schedule) != 20 or Counter(schedule) != {1: 3, 2: 7, 3: 7, 4: 3}:
-        raise ValueError("DeepForge depth_schedule must be a 20-item 3:7:7:3 (1.5:3.5:3.5:1.5) schedule over depths 1..4")
-    all_records, by_depth, seen_questions, language_counts = [], {1: [], 2: [], 3: [], 4: []}, set(), Counter()
+    all_records, strict_en_records, seen_questions, language_counts = [], [], set(), Counter()
     with Path(path).open(encoding="utf-8") as handle:
         for index, line in enumerate(handle):
             if not line.strip():
@@ -500,43 +547,11 @@ def read_deepforge(path, settings):
             }
             all_records.append(base_record)
             if language == "en":
-                by_depth[depth].append({**base_record, "source_split": "train"})
+                strict_en_records.append({**base_record, "source_split": "train"})
     if len(all_records) != settings["raw_expected_rows"]:
         raise ValueError(f"Expected {settings['raw_expected_rows']} raw DeepForge rows, found {len(all_records)}")
-    actual_depths = {str(depth): len(by_depth[depth]) for depth in (1, 2, 3, 4)}
-    if actual_depths != settings["depth_counts"]:
-        raise ValueError(f"DeepForge strict-English depth counts {actual_depths} differ from pinned {settings['depth_counts']}")
-    rng = random.Random(settings["stratification_seed"])
-    for depth in (1, 2, 3, 4):
-        rng.shuffle(by_depth[depth])
-    cursors = {1: 0, 2: 0, 3: 0, 4: 0}
-    full_blocks = min(
-        len(by_depth[1]) // 3,
-        len(by_depth[2]) // 7,
-        len(by_depth[3]) // 7,
-        len(by_depth[4]) // 3,
-    )
-    train_records = []
-    for _ in range(full_blocks):
-        for depth in schedule:
-            item = dict(by_depth[depth][cursors[depth]])
-            item["stratified_index"] = len(train_records)
-            train_records.append(item)
-            cursors[depth] += 1
-    stratified_prefix_rows = len(train_records)
-    if stratified_prefix_rows != settings["stratified_prefix_rows"]:
-        raise ValueError(f"Expected {settings['stratified_prefix_rows']} stratified prefix rows, built {stratified_prefix_rows}")
-    while any(cursors[depth] < len(by_depth[depth]) for depth in (1, 2, 3, 4)):
-        for depth in schedule:
-            if cursors[depth] < len(by_depth[depth]):
-                item = dict(by_depth[depth][cursors[depth]])
-                item["stratified_index"] = len(train_records)
-                train_records.append(item)
-                cursors[depth] += 1
-    if len(train_records) != settings["expected_rows"]:
-        raise ValueError(f"Expected {settings['expected_rows']} strict-English DeepForge rows, built {len(train_records)}")
-    return train_records, all_records, {"language_counts": dict(language_counts), "depth_counts": actual_depths,
-                                        "stratified_prefix_rows": stratified_prefix_rows}
+    train_records, stats = stratify_deepforge_records(strict_en_records, settings)
+    return train_records, all_records, {"language_counts": dict(language_counts), **stats}
 
 
 def download_deepforge(settings, directory):
@@ -664,13 +679,10 @@ def load_dataset(settings, directory, split=None):
         if (manifest.get("repo_id") != settings["repo_id"]
                 or manifest.get("revision") != settings["revision"]
                 or manifest.get("source_files", {}).get(settings["filename"]) != settings["source_sha256"]
-                or manifest.get("stratification_seed") != settings["stratification_seed"]
-                or manifest.get("depth_schedule") != list(settings["depth_schedule"])
-                or manifest.get("depth_counts") != settings["depth_counts"]
-                or manifest.get("stratified_prefix_rows") != settings["stratified_prefix_rows"]):
-            raise ValueError("Prepared DeepForge release or stratification differs from configured source")
+                or manifest.get("depth_counts") != settings["depth_counts"]):
+            raise ValueError("Prepared DeepForge release differs from configured source")
         if split not in ("train", "all") or split not in manifest.get("splits", {}):
-            raise ValueError("DeepForge split must be train (strict-English SSPO-stratified) or all (full release)")
+            raise ValueError("DeepForge split must be train (strict-English stratified) or all (full release)")
         entry = manifest["splits"][split]
         expected_count = settings["expected_rows"] if split == "train" else settings["raw_expected_rows"]
     else:
@@ -688,8 +700,25 @@ def load_dataset(settings, directory, split=None):
     if len({row["id"] for row in records}) != len(records) or any(row.get("source_split") != split for row in records):
         raise ValueError("Prepared questions have duplicate IDs or incorrect source splits")
     if settings["name"] == "deepforge" and split == "train":
+        if (manifest.get("stratification_seed") != settings["stratification_seed"]
+                or manifest.get("depth_schedule") != list(settings["depth_schedule"])
+                or manifest.get("stratified_prefix_rows") != settings["stratified_prefix_rows"]):
+            records, re_stats = stratify_deepforge_records(records, settings)
+            manifest = {
+                **manifest,
+                "stratification_seed": settings["stratification_seed"],
+                "depth_schedule": list(settings["depth_schedule"]),
+                "stratified_prefix_rows": re_stats["stratified_prefix_rows"],
+                "splits": {
+                    **manifest["splits"],
+                    "train": {
+                        **manifest["splits"]["train"],
+                        "stratified_prefix_rows": re_stats["stratified_prefix_rows"],
+                    },
+                },
+            }
         schedule = settings["depth_schedule"]
         prefix = settings["stratified_prefix_rows"]
         if any(records[index].get("depth") != schedule[index % len(schedule)] for index in range(prefix)):
-            raise ValueError("Prepared DeepForge train split violates the pinned SSPO depth schedule")
+            raise ValueError("Prepared DeepForge train split violates the configured depth schedule")
     return records, manifest

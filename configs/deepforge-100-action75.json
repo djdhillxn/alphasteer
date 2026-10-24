@@ -70,6 +70,7 @@
     "turn_aggregation": "segment_balanced",
     "think_weight": 0.25,
     "use_candidate_baseline_floor": true,
+    "exclude_final_answer_turn": true,
     "prefix_trust": "excess"
   },
   "judge": {
@@ -128,9 +129,9 @@
     "split": "train",
     "raw_expected_rows": 66003,
     "expected_rows": 35672,
-    "stratified_prefix_rows": 21760,
+    "stratified_prefix_rows": 8160,
     "stratification_seed": 42,
-    "depth_schedule": [2, 3, 1, 2, 3, 4, 2, 3, 2, 3, 1, 2, 3, 4, 2, 3, 1, 2, 3, 4],
+    "depth_schedule": [1, 2, 1, 2, 3, 1, 2, 1, 2, 2, 1, 2, 1, 2, 3, 1, 2, 1, 2, 2],
     "depth_counts": {
       "1": 3265,
       "2": 14030,

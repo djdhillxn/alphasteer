@@ -105,6 +105,10 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Show a serving, collection, grading, steering, or tool-check plan without API calls")
     for name in ("limit", "offset", "attempts", "workers"):
         parser.add_argument("--" + name, type=int, help=f"Override baseline.{name}")
+    parser.add_argument("--think-weight", type=float, help="Override steering.think_weight in [0, 1] (e.g. 0.25 for 25%% reasoning / 75%% action)")
+    parser.add_argument("--turn-aggregation", choices=("segment_balanced", "token_mean", "thinking_only", "action_only"), help="Override steering.turn_aggregation")
+    parser.add_argument("--selection-method", choices=("drift_onset", "futurebridge_max"), help="Override steering.selection_method")
+    parser.add_argument("--prefix-trust", choices=("excess", "raw", "none"), help="Override steering.prefix_trust")
     parser.add_argument("--question-id", help="Question ID for trajectory inspection, e.g. frames:0")
     parser.add_argument("--dataset", choices=("frames", "browsecomp", "gaia", "deepforge"), help="Dataset to download/inspect; does not change experiment defaults")
     parser.add_argument("--split", choices=("train", "test", "validation", "all"), help="Official split to inspect; download prepares the full configured release")
@@ -169,6 +173,11 @@ def main():
                 if "baseline" not in config:
                     raise ValueError(f"--{name} requires a baseline configuration")
                 config["baseline"][name] = getattr(args, name)
+        for name in ("think_weight", "turn_aggregation", "selection_method", "prefix_trust"):
+            if getattr(args, name) is not None:
+                if "steering" not in config:
+                    raise ValueError(f"--{name.replace('_', '-')} requires a steering configuration")
+                config["steering"][name] = getattr(args, name)
         if args.show_config:
             print(json.dumps(config, indent=2, ensure_ascii=False))
         elif args.action == "setup":

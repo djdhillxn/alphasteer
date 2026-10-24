@@ -1,9 +1,9 @@
 {
-  "experiment": "deepforge_100_qwen3_4b_student_qwen3_32b_teacher_action75",
+  "experiment": "deepforge_100_qwen3_8b_student_qwen3_32b_teacher_action75",
   "seed": 42,
   "models": {
-    "student": "Qwen/Qwen3-4B",
-    "student_revision": "1cfa9a7208912126459214e8b04321603b3df60c",
+    "student": "Qwen/Qwen3-8B",
+    "student_revision": "b968826d9c46dd6066d109eabc6255188de91218",
     "teacher": "Qwen/Qwen3-32B",
     "teacher_revision": "9216db5781bf21249d130ec9da846c4624c16137"
   },
@@ -13,7 +13,7 @@
   },
   "inference": {
     "base_url": "http://127.0.0.1:8000/v1",
-    "served_model": "qwen3-4b",
+    "served_model": "qwen3-8b",
     "tensor_parallel_size": 1,
     "dtype": "bfloat16",
     "max_model_len": 32768,

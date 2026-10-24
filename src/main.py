@@ -106,8 +106,8 @@ def main():
     for name in ("limit", "offset", "attempts", "workers"):
         parser.add_argument("--" + name, type=int, help=f"Override baseline.{name}")
     parser.add_argument("--question-id", help="Question ID for trajectory inspection, e.g. frames:0")
-    parser.add_argument("--dataset", choices=("frames", "browsecomp", "gaia"), help="Dataset to download/inspect; does not change experiment defaults")
-    parser.add_argument("--split", choices=("test", "validation"), help="Official split to inspect; download prepares the full configured release")
+    parser.add_argument("--dataset", choices=("frames", "browsecomp", "gaia", "deepforge"), help="Dataset to download/inspect; does not change experiment defaults")
+    parser.add_argument("--split", choices=("train", "test", "validation", "all"), help="Official split to inspect; download prepares the full configured release")
     parser.add_argument("--subset", choices=("all", "attachment_free"), default="all", help="Inspection-only GAIA file filter; not the curated 103-question text-only benchmark")
     parser.add_argument("--attempt", type=int, default=0, help="Attempt index for trajectory inspection")
     parser.add_argument("--chatml", action="store_true", help="Print the exact prompt + generated text of one saved turn")

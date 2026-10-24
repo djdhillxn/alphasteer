@@ -7,8 +7,10 @@ import gzip
 import hashlib
 import json
 import os
+import random
 import re
 import tempfile
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import urlopen
@@ -399,9 +401,231 @@ def download_gaia(settings, directory):
     return manifest
 
 
+NON_ENGLISH_SCRIPT_RE = re.compile(
+    r"[\u0400-\u052f\u0590-\u08ff\u0900-\u109f\u1700-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
+)
+
+
+def read_deepforge(path, settings):
+    """Normalize OffSeeker/DeepForge QA and build the SSPO-stratified English training pool.
+
+    The upstream repository (OffSeeker/DeepForge) bundles deepforge-qa.jsonl (~66K QA
+    pairs), deepforge-sft.jsonl, and deepforge-dpo.jsonl into a single root directory
+    with incompatible schemas, which causes Hugging Face's default dataset builder to
+    fail with a cast error. Reading deepforge-qa.jsonl directly from its pinned commit
+    bypasses that schema conflict while preserving every release row.
+
+    Language filtering:
+        OffSeeker synthesized tasks across both English and Chinese web graphs. Some
+        rows have English question/answer text translated from Chinese entity graphs
+        or Chinese scraped web properties (`extra_info.entity_dict`), which cannot be
+        resolved reliably through English search queries alone. A record is admitted
+        to the strict English training pool (`language == "en"`) only when zero CJK,
+        Cyrillic, Arabic, Indic, or Thai script characters appear in `question`,
+        `answer`, `original_question`, `entity`, `extra_info.transition_path`, or any
+        scraped property string in `extra_info.entity_dict`.
+
+    Depth stratification (SSPO 1.5 : 3.5 : 3.5 : 1.5 ratio):
+        Following SSPO (Wu et al., 2026, §4.1), we stratify the strict English pool
+        across reasoning depths 1, 2, 3, and 4 in the exact ratio 1.5 : 3.5 : 3.5 : 1.5
+        (equivalently 3 : 7 : 7 : 3 per 20-question block). Within each depth bucket,
+        questions are deterministically shuffled using `stratification_seed` and then
+        interleaved using the 20-element `depth_schedule` so that any contiguous
+        `offset`/`limit` slice (e.g. 100, 500, or 3,000 questions) has the same
+        15% / 35% / 35% / 15% multi-hop difficulty mix.
+
+    Compact task payload:
+        The raw `extra_info.entity_dict` (~7 KB of scraped entity descriptions per row)
+        remains on disk in `deepforge-qa.jsonl` and is intentionally omitted from the
+        per-question task dict so episode checkpoints and `turns.jsonl` stay compact
+        and never carry unredacted synthesis graph dumps.
+    """
+    required = {"question", "answer", "original_question", "entity", "depth", "extra_info", "source"}
+    schedule = [int(depth) for depth in settings["depth_schedule"]]
+    if len(schedule) != 20 or Counter(schedule) != {1: 3, 2: 7, 3: 7, 4: 3}:
+        raise ValueError("DeepForge depth_schedule must be a 20-item 3:7:7:3 (1.5:3.5:3.5:1.5) schedule over depths 1..4")
+    all_records, by_depth, seen_questions, language_counts = [], {1: [], 2: [], 3: [], 4: []}, set(), Counter()
+    with Path(path).open(encoding="utf-8") as handle:
+        for index, line in enumerate(handle):
+            if not line.strip():
+                raise ValueError(f"Blank line in DeepForge source at row {index}")
+            row = json.loads(line)
+            if not isinstance(row, dict) or not required.issubset(row):
+                raise ValueError(f"DeepForge row {index} is missing required columns")
+            question = str(row["question"] or "").strip()
+            answer = str(row["answer"] or "").strip()
+            original_question = str(row["original_question"] or "").strip()
+            entity = str(row["entity"] or "").strip()
+            depth = row["depth"]
+            extra = row["extra_info"]
+            if not question or not answer or not original_question or not entity:
+                raise ValueError(f"Empty question, answer, original_question, or entity on DeepForge row {index}")
+            if type(depth) is not int or depth not in (1, 2, 3, 4):
+                raise ValueError(f"Invalid DeepForge depth on row {index}: {depth!r}")
+            if question in seen_questions:
+                raise ValueError(f"Duplicate DeepForge question on row {index}")
+            seen_questions.add(question)
+            if not isinstance(extra, dict) or not isinstance(extra.get("transition_path"), list) or not isinstance(extra.get("entity_dict"), dict):
+                raise ValueError(f"Invalid DeepForge extra_info structure on row {index}")
+            transition_path = [str(node) for node in extra["transition_path"]]
+            entity_dict = extra["entity_dict"]
+            properties_text = " ".join(
+                " ".join(str(prop) for prop in info.get("properties", []))
+                for info in entity_dict.values() if isinstance(info, dict)
+            )
+            qa_text = f"{question} {answer} {original_question}"
+            graph_text = f"{entity} {' '.join(transition_path)} {properties_text}"
+            if NON_ENGLISH_SCRIPT_RE.search(qa_text):
+                language = "non_en"
+            elif NON_ENGLISH_SCRIPT_RE.search(graph_text):
+                language = "en_bilingual_graph"
+            else:
+                language = "en"
+            language_counts[language] += 1
+            base_record = {
+                "id": f"deepforge:{index}",
+                "source_row": index,
+                "dataset": "deepforge",
+                "source_split": "all",
+                "source_revision": settings["revision"],
+                "question": question,
+                "answer": answer,
+                "answer_available": True,
+                "original_question": original_question,
+                "entity": entity,
+                "depth": depth,
+                "language": language,
+                "transition_path": transition_path,
+                "entity_count": len(entity_dict),
+            }
+            all_records.append(base_record)
+            if language == "en":
+                by_depth[depth].append({**base_record, "source_split": "train"})
+    if len(all_records) != settings["raw_expected_rows"]:
+        raise ValueError(f"Expected {settings['raw_expected_rows']} raw DeepForge rows, found {len(all_records)}")
+    actual_depths = {str(depth): len(by_depth[depth]) for depth in (1, 2, 3, 4)}
+    if actual_depths != settings["depth_counts"]:
+        raise ValueError(f"DeepForge strict-English depth counts {actual_depths} differ from pinned {settings['depth_counts']}")
+    rng = random.Random(settings["stratification_seed"])
+    for depth in (1, 2, 3, 4):
+        rng.shuffle(by_depth[depth])
+    cursors = {1: 0, 2: 0, 3: 0, 4: 0}
+    full_blocks = min(
+        len(by_depth[1]) // 3,
+        len(by_depth[2]) // 7,
+        len(by_depth[3]) // 7,
+        len(by_depth[4]) // 3,
+    )
+    train_records = []
+    for _ in range(full_blocks):
+        for depth in schedule:
+            item = dict(by_depth[depth][cursors[depth]])
+            item["stratified_index"] = len(train_records)
+            train_records.append(item)
+            cursors[depth] += 1
+    stratified_prefix_rows = len(train_records)
+    if stratified_prefix_rows != settings["stratified_prefix_rows"]:
+        raise ValueError(f"Expected {settings['stratified_prefix_rows']} stratified prefix rows, built {stratified_prefix_rows}")
+    while any(cursors[depth] < len(by_depth[depth]) for depth in (1, 2, 3, 4)):
+        for depth in schedule:
+            if cursors[depth] < len(by_depth[depth]):
+                item = dict(by_depth[depth][cursors[depth]])
+                item["stratified_index"] = len(train_records)
+                train_records.append(item)
+                cursors[depth] += 1
+    if len(train_records) != settings["expected_rows"]:
+        raise ValueError(f"Expected {settings['expected_rows']} strict-English DeepForge rows, built {len(train_records)}")
+    return train_records, all_records, {"language_counts": dict(language_counts), "depth_counts": actual_depths,
+                                        "stratified_prefix_rows": stratified_prefix_rows}
+
+
+def download_deepforge(settings, directory):
+    """Download deepforge-qa.jsonl from its pinned commit and write stratified splits.
+
+    Use hf_hub_download on the specific JSONL file rather than datasets.load_dataset
+    so the sibling SFT and DPO files are neither downloaded nor schema-merged. If the
+    raw file already exists on disk with its pinned SHA256, reuse it without a
+    redundant 477 MB network transfer.
+    """
+    if settings["name"] != "deepforge":
+        raise ValueError("Expected deepforge dataset settings")
+    if not re.fullmatch(r"[0-9a-f]{40}", settings["revision"]):
+        raise ValueError("DeepForge revision must be a full 40-character Hugging Face commit hash")
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    source = directory / settings["filename"]
+    readme = directory / "README.md"
+    if not source.is_file() or file_sha256(source) != settings["source_sha256"] or not readme.is_file():
+        from huggingface_hub import hf_hub_download
+
+        for filename in (settings["filename"], "README.md"):
+            hf_hub_download(
+                repo_id=settings["repo_id"],
+                repo_type="dataset",
+                revision=settings["revision"],
+                filename=filename,
+                local_dir=directory,
+                token=os.environ.get("HF_TOKEN") or False,
+            )
+    if file_sha256(source) != settings["source_sha256"]:
+        raise ValueError("Downloaded DeepForge source SHA256 differs from its pinned checksum")
+    train_records, all_records, stats = read_deepforge(source, settings)
+    prepared_train = directory / "questions.jsonl"
+    prepared_all = directory / "questions-all.jsonl"
+    write_question_records(prepared_train, train_records)
+    write_question_records(prepared_all, all_records)
+    splits = {
+        "train": {
+            "records_file": prepared_train.name,
+            "records_sha256": file_sha256(prepared_train),
+            "record_count": len(train_records),
+            "answers_available": True,
+            "stratified_prefix_rows": stats["stratified_prefix_rows"],
+            "depth_counts": stats["depth_counts"],
+        },
+        "all": {
+            "records_file": prepared_all.name,
+            "records_sha256": file_sha256(prepared_all),
+            "record_count": len(all_records),
+            "answers_available": True,
+            "language_counts": stats["language_counts"],
+        },
+    }
+    manifest = {
+        "format_version": 2,
+        "name": "deepforge",
+        "repo_id": settings["repo_id"],
+        "revision": settings["revision"],
+        "split": "train",
+        "source_files": {
+            source.name: file_sha256(source),
+            readme.name: file_sha256(readme),
+        },
+        "records_file": prepared_train.name,
+        "records_sha256": splits["train"]["records_sha256"],
+        "record_count": len(train_records),
+        "raw_record_count": len(all_records),
+        "stratification_seed": settings["stratification_seed"],
+        "depth_schedule": list(settings["depth_schedule"]),
+        "stratified_prefix_rows": stats["stratified_prefix_rows"],
+        "depth_counts": stats["depth_counts"],
+        "language_counts": stats["language_counts"],
+        "splits": splits,
+        "official_training_split": True,
+        "prepared_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    save_json(directory / "manifest.json", manifest)
+    return manifest
+
+
 def download_dataset(settings, directory):
     """Dispatch preparation only; no student, teacher, judge, or optimizer starts."""
-    adapters = {"frames": download_frames, "browsecomp": download_browsecomp, "gaia": download_gaia}
+    adapters = {
+        "frames": download_frames,
+        "browsecomp": download_browsecomp,
+        "gaia": download_gaia,
+        "deepforge": download_deepforge,
+    }
     if settings["name"] not in adapters:
         raise ValueError(f"Unsupported dataset: {settings['name']}")
     return adapters[settings["name"]](settings, directory)
@@ -409,13 +633,19 @@ def download_dataset(settings, directory):
 
 def load_dataset(settings, directory, split=None):
     """Verify local source and normalized checksums before returning a named split."""
+    if settings["name"] in ("browsecomp", "gaia", "deepforge"):
+        # Merge canonical registry pins so experiment configs do not need to duplicate every split constant.
+        settings = {**dataset_settings(settings["name"]), **settings}
     split = split or settings["split"]
     if settings["name"] == "frames":
         if split != settings["split"]:
             raise ValueError("FRAMES supplies only its official test split")
         return load_frames(settings, directory)
     directory = Path(directory)
-    manifest = load_json(directory / "manifest.json")
+    manifest_path = directory / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"{settings['name']} is not prepared; run: python src/main.py download --dataset {settings['name']}")
+    manifest = load_json(manifest_path)
     if manifest.get("format_version") != 2 or manifest.get("name") != settings["name"]:
         raise ValueError("Prepared dataset identity/format differs from settings")
     if settings["name"] == "gaia":
@@ -430,6 +660,19 @@ def load_dataset(settings, directory, split=None):
                 or manifest.get("source_files", {}).get("browse_comp_test_set.csv") != settings["source_sha256"]):
             raise ValueError("BrowseComp supplies only the pinned official test release")
         entry, expected_count = manifest, settings["expected_rows"]
+    elif settings["name"] == "deepforge":
+        if (manifest.get("repo_id") != settings["repo_id"]
+                or manifest.get("revision") != settings["revision"]
+                or manifest.get("source_files", {}).get(settings["filename"]) != settings["source_sha256"]
+                or manifest.get("stratification_seed") != settings["stratification_seed"]
+                or manifest.get("depth_schedule") != list(settings["depth_schedule"])
+                or manifest.get("depth_counts") != settings["depth_counts"]
+                or manifest.get("stratified_prefix_rows") != settings["stratified_prefix_rows"]):
+            raise ValueError("Prepared DeepForge release or stratification differs from configured source")
+        if split not in ("train", "all") or split not in manifest.get("splits", {}):
+            raise ValueError("DeepForge split must be train (strict-English SSPO-stratified) or all (full release)")
+        entry = manifest["splits"][split]
+        expected_count = settings["expected_rows"] if split == "train" else settings["raw_expected_rows"]
     else:
         raise ValueError("Unsupported prepared dataset")
     for filename, expected in manifest["source_files"].items():
@@ -444,4 +687,9 @@ def load_dataset(settings, directory, split=None):
         raise ValueError("Prepared question count differs from the pinned official split")
     if len({row["id"] for row in records}) != len(records) or any(row.get("source_split") != split for row in records):
         raise ValueError("Prepared questions have duplicate IDs or incorrect source splits")
+    if settings["name"] == "deepforge" and split == "train":
+        schedule = settings["depth_schedule"]
+        prefix = settings["stratified_prefix_rows"]
+        if any(records[index].get("depth") != schedule[index % len(schedule)] for index in range(prefix)):
+            raise ValueError("Prepared DeepForge train split violates the pinned SSPO depth schedule")
     return records, manifest

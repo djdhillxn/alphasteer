@@ -30,6 +30,26 @@
         "validation": 165,
         "test": 301
       }
+    },
+    "deepforge": {
+      "name": "deepforge",
+      "directory": "data/deepforge",
+      "repo_id": "OffSeeker/DeepForge",
+      "revision": "b8f29ea655f1e3e82cc3adcfc6eaa872e087ed6c",
+      "filename": "deepforge-qa.jsonl",
+      "source_sha256": "cadd4dba6de03c745c67e7fe482180a1c809b36de596df87f299a9fcfb3d8882",
+      "split": "train",
+      "raw_expected_rows": 66003,
+      "expected_rows": 35672,
+      "stratified_prefix_rows": 21760,
+      "stratification_seed": 42,
+      "depth_schedule": [2, 3, 1, 2, 3, 4, 2, 3, 2, 3, 1, 2, 3, 4, 2, 3, 1, 2, 3, 4],
+      "depth_counts": {
+        "1": 3265,
+        "2": 14030,
+        "3": 14729,
+        "4": 3648
+      }
     }
   }
 }

@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from data import file_sha256, json_sha256, load_frames, load_json, save_bytes, save_json, save_provenance
+from data import file_sha256, json_sha256, load_dataset, load_frames, load_json, save_bytes, save_json, save_provenance
 from tools import InfrastructureError, REQUIRED_ENV, TOOL_SCHEMAS, WebTools, public_url, request_with_retries, tool_environment
 
 
@@ -179,9 +179,12 @@ def serve(config, dry_run=False):
 
 
 def selected_records(config):
-    if config["data"]["name"] != "frames":
-        raise ValueError("Collection remains FRAMES-only; BrowseComp/GAIA currently support download and inspection")
-    records, manifest = load_frames(config["data"], ROOT / config["data"]["directory"])
+    name = config["data"]["name"]
+    if name not in ("frames", "deepforge"):
+        raise ValueError("Collection supports FRAMES and DeepForge; BrowseComp/GAIA currently support download and inspection")
+    if name == "deepforge" and config["data"].get("split", "train") != "train":
+        raise ValueError("DeepForge collection requires the strict-English SSPO-stratified train split")
+    records, manifest = load_dataset(config["data"], ROOT / config["data"]["directory"], config["data"].get("split"))
     start, count = config["baseline"]["offset"], config["baseline"]["limit"]
     if start >= len(records) or start + count > len(records):
         raise ValueError(f"Requested subset exceeds the {len(records)} downloaded questions")
@@ -191,14 +194,19 @@ def selected_records(config):
 def plan(config):
     validate_config(config)
     records, _ = selected_records(config)
-    return {
+    result = {
         "student": config["models"]["student"], "revision": config["models"]["student_revision"],
+        "dataset": config["data"]["name"], "split": config["data"].get("split"),
         "question_ids": [record["id"] for record in records],
         "attempts_per_question": config["baseline"]["attempts"], "workers": config["baseline"]["workers"],
         "endpoint": config["inference"]["base_url"],
         "required_environment": {name: bool(os.environ.get(name)) for name in REQUIRED_ENV},
         "tools": [tool["function"]["name"] for tool in TOOL_SCHEMAS],
     }
+    if records and "depth" in records[0]:
+        depths = Counter(record["depth"] for record in records)
+        result["depth_counts"] = {str(depth): depths[depth] for depth in sorted(depths)}
+    return result
 
 
 class Student:

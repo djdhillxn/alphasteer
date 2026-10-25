@@ -70,13 +70,25 @@ def request_with_retries(service, operation, retries):
             return response, attempts
         except (httpx.HTTPError, APIConnectionError, APIStatusError) as error:
             status_code = getattr(error, "status_code", None)
-            if status_code is None and getattr(error, "response", None) is not None:
-                status_code = error.response.status_code
-            attempts.append({"attempt": index, "seconds": time.monotonic() - started,
-                             "status": "error", "error_type": type(error).__name__, "http_status": status_code})
+            detail = None
+            if getattr(error, "response", None) is not None:
+                if status_code is None:
+                    status_code = error.response.status_code
+                try:
+                    body = error.response.json()
+                    if isinstance(body, dict):
+                        detail = body.get("message") or body.get("error")
+                except Exception:
+                    pass
+            attempt_info = {"attempt": index, "seconds": time.monotonic() - started,
+                            "status": "error", "error_type": type(error).__name__, "http_status": status_code}
+            if detail:
+                attempt_info["detail"] = str(detail)[:200]
+            attempts.append(attempt_info)
             retryable = status_code is None or status_code in (408, 429) or status_code >= 500
             if not retryable or index == retries:
-                raise InfrastructureError(service, f"{service} request failed (HTTP {status_code or 'unavailable'})", attempts) from None
+                suffix = f": {attempt_info['detail']}" if detail else ""
+                raise InfrastructureError(service, f"{service} request failed (HTTP {status_code or 'unavailable'}){suffix}", attempts) from None
             time.sleep(min(2 ** index, 8))
 
 

@@ -157,7 +157,9 @@ def compute_turn_divergence(token_divergences, action_mask=None):
     return float((masked_sum / active_token_count).item())
 
 
+THINK_START_TOKEN_ID = 151667
 THINK_END_TOKEN_ID = 151668
+EMPTY_THINK_TAG_TOKENS = {THINK_START_TOKEN_ID, THINK_END_TOKEN_ID, 198, 271, 220}
 
 
 def compute_segment_turn_divergence(
@@ -207,13 +209,16 @@ def compute_segment_turn_divergence(
         think_end_pos = ids.index(think_end_token_id) + 1
         think_slice = div_tensor[:think_end_pos]
         action_slice = div_tensor[think_end_pos:]
-        think_tokens = int(think_slice.numel())
+        has_think_content = any(tok not in EMPTY_THINK_TAG_TOKENS for tok in ids[:think_end_pos])
+        think_tokens = int(think_slice.numel()) if has_think_content else 0
         action_tokens = int(action_slice.numel())
         d_think = compute_turn_divergence(think_slice) if think_tokens > 0 else 0.0
         d_action = compute_turn_divergence(action_slice) if action_tokens > 0 else 0.0
         if think_tokens > 0 and action_tokens > 0:
             w_t = float(think_weight)
             d_balanced = w_t * d_think + (1.0 - w_t) * d_action
+        elif action_tokens > 0:
+            d_balanced = d_action
         else:
             d_balanced = d_all
     else:
@@ -1717,13 +1722,14 @@ def steer_single_episode(
 
             t_choice = teacher_gen["response"]["choices"][0]
             t_message = t_choice["message"]
+            t_calls = t_message.get("tool_calls") or []
+
             teacher_assistant_msg = {"role": "assistant", "content": t_message.get("content") or ""}
             t_reasoning = t_message.get("reasoning", t_message.get("reasoning_content"))
             if not t_reasoning and teacher_gen.get("fallback_reasoning"):
                 t_reasoning = teacher_gen["fallback_reasoning"]
             if t_reasoning is not None:
                 teacher_assistant_msg["reasoning"] = t_reasoning
-            t_calls = t_message.get("tool_calls") or []
             if t_calls:
                 teacher_assistant_msg["tool_calls"] = t_calls
 

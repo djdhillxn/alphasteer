@@ -9,10 +9,10 @@ const pct = value => value == null ? "—" : `${Math.round(value * 100)}%`;
 const labels = {baseline_pass:"Baseline passed",accepted:"Accepted",rejected:"Rejected",baseline_fail:"Baseline failed",pending:"Incomplete",ungraded:"Ungraded"};
 const state = {runs:[], experiment:null, current:null, data:null, tab:"trajectories", view:"experiment", comparison:null, continuation:0, turn:0, request:0, experimentRequest:0, tokenRequest:0, comparisonRequest:0};
 const colors = {d:"#176c67", sigma:"#7155a1", delta:"#bb7622", d_think:"#467cb0", d_action:"#b85c65"};
-Object.assign(colors, {d_all:"#498a96", w:"#7b8140", cumulative_prior_d:"#9b6449", signed_gap_mean:"#476b9d", through_token_score_sum:"#996123", through_token_score_mean:"#176c67", through_signed_gap_mean:"#476b9d", through_turn_d_sum:"#7155a1"});
+Object.assign(colors, {d_all:"#498a96", w:"#7b8140", cumulative_prior_d:"#9b6449", signed_gap_mean:"#476b9d", through_token_score_sum:"#996123", through_token_score_mean:"#176c67", through_signed_gap_mean:"#476b9d", through_turn_d_sum:"#7155a1", trusted_token_score_mean:"#c4515c", through_trusted_token_score_mean:"#8a3ffc", trusted_pg_advantage_mean:"#2b7a3d", through_trusted_pg_advantage_mean:"#0f62fe"});
 state.replay = null; state.cohort = "all"; state.curves = {}; state.scales = {}; state.toy = {student:.7, teacher:.2};
 state.curves["drift:w"] = false; state.curves["drift:cumulative_prior_d"] = false;
-const curveLabels = {d:"Turn divergence d", delta:"Positive drift δ", sigma:"Selection score σ", d_think:"Reasoning mean", d_action:"Action mean", d_all:"All-token mean", w:"Prefix trust w", cumulative_prior_d:"Prior trust penalty", signed_gap_mean:"Signed log-ratio mean (k1)", through_token_score_sum:"Cumulative token score sum", through_token_score_mean:"Cumulative token score mean", through_signed_gap_mean:"Cumulative signed log-ratio mean", through_turn_d_sum:"Cumulative turn d sum", selected:"Selected turn", floor:"Baseline floor"};
+const curveLabels = {d:"Turn divergence d", delta:"Positive drift δ", sigma:"Selection score σ", d_think:"Reasoning mean", d_action:"Action mean", d_all:"All-token mean", w:"Prefix trust w", cumulative_prior_d:"Prior trust penalty", signed_gap_mean:"Signed log-ratio mean (k1)", through_token_score_sum:"Cumulative token score sum", through_token_score_mean:"Cumulative token score mean", through_signed_gap_mean:"Cumulative signed log-ratio mean", through_turn_d_sum:"Cumulative turn d sum", trusted_token_score_mean:"Turn Prefix-Trusted Reverse-KL (wₛ·d_all)", through_trusted_token_score_mean:"Cumulative Prefix-Trusted Reverse-KL L_KD^trusted(≤s)", trusted_pg_advantage_mean:"Turn Prefix-Trusted PG advantage wₛ·(log π_T − log π_S)", through_trusted_pg_advantage_mean:"Cumulative Prefix-Trusted PG advantage (≤s)", selected:"Selected turn", floor:"Baseline floor"};
 
 function recordedMethod(sel) { return sel?.methodology || state.experiment?.metadata?.methodology || {}; }
 function replaySettings(overrides={}) {
@@ -189,7 +189,13 @@ async function loadExperiment(name, hash=null) {
       [steering ? `${steering.accepted_candidates}/${steering.failed_trajectories_total}` : "—", "interventions accepted"],
     ];
     $("#stats").innerHTML = stats.map(([value,label]) => `<span><strong>${escapeHTML(value)}</strong> ${label}</span>`).join('<span class="separator" aria-hidden="true">·</span>');
-    if (hash && ["trajectories","selection","artifacts"].includes(hash.get("tab"))) state.tab = hash.get("tab");
+    const catSelect = $("#category-filter"), prevCat = catSelect.value;
+    const catEntries = [...new Map((experiment.questions || []).filter(q => q.category && q.category !== "All questions").map(q => [q.category, q.category_order ?? q.category])).entries()].sort((a,b) => (typeof a[1] === "number" && typeof b[1] === "number") ? a[1] - b[1] : String(a[0]).localeCompare(String(b[0])));
+    const dimLabel = experiment.questions?.[0]?.category_dimension || "Category";
+    $("#category-filter-label").textContent = dimLabel === "Overall" ? "Category / Hop depth" : dimLabel;
+    catSelect.innerHTML = `<option value="">All ${escapeHTML(dimLabel.toLowerCase())}s</option>` + catEntries.map(([c]) => `<option value="${escapeHTML(c)}">${escapeHTML(c)}</option>`).join("");
+    if ([...catSelect.options].some(o => o.value === prevCat)) catSelect.value = prevCat;
+    if (hash && ["summary","trajectories","selection","artifacts"].includes(hash.get("tab"))) state.tab = hash.get("tab");
     const desired = hash?.get("question");
     let q = experiment.questions.find(q => q.id === desired && q.attempt === Number(hash.get("attempt") || 0));
     q ||= visibleQuestions()[0];
@@ -199,16 +205,17 @@ async function loadExperiment(name, hash=null) {
   } catch (error) { if (request === state.experimentRequest) showError(error); }
 }
 function visibleQuestions() {
-  const search = $("#search").value.toLowerCase(), filter = $("#outcome-filter").value;
-  return (state.experiment?.questions || []).filter(q => (!search || `${q.id} ${q.question}`.toLowerCase().includes(search)) && (!filter || (filter === "different" ? q.differs_from_futurebridge : q.outcome === filter)));
+  const search = $("#search").value.toLowerCase(), filter = $("#outcome-filter").value, cat = $("#category-filter")?.value || "";
+  return (state.experiment?.questions || []).filter(q => (!search || `${q.id} ${q.question}`.toLowerCase().includes(search)) && (!cat || q.category === cat) && (!filter || (filter === "different" ? q.differs_from_futurebridge : q.outcome === filter)));
 }
 function renderQuestions() {
   const questions = visibleQuestions();
   $("#question-count").textContent = `${questions.length} of ${state.experiment?.questions.length || 0} question attempts`;
   $("#questions").innerHTML = questions.map(q => {
     const active = state.current?.id === q.id && state.current?.attempt === q.attempt;
+    const catTag = q.category && q.category !== "All questions" ? badge(q.category) : "";
     return `<button class="question ${active ? "active" : ""}" data-question="${escapeHTML(q.id)}" data-attempt="${q.attempt}" aria-pressed="${active}">
-      <span class="question-top"><strong class="mono">${escapeHTML(q.id)}</strong>${badge(labels[q.outcome], ["baseline_pass","accepted"].includes(q.outcome) ? "pass" : ["rejected","baseline_fail"].includes(q.outcome) ? "fail" : "")}</span>
+      <span class="question-top"><strong class="mono">${escapeHTML(q.id)}</strong><span>${catTag} ${badge(labels[q.outcome], ["baseline_pass","accepted"].includes(q.outcome) ? "pass" : ["rejected","baseline_fail"].includes(q.outcome) ? "fail" : "")}</span></span>
       <span class="question-title">${escapeHTML(q.question)}</span>
       <span class="small muted">Attempt ${q.attempt + 1}${q.selected_turn != null ? ` · teacher replaces turn ${q.selected_turn}` : ""}${q.total_continuations != null ? ` · ${q.successful_continuations}/${q.total_continuations} correct` : ""}${q.differs_from_futurebridge ? " · ≠ FutureBridge" : ""}</span>
     </button>`;
@@ -270,12 +277,13 @@ function renderDetail() {
   const d = state.data, task = d.task;
   if (!task) { $("#detail").innerHTML = '<p class="empty">No saved episode exists yet for this planned attempt.</p>'; return; }
   const outcome = d.grade?.verdict?.correct === true ? "baseline_pass" : d.candidate_status === "completed" ? (d.validation?.accepted ? "accepted" : "rejected") : d.candidate_status ? "pending" : d.grade?.verdict?.correct === false ? "baseline_fail" : "ungraded";
+  const catBadge = state.current?.category && state.current.category !== "All questions" ? badge(state.current.category) : task.depth != null ? badge(`${task.depth}-hop`) : task.level != null ? badge(`Level ${task.level}`) : "";
   $("#detail").innerHTML = `${d.warnings.map(notice).join("")}
     ${d.candidate_status && d.candidate_status !== "completed" ? notice(`Saved steering status: ${d.candidate_status}. This candidate is not a completed steering evaluation.`) : ""}
     ${(d.infrastructure_errors || []).map(e=>notice(`Continuation ${e.continuation+1} · ${e.service || "infrastructure"}: ${e.message || "No saved error message"}`)).join("")}
     ${d.steer_retry != null && d.steer_retry !== d.retries.at(-1) ? notice("Viewing an earlier steering retry. The experiment totals and sidebar describe the latest retries.") : ""}
     <section class="panel">
-      <div class="row between"><div class="row"><strong class="mono">${escapeHTML(d.question_id)}</strong>${badge(`Attempt ${d.attempt + 1}`)}${badge(labels[outcome])}${d.baseline ? badge(d.baseline.status) : ""}</div>
+      <div class="row between"><div class="row"><strong class="mono">${escapeHTML(d.question_id)}</strong>${badge(`Attempt ${d.attempt + 1}`)}${catBadge}${badge(labels[outcome])}${d.baseline ? badge(d.baseline.status) : ""}</div>
         ${d.retries.length ? `<label>Steering retry <select id="retry-select">${d.retries.map(r => `<option value="${r}" ${r === d.steer_retry ? "selected" : ""}>s${r}${r === d.retries.at(-1) ? " · latest" : ""}</option>`).join("")}</select></label>` : ""}</div>
       <div id="question-text">${escapeHTML(task.question)}</div>
       <div class="reference"><strong>Reference answer</strong><span class="text">${escapeHTML(pretty(task.answer))}</span></div>
@@ -283,8 +291,8 @@ function renderDetail() {
       ${timeline()}
       <div class="muted small">${d.selection ? `The teacher replaces assistant turn ${d.selection.selected_turn + 1}. Earlier responses and tool results are shared; the full original and steered branches appear below.` : "Original student trajectory; no steering selection is recorded."}</div>
     </section>
-    <div class="tabs" role="tablist" aria-label="Explorer views">${[["trajectories","Trajectories"],["selection","Selection & divergence"],["artifacts","Artifacts & settings"]].map(([key,title]) => `<button id="tab-${key}" role="tab" aria-controls="tab-content" aria-selected="${state.tab === key}" data-tab="${key}">${title}</button>`).join("")}</div>
-    <div id="tab-content" role="tabpanel" aria-labelledby="tab-${state.tab}">${state.tab === "trajectories" ? renderTrajectories() : state.tab === "selection" ? renderSelection() : renderArtifacts()}</div>`;
+    <div class="tabs" role="tablist" aria-label="Explorer views">${[["summary","Run summary"],["trajectories","Trajectories"],["selection","Selection & divergence"],["artifacts","Artifacts & settings"]].map(([key,title]) => `<button id="tab-${key}" role="tab" aria-controls="tab-content" aria-selected="${state.tab === key}" data-tab="${key}">${title}</button>`).join("")}</div>
+    <div id="tab-content" role="tabpanel" aria-labelledby="tab-${state.tab}">${state.tab === "summary" ? renderRunSummary() : state.tab === "trajectories" ? renderTrajectories() : state.tab === "selection" ? renderSelection() : renderArtifacts()}</div>`;
 }
 function renderTrajectories() {
   const d = state.data, sel = d.selection, s = sel?.selected_turn;
@@ -383,6 +391,250 @@ function positionSummary(records, hypothetical=false) {
     <div class="scroll-table"><table><thead><tr><th>Original assistant turn</th><th>Selected</th><th>Eligible trajectories</th><th>Selected / eligible</th><th>Uniform-random expected count</th><th>${hypothetical ? "Rescue outcome" : "Accepted / completed selections"}</th></tr></thead><tbody>${buckets.map(b=>`<tr><th>${b.label}${b.label === "1" ? " (index 0)" : ""}</th><td>${b.picked}</td><td>${b.eligible}</td><td>${b.eligible ? pct(b.picked/b.eligible) : "—"}</td><td>${b.expected.toFixed(2)}</td><td>${hypothetical ? "Unobserved" : `${b.accepted}/${b.picked-b.pending}`}</td></tr>`).join("")}</tbody></table></div>
     <p class="small muted">Relative position: forced single eligible turn ${relative[0]} · first quarter ${relative[1]} · middle half ${relative[2]} · last quarter ${relative[3]}. Relative position uses the full original turn axis. Random counts are analytical expectations, with no simulated rollouts. Acceptance by turn is descriptive; the cases at different positions differ.</p>`;
 }
+function turnLineChartSVG(records) {
+  if (!records.length) return "";
+  const last = Math.max(...records.map(r=>Math.max(...r.selection.candidate_turns)))+1;
+  const buckets = Array.from({length:Math.min(last,10)},(_,i)=>({label:i === 9 ? "10+" : `${i+1}`, picked:0,eligible:0,accepted:0,completed:0}));
+  for (const r of records) {
+    const s = r.selection, b = buckets[Math.min(s.selected_turn,9)];
+    b.picked++;
+    if (r.status === "completed") { b.completed++; if (r.validation?.accepted === true) b.accepted++; }
+    for (const idx of new Set(s.candidate_turns.map(i=>Math.min(i,9)))) buckets[idx].eligible++;
+  }
+  const width=740, height=215, left=48, right=24, top=22, bottom=40;
+  const x = i => buckets.length === 1 ? width/2 : left + i*(width-left-right)/(buckets.length-1);
+  const y = p => height-bottom - p*(height-top-bottom);
+  let svg = `<svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Turn selection share and rescue rate across turns">`;
+  for (let i=0;i<=4;i++) {
+    const p=i/4, pos=y(p);
+    svg+=`<line x1="${left}" x2="${width-right}" y1="${pos}" y2="${pos}" stroke="#e6eaed"/><text x="${left-8}" y="${pos+4}" text-anchor="end">${Math.round(p*100)}%</text>`;
+  }
+  const selPts = [], accPts = [];
+  buckets.forEach((b,i) => {
+    const selRate = b.eligible ? b.picked / b.eligible : null;
+    const accRate = b.completed ? b.accepted / b.completed : null;
+    if (selRate != null) selPts.push([i, selRate, `${b.picked}/${b.eligible}`]);
+    if (accRate != null) accPts.push([i, accRate, `${b.accepted}/${b.completed}`]);
+    svg += `<text x="${x(i)}" y="${height-14}" text-anchor="middle">Turn ${b.label}</text>`;
+  });
+  if (selPts.length > 1) svg += `<polyline points="${selPts.map(([i,v])=>`${x(i)},${y(v)}`).join(" ")}" fill="none" stroke="#176c67" stroke-width="2.5"/>`;
+  if (accPts.length > 1) svg += `<polyline points="${accPts.map(([i,v])=>`${x(i)},${y(v)}`).join(" ")}" fill="none" stroke="#7155a1" stroke-width="2.5" stroke-dasharray="5 3"/>`;
+  for (const [i,v,detail] of selPts) svg += `<circle cx="${x(i)}" cy="${y(v)}" r="4.5" fill="#176c67"><title>Turn ${buckets[i].label} · Selected / Eligible: ${pct(v)} (${detail})</title></circle>`;
+  for (const [i,v,detail] of accPts) svg += `<circle cx="${x(i)}" cy="${y(v)}" r="4.5" fill="#7155a1"><title>Turn ${buckets[i].label} · Accepted / Completed: ${pct(v)} (${detail})</title></circle>`;
+  return `${svg}</svg><div class="chart-legend"><span><span class="dot" style="background:#176c67"></span>Selected / Eligible rate (%)</span><span><span class="dot" style="background:#7155a1"></span>Accepted / Completed rescue rate (%)</span></div>`;
+}
+
+function categoryChartSVG(groups) {
+  if (!groups.length) return "";
+  const width=740, height=230, left=48, right=24, top=24, bottom=42;
+  const maxRate = Math.max(0.4, Math.min(1.0, Math.ceil(Math.max(...groups.flatMap(g=>[g.baselineRate, g.rescueCompletedRate, g.combinedRate]))*10)/10 + 0.05));
+  const slot = (width-left-right)/groups.length;
+  const y = p => height-bottom - (p/maxRate)*(height-top-bottom);
+  let svg = `<svg class="chart" viewBox="0 0 ${width} ${height}" role="img" aria-label="Baseline accuracy, steering rescue rate, and combined solved yield by category">`;
+  for (let i=0;i<=4;i++) {
+    const v=maxRate*i/4, pos=y(v);
+    svg+=`<line x1="${left}" x2="${width-right}" y1="${pos}" y2="${pos}" stroke="#e6eaed"/><text x="${left-8}" y="${pos+4}" text-anchor="end">${Math.round(v*100)}%</text>`;
+  }
+  const linePts = [];
+  groups.forEach((g,i) => {
+    const cx = left + slot*(i + 0.5), bw = Math.min(34, slot*0.24);
+    const bars = [
+      [cx - bw*1.1, g.baselineRate, "#467cb0", `Baseline pass: ${g.baselinePass}/${g.total} (${pct(g.baselineRate)})`],
+      [cx + bw*0.1, g.rescueCompletedRate, "#3b8052", `Steering rescue (of completed): ${g.accepted}/${g.completed} (${pct(g.rescueCompletedRate)})`],
+    ];
+    for (const [bx, rate, color, tip] of bars) {
+      const h = (rate/maxRate)*(height-top-bottom), by = height-bottom-h;
+      svg += `<rect x="${bx}" y="${by}" width="${bw}" height="${Math.max(0,h)}" fill="${color}" rx="2"><title>${escapeHTML(g.category)} · ${escapeHTML(tip)}</title></rect>`;
+      svg += `<text x="${bx+bw/2}" y="${by-5}" text-anchor="middle" style="font-size:11px">${Math.round(rate*100)}%</text>`;
+    }
+    linePts.push([cx, g.combinedRate, `${g.baselinePass + g.accepted}/${g.total}`]);
+    svg += `<text x="${cx}" y="${height-15}" text-anchor="middle">${escapeHTML(g.category)} (n=${g.total})</text>`;
+  });
+  if (linePts.length > 1) svg += `<polyline points="${linePts.map(([cx,r])=>`${cx},${y(r)}`).join(" ")}" fill="none" stroke="#7155a1" stroke-width="2.5"/>`;
+  for (const [cx,r,detail] of linePts) svg += `<circle cx="${cx}" cy="${y(r)}" r="4.5" fill="#7155a1"><title>Combined solved (baseline + accepted steering): ${pct(r)} (${detail})</title></circle>`;
+  return `${svg}</svg><div class="chart-legend"><span><span class="dot" style="background:#467cb0"></span>Baseline pass rate</span><span><span class="dot" style="background:#3b8052"></span>Steering rescue rate (accepted / completed)</span><span><span class="dot" style="background:#7155a1"></span>Combined solved yield (baseline + rescued / total)</span></div>`;
+}
+
+function renderRunSummary() {
+  const exp = state.experiment;
+  if (!exp) return '<p class="empty">No experiment loaded.</p>';
+  const questions = exp.questions || [];
+  const records = exp.metadata?.selection_records || [];
+  const recByKey = new Map(records.map(r => [`${r.question_id}:${r.attempt}`, r]));
+  const totalQ = questions.length;
+  const baselinePass = questions.filter(q => q.outcome === "baseline_pass").length;
+  const failedQ = questions.filter(q => q.outcome !== "baseline_pass");
+  const completedQ = failedQ.filter(q => q.status === "completed");
+  const acceptedQ = failedQ.filter(q => q.outcome === "accepted");
+  const twoOfTwo = failedQ.filter(q => q.status === "completed" && q.total_continuations > 0 && q.successful_continuations === q.total_continuations).length;
+  const oneOfTwo = failedQ.filter(q => q.status === "completed" && q.successful_continuations > 0 && q.successful_continuations < q.total_continuations).length;
+  const zeroOfTwo = failedQ.filter(q => q.status === "completed" && (q.successful_continuations || 0) === 0).length;
+  const totalCont = completedQ.reduce((s,q)=>s+(q.total_continuations || 0), 0);
+  const succCont = completedQ.reduce((s,q)=>s+(q.successful_continuations || 0), 0);
+  const differsFB = failedQ.filter(q => q.differs_from_futurebridge).length;
+  const resumedAccepted = acceptedQ.filter(q => recByKey.get(`${q.id}:${q.attempt}`)?.student_resumed).length;
+  const directAccepted = acceptedQ.length - resumedAccepted;
+
+  // Group by category (hop depth for DeepForge, level for GAIA, reasoning_types for FRAMES, or Overall)
+  const dimName = questions[0]?.category_dimension || "Category";
+  const catMap = new Map();
+  for (const q of questions) {
+    const key = q.category || "All questions";
+    if (!catMap.has(key)) catMap.set(key, {category:key, order:q.category_order ?? 999, items:[]});
+    catMap.get(key).items.push(q);
+  }
+  const groups = [...catMap.values()].sort((a,b) => (typeof a.order === "number" && typeof b.order === "number") ? a.order - b.order : String(a.category).localeCompare(String(b.category))).map(g => {
+    const tot = g.items.length;
+    const pass = g.items.filter(q => q.outcome === "baseline_pass").length;
+    const fail = tot - pass;
+    const comp = g.items.filter(q => q.outcome !== "baseline_pass" && q.status === "completed").length;
+    const acc = g.items.filter(q => q.outcome === "accepted").length;
+    const cSucc = g.items.filter(q => q.outcome !== "baseline_pass" && q.status === "completed").reduce((s,q)=>s+(q.successful_continuations || 0), 0);
+    const cTot = g.items.filter(q => q.outcome !== "baseline_pass" && q.status === "completed").reduce((s,q)=>s+(q.total_continuations || 0), 0);
+    const turns = g.items.filter(q => q.selected_turn != null).map(q => q.selected_turn);
+    const meanTurn = turns.length ? (turns.reduce((a,b)=>a+b,0)/turns.length).toFixed(2) : "—";
+    return {
+      category: g.category, total: tot, baselinePass: pass, failed: fail, completed: comp, accepted: acc,
+      baselineRate: tot ? pass / tot : 0,
+      rescueCompletedRate: comp ? acc / comp : 0,
+      rescueFailedRate: fail ? acc / fail : 0,
+      contSucc: cSucc, contTot: cTot, contRate: cTot ? cSucc / cTot : 0,
+      combinedSolved: pass + acc, combinedRate: tot ? (pass + acc) / tot : 0,
+      meanTurn,
+    };
+  });
+
+  // Prefix-Trusted Reverse-KL run-level statistics
+  const klRecords = records.filter(r => r.trusted_kl);
+  const avg = (arr, fn) => arr.length ? arr.reduce((s,x)=>s+fn(x),0)/arr.length : null;
+  const meanUnweightedKL = avg(klRecords, r => r.trusted_kl.unweighted_kl_mean);
+  const meanTrustedKL = avg(klRecords, r => r.trusted_kl.trusted_kl_mean);
+  const meanTrustRatio = avg(klRecords, r => r.trusted_kl.effective_trust_ratio);
+  const meanPostAtten = avg(klRecords, r => r.trusted_kl.post_selected_attenuation);
+  const accKlRecords = klRecords.filter(r => r.status === "completed" && r.validation?.accepted);
+  const rejKlRecords = klRecords.filter(r => r.status === "completed" && !r.validation?.accepted);
+
+  const method = exp.metadata?.methodology || {};
+  return `<section class="panel">
+      <div class="row between"><h2>Run summary · ${escapeHTML(exp.id)}</h2>${badge(`Stage: ${exp.summaries?.steering ? "steering" : exp.summaries?.grading ? "grading" : "baseline"}`, "student")}</div>
+      <p class="small muted">Dataset: <strong>${escapeHTML(exp.configs?.baseline?.data?.name || "—")}</strong> (${escapeHTML(exp.configs?.baseline?.data?.split || "—")}) · Student: <strong>${escapeHTML(exp.configs?.baseline?.models?.student || "—")}</strong> · Teacher: <strong>${escapeHTML(exp.configs?.steering?.teacher?.model || "—")}</strong> · Selector: <strong>${escapeHTML(method.selection_method || "—")}</strong> (${escapeHTML(method.turn_aggregation || "—")}${method.think_weight != null && method.turn_aggregation === "segment_balanced" ? `, α=${method.think_weight}` : ""})</p>
+      <div class="summary-grid">
+        <div><strong>${baselinePass}/${totalQ} (${pct(totalQ ? baselinePass/totalQ : 0)})</strong><span>Baseline passed</span><span class="summary-subtext">${failedQ.length} failed trajectories enter steering</span></div>
+        <div><strong class="pass-tone">${acceptedQ.length}/${completedQ.length || failedQ.length} (${completedQ.length ? (acceptedQ.length/completedQ.length*100).toFixed(1)+"%" : "—"})</strong><span>Accepted interventions</span><span class="summary-subtext">${acceptedQ.length}/${failedQ.length} (${failedQ.length ? (acceptedQ.length/failedQ.length*100).toFixed(1)+"%" : "—"}) of all failed · ${completedQ.length}/${failedQ.length} completed</span></div>
+        <div><strong>${succCont}/${totalCont} (${totalCont ? (succCont/totalCont*100).toFixed(1)+"%" : "—"})</strong><span>Correct continuations</span><span class="summary-subtext">2/2: ${twoOfTwo} · 1/2: ${oneOfTwo} · 0/2: ${zeroOfTwo}</span></div>
+        <div><strong class="teacher-tone">${resumedAccepted} resumed · ${directAccepted} direct</strong><span>Accepted continuation mode</span><span class="summary-subtext">Differs from FutureBridge: ${differsFB}/${failedQ.length}</span></div>
+      </div>
+    </section>
+    <section class="panel">
+      <h3>Breakdown by ${escapeHTML(dimName.toLowerCase())}</h3>
+      <p class="small muted">Stratified performance across ${escapeHTML(dimName.toLowerCase())} categories. When evaluating on benchmarks without hop annotations, all items group under a single cohort row. Combined solved count (baseline pass + accepted rescue) reflects training-pool curation yield on this split, not held-out post-training accuracy.</p>
+      ${categoryChartSVG(groups)}
+      <div class="scroll-table"><table>
+        <thead><tr><th>${escapeHTML(dimName)}</th><th>Questions</th><th>Baseline pass</th><th>Baseline failed</th><th>Steering completed</th><th>Accepted rescues</th><th>Rescue rate (completed)</th><th>Rescue rate (all failed)</th><th>Continuations correct</th><th>Combined solved yield</th><th>Mean selected turn</th></tr></thead>
+        <tbody>
+          ${groups.map(g => `<tr>
+            <th><button class="turn-button" data-filter-category="${escapeHTML(g.category)}">${escapeHTML(g.category)}</button></th>
+            <td>${g.total}</td>
+            <td>${g.baselinePass}/${g.total} (${(g.baselineRate*100).toFixed(1)}%)</td>
+            <td>${g.failed}</td>
+            <td>${g.completed}/${g.failed}</td>
+            <td><strong>${g.accepted}</strong></td>
+            <td><strong>${g.completed ? (g.accepted/g.completed*100).toFixed(1)+"%" : "—"}</strong> (${g.accepted}/${g.completed})</td>
+            <td>${g.failed ? (g.accepted/g.failed*100).toFixed(1)+"%" : "—"} (${g.accepted}/${g.failed})</td>
+            <td>${g.contSucc}/${g.contTot} (${g.contTot ? (g.contRate*100).toFixed(1)+"%" : "—"})</td>
+            <td>${g.combinedSolved}/${g.total} (${(g.combinedRate*100).toFixed(1)}%)</td>
+            <td>${g.meanTurn}</td>
+          </tr>`).join("")}
+          ${groups.length > 1 ? `<tr style="font-weight:600;background:#f4f7f8">
+            <th>Total</th>
+            <td>${totalQ}</td>
+            <td>${baselinePass}/${totalQ} (${totalQ ? (baselinePass/totalQ*100).toFixed(1)+"%" : "—"})</td>
+            <td>${failedQ.length}</td>
+            <td>${completedQ.length}/${failedQ.length}</td>
+            <td>${acceptedQ.length}</td>
+            <td>${completedQ.length ? (acceptedQ.length/completedQ.length*100).toFixed(1)+"%" : "—"} (${acceptedQ.length}/${completedQ.length})</td>
+            <td>${failedQ.length ? (acceptedQ.length/failedQ.length*100).toFixed(1)+"%" : "—"} (${acceptedQ.length}/${failedQ.length})</td>
+            <td>${succCont}/${totalCont} (${totalCont ? (succCont/totalCont*100).toFixed(1)+"%" : "—"})</td>
+            <td>${baselinePass + acceptedQ.length}/${totalQ} (${totalQ ? ((baselinePass+acceptedQ.length)/totalQ*100).toFixed(1)+"%" : "—"})</td>
+            <td>${records.length ? (records.reduce((s,r)=>s+r.selection.selected_turn_1based,0)/records.length).toFixed(2) : "—"}</td>
+          </tr>` : ""}
+        </tbody>
+      </table></div>
+    </section>
+    <section class="panel">
+      <h3>Intervention turn histogram &amp; rescue rate by turn</h3>
+      <p class="small muted">Distribution of selected intervention turns across all ${records.length} failed trajectories, paired with the selection share (% of eligible trajectories at turn s) and empirical rescue rate (accepted / completed at turn s).</p>
+      ${positionSummary(records)}
+      <h4 style="margin-top:16px">Selection rate vs. empirical rescue rate across turns</h4>
+      ${turnLineChartSVG(records)}
+    </section>
+    ${klRecords.length ? `<section class="panel">
+      <h3>Prefix-Trusted Reverse-KL (L<sub>KD</sub><sup>trusted</sup>) across the trajectory cohort</h3>
+      <p class="small muted">In our composite objective <code>L(θ) = L_GRPO(θ) + β·L_KD^trusted(θ) + α·L_steer(θ)</code>, dense Reverse-KL teacher feedback is weighted at every assistant turn <code>s</code> by the prefix trust <code>wₛ = 1 / (1 + Σ_{k&lt;s} max(0, dₖ − b))</code> so the student is not forced to match the teacher on states that only exist because earlier searches already drifted.</p>
+      <div class="formula">L_KD^trusted(τ) = (1 / T) Σ_{s=1..S} wₛ Σ_{t ∈ Iₛ} D_KL(π_θ(·|h_{s,t}) || π_teacher(·|h_{s,t}))
+Detached OPD policy-gradient surrogate advantage (trainer.py): A_{s,t}^OPD = wₛ · (log π_teacher(y_{s,t}|h_{s,t}) − log π_student(y_{s,t}|h_{s,t})) = −wₛ · k1_{s,t}</div>
+      <div class="summary-grid">
+        <div><strong>${num(meanTrustedKL)}</strong><span>Mean L<sub>KD</sub><sup>trusted</sup>(τ) (nats/tok)</span><span class="summary-subtext">vs. unweighted Reverse-KL: ${num(meanUnweightedKL)}</span></div>
+        <div><strong>${pct(meanTrustRatio)}</strong><span>Effective trusted token share</span><span class="summary-subtext">Σ wₛ Lₛ / T across ${klRecords.length} trajectories</span></div>
+        <div><strong class="teacher-tone">${pct(meanPostAtten)}</strong><span>Post-onset suffix attenuation</span><span class="summary-subtext">1 − (Σ_{s≥s*} wₛ Kₛ / Σ_{s≥s*} Kₛ)</span></div>
+        <div><strong>${num(avg(accKlRecords, r=>r.trusted_kl.trusted_kl_mean))} / ${num(avg(rejKlRecords, r=>r.trusted_kl.trusted_kl_mean))}</strong><span>Accepted vs. Rejected L<sub>KD</sub><sup>trusted</sup></span><span class="summary-subtext">Accepted (n=${accKlRecords.length}) vs. Rejected (n=${rejKlRecords.length})</span></div>
+      </div>
+      <div class="scroll-table"><table>
+        <thead><tr><th>Cohort / Category</th><th>Trajectories</th><th>Mean total tokens T</th><th>Effective trusted tokens ΣwₛLₛ</th><th>Trusted token ratio</th><th>Unweighted Reverse-KL mean</th><th>Prefix-Trusted L<sub>KD</sub><sup>trusted</sup></th><th>Self-normalized ΣwₛKₛ / ΣwₛLₛ</th><th>Post-onset KL attenuation</th></tr></thead>
+        <tbody>
+          ${groups.map(g => {
+            const gRecs = klRecords.filter(r => r.category === g.category);
+            if (!gRecs.length) return "";
+            return `<tr>
+              <th>${escapeHTML(g.category)}</th>
+              <td>${gRecs.length}</td>
+              <td>${Math.round(avg(gRecs, r=>r.trusted_kl.total_tokens))}</td>
+              <td>${Math.round(avg(gRecs, r=>r.trusted_kl.effective_trusted_tokens))}</td>
+              <td>${pct(avg(gRecs, r=>r.trusted_kl.effective_trust_ratio))}</td>
+              <td>${num(avg(gRecs, r=>r.trusted_kl.unweighted_kl_mean))}</td>
+              <td><strong>${num(avg(gRecs, r=>r.trusted_kl.trusted_kl_mean))}</strong></td>
+              <td>${num(avg(gRecs, r=>r.trusted_kl.self_normalized_trusted_kl_mean))}</td>
+              <td>${pct(avg(gRecs, r=>r.trusted_kl.post_selected_attenuation))}</td>
+            </tr>`;
+          }).join("")}
+          <tr style="font-weight:600;background:#f4f7f8">
+            <th>All scored trajectories</th>
+            <td>${klRecords.length}</td>
+            <td>${Math.round(avg(klRecords, r=>r.trusted_kl.total_tokens))}</td>
+            <td>${Math.round(avg(klRecords, r=>r.trusted_kl.effective_trusted_tokens))}</td>
+            <td>${pct(meanTrustRatio)}</td>
+            <td>${num(meanUnweightedKL)}</td>
+            <td>${num(meanTrustedKL)}</td>
+            <td>${num(avg(klRecords, r=>r.trusted_kl.self_normalized_trusted_kl_mean))}</td>
+            <td>${pct(meanPostAtten)}</td>
+          </tr>
+        </tbody>
+      </table></div>
+    </section>` : ""}
+    <section class="panel">
+      <h3>Accepted interventions (${acceptedQ.length}) · click to inspect trajectory or divergence</h3>
+      ${acceptedQ.length ? `<div class="scroll-table"><table>
+        <thead><tr><th>Question</th><th>${escapeHTML(dimName)}</th><th>Selected turn s*</th><th>FutureBridge turn</th><th>Turn d<sub>s*</sub></th><th>Drift δ<sub>s*</sub></th><th>Trust w<sub>s*</sub></th><th>Score σ<sub>s*</sub></th><th>L<sub>KD</sub><sup>trusted</sup>(τ)</th><th>Continuations</th><th>Inspect</th></tr></thead>
+        <tbody>${acceptedQ.map(q => {
+          const rec = recByKey.get(`${q.id}:${q.attempt}`);
+          const sel = rec?.selection;
+          return `<tr>
+            <td><strong class="mono">${escapeHTML(q.id)}</strong><div class="small muted" style="max-width:310px;overflow:hidden;text-overflow:ellipsis">${escapeHTML(q.question)}</div></td>
+            <td>${badge(q.category || "—")}</td>
+            <td>Turn ${q.selected_turn ?? "—"}${q.differs_from_futurebridge ? " · ≠ FB" : ""}</td>
+            <td>Turn ${q.futurebridge_turn ?? sel?.futurebridge_turn_1based ?? "—"}</td>
+            <td>${num(q.selected_d ?? sel?.selected_d)}</td>
+            <td>${num(q.selected_delta ?? sel?.selected_delta)}</td>
+            <td>${num(q.selected_w ?? sel?.selected_w)}</td>
+            <td><strong>${num(q.selected_sigma ?? sel?.selected_sigma)}</strong></td>
+            <td>${num(rec?.trusted_kl?.trusted_kl_mean)}</td>
+            <td>${ badge(`${q.successful_continuations}/${q.total_continuations}`, q.successful_continuations === q.total_continuations ? "pass" : "student") }</td>
+            <td><button data-jump-question="${escapeHTML(q.id)}" data-jump-attempt="${q.attempt}" data-jump-tab="trajectories">Trajectory</button> <button data-jump-question="${escapeHTML(q.id)}" data-jump-attempt="${q.attempt}" data-jump-tab="selection">Selection &amp; KL</button></td>
+          </tr>`;
+        }).join("")}</tbody>
+      </table></div>` : '<p class="empty">No accepted interventions in this run.</p>'}
+    </section>`;
+}
 function replayControls() {
   const c = state.replay;
   const options = (key, entries)=>entries.map(([value,label])=>`<option value="${value}" ${String(c[key]) === value ? "selected" : ""}>${label}</option>`).join("");
@@ -441,15 +693,22 @@ function runAnalysisPanel() {
 function cumulativePanel() {
   const sel=state.data.selection, rows=state.data.divergence_diagnostics || [];
   if (!rows.some(r=>r.available)) return notice("Aligned sampled-token scores are unavailable in this archive; cumulative token diagnostics are not reconstructed.");
-  const keys=["through_token_score_mean","through_signed_gap_mean","through_token_score_sum","through_turn_d_sum"];
+  const keys=["through_token_score_mean","through_trusted_token_score_mean","trusted_token_score_mean","trusted_pg_advantage_mean","through_signed_gap_mean","through_token_score_sum","through_turn_d_sum"];
   // Token sums have a different unit and scale. Hide them initially, but keep
   // them selectable beside means; the independent curve switches make that explicit.
-  for (const key of ["through_token_score_sum","through_turn_d_sum"]) if (state.curves[`cumulative:${key}`] == null) state.curves[`cumulative:${key}`]=false;
+  for (const key of ["through_token_score_sum","through_turn_d_sum","through_signed_gap_mean"]) if (state.curves[`cumulative:${key}`] == null) state.curves[`cumulative:${key}`]=false;
   const series={...sel,baseline_floor:null}; keys.forEach(key=>series[key]=rows.map(r=>r[key] ?? null));
-  return `<section class="panel"><h3>Prefix accumulation and token outliers</h3><p class="small muted">Cumulative values include the inspected turn (≤s); “prior” values stop before it (&lt;s). Token sums, token means, and sums of turn means have different units. Prompt and observation tokens are excluded. The nonnegative score uses the saved estimator.</p>
+  const lastRow = [...rows].reverse().find(r => r.available);
+  return `<section class="panel"><h3>Prefix-Trusted Reverse-KL (L<sub>KD</sub><sup>trusted</sup>), detached PG advantage &amp; token accumulation</h3><p class="small muted">Cumulative values include the inspected turn (≤s); “prior” values stop before it (&lt;s). <code>L_KD^trusted(≤s) = (1 / Σ_{k≤s} L_k) Σ_{k≤s} w_k Σ_{t∈I_k} D_KL</code> attenuates later turns by prefix trust <code>w_s</code> so poisoned post-drift suffixes do not dominate gradient updates. Detached OPD policy-gradient advantage is <code>w_s · (log π_teacher − log π_student) = −w_s · k1</code>.</p>
+    ${lastRow ? `<div class="summary-grid">
+      <div><strong>${num(lastRow.through_trusted_token_score_mean)}</strong><span>Trajectory L<sub>KD</sub><sup>trusted</sup>(τ)</span><span class="summary-subtext">Unweighted mean: ${num(lastRow.through_token_score_mean)}</span></div>
+      <div><strong>${num(lastRow.through_trusted_token_score_sum)} / ${num(lastRow.through_token_score_sum)}</strong><span>Trusted vs. raw KL mass</span><span class="summary-subtext">Σ wₛ Kₛ vs. Σ Kₛ</span></div>
+      <div><strong>${pct(lastRow.through_effective_trust_ratio)}</strong><span>Effective trusted token share</span><span class="summary-subtext">${Math.round(lastRow.through_effective_tokens || 0)} / ${lastRow.through_tokens} tokens</span></div>
+      <div><strong class="teacher-tone">${num(lastRow.through_trusted_pg_advantage_mean)}</strong><span>Mean trusted PG advantage</span><span class="summary-subtext">(1/T) Σ wₛ Σ (log π_T − log π_S)</span></div>
+    </div>` : ""}
     ${curveControls("cumulative",keys,["selected"])}<div id="chart-cumulative">${chartSVG(series,false,"cumulative",keys)}</div>
-    <div class="scroll-table"><table><thead><tr><th>Turn</th><th>Token score sum</th><th>Signed k1 mean</th><th>Prior token score sum</th><th>Through token score sum</th><th>Through token mean</th><th>Prior turn d sum</th><th>Through turn d sum</th><th>Largest token / turn mass</th><th>exp cap hits</th></tr></thead><tbody>${rows.map(r=>`<tr data-turn="${r.turn}"><th><button data-turn="${r.turn}">Turn ${r.turn+1}</button></th><td>${num(r.token_score_sum)}</td><td>${num(r.signed_gap_mean)}</td><td>${num(r.prior_token_score_sum)}</td><td>${num(r.through_token_score_sum)}</td><td>${num(r.through_token_score_mean)}</td><td>${num(r.prior_turn_d_sum)}</td><td>${num(r.through_turn_d_sum)}</td><td>${pct(r.top_token_share)}</td><td>${r.exp_cap_tokens ?? "—"}</td></tr>`).join("")}</tbody></table></div>
-    <p class="small muted">k1 = log p_student(y) − log p_teacher(y) can be negative on a sampled token or finite trace. k3 = exp(r) − 1 − r, r = log p_teacher(y) − log p_student(y), is nonnegative. The collector caps exp at r=20. The saved raw-model probabilities differ from the temperature/top-k/top-p sampling policy, so these are trajectory diagnostics rather than exact unbiased sequence-KL measurements.</p></section>`;
+    <div class="scroll-table"><table><thead><tr><th>Turn</th><th>Tokens L<sub>s</sub></th><th>Trust w<sub>s</sub></th><th>Turn score sum K<sub>s</sub></th><th>Trusted sum w<sub>s</sub>K<sub>s</sub></th><th>Turn mean d<sub>all,s</sub></th><th>Trusted turn w<sub>s</sub>d<sub>all,s</sub></th><th>Through raw mean</th><th>Through L<sub>KD</sub><sup>trusted</sup>(≤s)</th><th>Trusted PG adv w<sub>s</sub>A<sup>OPD</sup></th><th>Signed k1 mean</th><th>Largest token / turn mass</th><th>exp cap hits</th></tr></thead><tbody>${rows.map(r=>`<tr data-turn="${r.turn}"><th><button data-turn="${r.turn}">Turn ${r.turn+1}</button></th><td>${r.tokens ?? "—"}</td><td>${num(r.w_s)}</td><td>${num(r.token_score_sum)}</td><td>${num(r.trusted_token_score_sum)}</td><td>${num(r.token_score_mean)}</td><td><strong>${num(r.trusted_token_score_mean)}</strong></td><td>${num(r.through_token_score_mean)}</td><td><strong>${num(r.through_trusted_token_score_mean)}</strong></td><td>${num(r.trusted_pg_advantage_mean)}</td><td>${num(r.signed_gap_mean)}</td><td>${pct(r.top_token_share)}</td><td>${r.exp_cap_tokens ?? "—"}</td></tr>`).join("")}</tbody></table></div>
+    <p class="small muted">k1 = log p_student(y) − log p_teacher(y) can be negative on a sampled token or finite trace. k3 = exp(r) − 1 − r, r = log p_teacher(y) − log p_student(y), is nonnegative. The collector caps exp at r=20. Prefix-Trusted Reverse-KL normalizes by total generated tokens T (matching trainer.py batch_normalizers["kd"]) so w_s scales the gradient without canceling in the denominator.</p></section>`;
 }
 function klToy() {
   const q=state.toy.student,p=state.toy.teacher,qs=[q,1-q],ps=[p,1-p];
@@ -607,24 +866,29 @@ async function loadTokens() {
     const data = await getJSON(apiURL("/api/tokens", {...questionParams(),turn:state.turn}));
     if (request !== state.tokenRequest || !target.isConnected) return;
     let cumulative=0, complete=true;
+    const w_s = typeof data.w_s === "number" ? data.w_s : (state.data?.selection?.w?.[state.turn] ?? 1);
     const thinkEnd=data.tokens.findIndex(t=>t.id === 151668);
     for (const [i,t] of data.tokens.entries()) {
       t.signed_gap=typeof t.student_logprob === "number" && typeof t.teacher_logprob === "number" ? t.student_logprob-t.teacher_logprob : null;
+      t.pg_advantage=t.signed_gap == null ? null : -t.signed_gap;
+      t.trusted_divergence=typeof t.divergence === "number" ? w_s * t.divergence : null;
+      t.trusted_pg_advantage=t.pg_advantage == null ? null : w_s * t.pg_advantage;
       t.segment=thinkEnd < 0 ? "segment not demarcated" : i <= thinkEnd ? "thinking (including closing tag)" : "action / answer";
       complete &&= typeof t.divergence === "number";
       if (complete) cumulative+=t.divergence;
       t.cumulative_score=complete ? cumulative : null;
+      t.cumulative_trusted_score=complete ? w_s * cumulative : null;
     }
     const values = data.tokens.map(t => t.divergence).filter(v => v != null).sort((a,b)=>a-b);
     if (!data.tokens.length) { target.innerHTML = notice("No per-token log probabilities were saved for this turn."); return; }
     // Clip only the color scale at the 95th percentile. Tooltips retain the exact
     // values, so extreme k3 outliers do not make every other token invisible.
     const cap = values.length ? Math.max(values[Math.floor((values.length-1)*.95)],.000001) : 1;
-    target.innerHTML = `<p class="small muted" style="margin-top:12px">${data.tokens.length.toLocaleString()} tokens · color scale 0 → ${num(cap)} (95th percentile; larger values saturate). Hover or click a token for its exact scores.${!values.length ? " No teacher divergence was saved for this turn." : ""}</p><div class="token-info" id="token-info">Hover or click a token to inspect it.</div><div class="token-text">${data.tokens.map((t,i) => `<span data-token="${i}" style="background:rgba(216,137,38,${t.divergence == null ? 0 : Math.min(1,t.divergence/cap)*.7})" title="Token ${i+1} · d=${num(t.divergence)} · student log p=${num(t.student_logprob)} · teacher log p=${num(t.teacher_logprob)}">${escapeHTML(t.text)}</span>`).join("")}</div>`;
+    target.innerHTML = `<p class="small muted" style="margin-top:12px">${data.tokens.length.toLocaleString()} tokens · turn prefix trust w<sub>s</sub> = ${num(w_s)} · color scale 0 → ${num(cap)} (95th percentile; larger values saturate). Hover or click a token for its exact scores and Prefix-Trusted Reverse-KL contribution.${!values.length ? " No teacher divergence was saved for this turn." : ""}</p><div class="token-info" id="token-info">Hover or click a token to inspect it.</div><div class="token-text">${data.tokens.map((t,i) => `<span data-token="${i}" style="background:rgba(216,137,38,${t.divergence == null ? 0 : Math.min(1,t.divergence/cap)*.7})" title="Token ${i+1} · d=${num(t.divergence)} · trusted w_s·d=${num(t.trusted_divergence)} · trusted PG adv=${num(t.trusted_pg_advantage)} · student log p=${num(t.student_logprob)} · teacher log p=${num(t.teacher_logprob)}">${escapeHTML(t.text)}</span>`).join("")}</div>`;
     const inspect = event => {
       const element = event.target.closest("[data-token]"); if (!element) return;
       const i = Number(element.dataset.token), t = data.tokens[i];
-      $("#token-info").textContent = `Token ${i+1} · ID ${t.id ?? "—"} · ${JSON.stringify(t.text)} · ${t.segment} · saved score ${t.divergence ?? "—"} · signed k1 ${t.signed_gap ?? "—"} · cumulative saved score through token ${t.cumulative_score ?? "—"} · student log p ${t.student_logprob ?? "—"} (p=${t.student_logprob == null ? "—" : Math.exp(t.student_logprob).toExponential(4)}) · teacher log p ${t.teacher_logprob ?? "—"} (p=${t.teacher_logprob == null ? "—" : Math.exp(t.teacher_logprob).toExponential(4)})`;
+      $("#token-info").textContent = `Token ${i+1} · ID ${t.id ?? "—"} · ${JSON.stringify(t.text)} · ${t.segment} · raw score ${num(t.divergence)} · Prefix-Trusted score wₛ·d = ${num(t.trusted_divergence)} (wₛ=${num(w_s)}) · detached PG adv wₛ·(log π_T−log π_S) = ${num(t.trusted_pg_advantage)} · signed k1 ${num(t.signed_gap)} · cumulative turn score ${num(t.cumulative_score)} (trusted ${num(t.cumulative_trusted_score)}) · student log p ${num(t.student_logprob)} (p=${t.student_logprob == null ? "—" : Math.exp(t.student_logprob).toExponential(4)}) · teacher log p ${num(t.teacher_logprob)} (p=${t.teacher_logprob == null ? "—" : Math.exp(t.teacher_logprob).toExponential(4)})`;
     };
     target.onmouseover = inspect; target.onclick = inspect;
   } catch (error) { if (target.isConnected) target.innerHTML = notice(error.message); }
@@ -660,7 +924,7 @@ function updateAnalysisChart(id) {
   if (id === "segments") segment=true;
   if (id === "custom-replay") data=replaySelection(sel,state.replay);
   if (id === "cumulative") {
-    keys=["through_token_score_mean","through_signed_gap_mean","through_token_score_sum","through_turn_d_sum"];
+    keys=["through_token_score_mean","through_trusted_token_score_mean","trusted_token_score_mean","trusted_pg_advantage_mean","through_signed_gap_mean","through_token_score_sum","through_turn_d_sum"];
     data={...sel,baseline_floor:null}; keys.forEach(key=>data[key]=(state.data.divergence_diagnostics || []).map(r=>r[key] ?? null));
   }
   const target=$("#chart-"+id);
@@ -686,7 +950,8 @@ $("#refresh").addEventListener("click", refreshRuns);
 $("#compare-runs").addEventListener("click", () => state.view === "comparison" ? (state.current ? loadQuestion(state.current) : loadExperiment($("#run-select").value)) : showComparison());
 $("#run-select").addEventListener("change", event => loadExperiment(event.target.value));
 for (const id of ["dataset-filter","student-filter"]) $(`#${id}`).addEventListener("change", () => filterRuns(state.experiment?.id).catch(showError));
-for (const id of ["search","outcome-filter"]) $(`#${id}`).addEventListener("input", renderQuestions);
+for (const id of ["search","outcome-filter","category-filter"]) $(`#${id}`).addEventListener("input", renderQuestions);
+$("#category-filter").addEventListener("change", renderQuestions);
 $("#questions").addEventListener("click", event => {
   const button = event.target.closest("[data-question]"); if (!button) return;
   const q = state.experiment.questions.find(q => q.id === button.dataset.question && q.attempt === Number(button.dataset.attempt));
@@ -708,6 +973,21 @@ $("#detail").addEventListener("change", event => {
   if (event.target.id === "retry-select") loadQuestion(state.current, event.target.value);
 });
 $("#detail").addEventListener("click", event => {
+  const catBtn = event.target.closest("[data-filter-category]");
+  if (catBtn && $("#category-filter")) {
+    const val = catBtn.dataset.filterCategory;
+    if ([...$("#category-filter").options].some(o => o.value === val)) {
+      $("#category-filter").value = $("#category-filter").value === val ? "" : val;
+      renderQuestions();
+    }
+    return;
+  }
+  const jumpBtn = event.target.closest("[data-jump-question]");
+  if (jumpBtn) {
+    const q = state.experiment.questions.find(q => q.id === jumpBtn.dataset.jumpQuestion && q.attempt === Number(jumpBtn.dataset.jumpAttempt));
+    if (q) { state.tab = jumpBtn.dataset.jumpTab || "trajectories"; loadQuestion(q); }
+    return;
+  }
   const example=event.target.closest("[data-analysis-question]");
   if (example) { const q=state.experiment.questions.find(q=>q.id === example.dataset.analysisQuestion && q.attempt === Number(example.dataset.attempt)); if(q) loadQuestion(q); return; }
   if (event.target.id === "reset-replay") { state.replay=replaySettings(); updateReplayOutput(); return; }

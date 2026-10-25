@@ -109,6 +109,9 @@
     .summary-grid > div { padding:10px 12px; background:#f4f7f8; border-radius:5px; }
     .summary-grid strong { display:block; font-size:23px; color:var(--student); }
     .summary-grid span { font-size:12px; color:var(--muted); }
+    .summary-grid strong.teacher-tone { color:var(--teacher); }
+    .summary-grid strong.pass-tone { color:var(--pass); }
+    .summary-subtext { display:block; font-size:11px; color:var(--muted); margin-top:3px; }
     .cohort-picker { max-width:340px; } .cohort-picker select { width:100%; margin-top:4px; }
     .histogram { max-height:270px; }
     @media(max-width:700px) { .summary-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
@@ -146,6 +149,8 @@
       <label for="dataset-filter">Dataset</label><select id="dataset-filter"><option value="">All datasets</option></select>
       <label for="student-filter">Student model</label><select id="student-filter"><option value="">All students</option></select>
       <label for="search">Find a question</label><input id="search" type="search" placeholder="Question text or ID…">
+      <label for="category-filter" id="category-filter-label">Category / Hop depth</label>
+      <select id="category-filter"><option value="">All categories</option></select>
       <label for="outcome-filter">Outcome</label>
       <select id="outcome-filter">
         <option value="">All outcomes</option><option value="accepted">Accepted interventions</option>

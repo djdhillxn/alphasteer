@@ -43,10 +43,103 @@ def selection_projection(selection):
 
 def contained(root, path):
     """Confine both artifact references and symlinks to the chosen runs folder."""
+    root = Path(root).resolve()
     path = Path(path).resolve()
     if not path.is_relative_to(root):
         raise ValueError("Artifact reference leaves the runs directory")
     return path
+
+
+def task_category_info(task):
+    """Extract a dataset-agnostic category label (hop depth, GAIA level, or reasoning type)."""
+    task = task or {}
+    if task.get("depth") is not None:
+        depth = int(task["depth"])
+        return {
+            "depth": depth,
+            "level": task.get("level"),
+            "reasoning_types": task.get("reasoning_types"),
+            "category": f"{depth}-hop",
+            "category_order": depth,
+            "category_dimension": "Hop depth",
+        }
+    if task.get("level") is not None:
+        level = str(task["level"])
+        order = int(level) if level.isdigit() else level
+        return {
+            "depth": None,
+            "level": level,
+            "reasoning_types": task.get("reasoning_types"),
+            "category": f"Level {level}",
+            "category_order": order,
+            "category_dimension": "Difficulty level",
+        }
+    if task.get("reasoning_types"):
+        rtype = str(task["reasoning_types"])
+        return {
+            "depth": None,
+            "level": None,
+            "reasoning_types": rtype,
+            "category": rtype,
+            "category_order": rtype,
+            "category_dimension": "Reasoning type",
+        }
+    return {
+        "depth": None,
+        "level": None,
+        "reasoning_types": None,
+        "category": "All questions",
+        "category_order": 0,
+        "category_dimension": "Overall",
+    }
+
+
+def trusted_kl_summary(selection):
+    """Summarize trajectory-wide Prefix-Trusted Reverse-KL from saved turn token divergences."""
+    scores = (selection or {}).get("turn_token_divergences") or []
+    weights = (selection or {}).get("w") or []
+    selected_turn = (selection or {}).get("selected_turn")
+    if not scores or not weights or len(scores) != len(weights):
+        return None
+    total_tokens = 0
+    effective_tokens = 0.0
+    unweighted_sum = 0.0
+    trusted_sum = 0.0
+    pre_unweighted_sum = 0.0
+    post_unweighted_sum = 0.0
+    post_trusted_sum = 0.0
+    for idx, (div, w_s) in enumerate(zip(scores, weights)):
+        if not div or not isinstance(w_s, (int, float)) or not math.isfinite(w_s):
+            return None
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in div):
+            return None
+        count = len(div)
+        mass = sum(div)
+        total_tokens += count
+        effective_tokens += w_s * count
+        unweighted_sum += mass
+        trusted_sum += w_s * mass
+        if selected_turn is not None and idx < selected_turn:
+            pre_unweighted_sum += mass
+        elif selected_turn is not None:
+            post_unweighted_sum += mass
+            post_trusted_sum += w_s * mass
+    if total_tokens == 0:
+        return None
+    return {
+        "total_tokens": total_tokens,
+        "effective_trusted_tokens": effective_tokens,
+        "effective_trust_ratio": effective_tokens / total_tokens,
+        "unweighted_kl_sum": unweighted_sum,
+        "trusted_kl_sum": trusted_sum,
+        "unweighted_kl_mean": unweighted_sum / total_tokens,
+        "trusted_kl_mean": trusted_sum / total_tokens,
+        "self_normalized_trusted_kl_mean": trusted_sum / effective_tokens if effective_tokens > 0 else 0.0,
+        "pre_selected_kl_sum": pre_unweighted_sum,
+        "post_selected_kl_sum": post_unweighted_sum,
+        "post_selected_trusted_kl_sum": post_trusted_sum,
+        "post_selected_attenuation": (1.0 - post_trusted_sum / post_unweighted_sum) if post_unweighted_sum > 0 else 0.0,
+    }
 
 
 def optional_json(path):
@@ -70,6 +163,7 @@ def record_paths(root, directory, folder, key, marker):
 
 def run_chain(root, name):
     """Follow explicit relative provenance, preserving distinct steering variants."""
+    root = Path(root).resolve()
     directory = contained(root, root / name)
     run = load_json(directory / "run.json")
     chain = {"baseline": None, "grading": None, "steering": None}
@@ -92,6 +186,7 @@ def run_chain(root, name):
 
 def catalog(root):
     """List terminal experiment stages; parent runs appear through their child."""
+    root = Path(root).resolve()
     experiments, warnings, parents = [], [], set()
     for path in sorted(root.glob("*/run.json")):
         try:
@@ -151,6 +246,7 @@ def experiment_metadata(root, chain):
                     except ValueError:
                         pass
     audit, selection_records = [], []
+    baseline_tasks = {row["id"]: row for row in rows(chain["baseline"] / "inputs.jsonl")} if chain.get("baseline") else {}
     candidate_rows = rows(directory / "candidates.jsonl")
     for row in candidate_rows:
         if not row.get("candidate_file"):
@@ -158,12 +254,15 @@ def experiment_metadata(root, chain):
         record = load_json(contained(root, directory / row["candidate_file"]))
         if record.get("selection"):
             continuations = record.get("continuations") or []
+            task_info = task_category_info(record.get("task") or baseline_tasks.get(record["question_id"]))
             selection_records.append({
                 "question_id": record["question_id"], "attempt": record["attempt"],
                 "status": record.get("status"), "validation": record.get("validation"),
                 "selection": selection_projection(record["selection"]),
+                "trusted_kl": trusted_kl_summary(record["selection"]),
                 "student_resumed": any(c.get("student_continuation_turns", 0) > 0 for c in continuations),
                 "has_continuations": bool(continuations),
+                **task_info,
             })
         teacher = record.get("teacher_intervention")
         if not teacher or not teacher.get("response"):
@@ -265,6 +364,7 @@ def code_archive(root, name, stage):
 
 
 def experiment(root, name):
+    root = Path(root).resolve()
     chain = run_chain(root, name)
     baseline = chain["baseline"]
     run = load_json(baseline / "run.json")
@@ -289,16 +389,24 @@ def experiment(root, name):
                 outcome = "baseline_fail"
             else:
                 outcome = "ungraded"
+            task_row = tasks.get(question_id, {})
+            cat_info = task_category_info(task_row)
             questions.append({
                 "id": question_id, "attempt": attempt,
-                "question": tasks.get(question_id, {}).get("question", question_id),
+                "question": task_row.get("question", question_id),
                 "outcome": outcome, "correct": correct,
                 "selected_turn": candidate.get("selected_turn_1based"),
+                "futurebridge_turn": candidate.get("futurebridge_turn_1based"),
+                "selected_d": candidate.get("selected_d"),
+                "selected_delta": candidate.get("selected_delta"),
+                "selected_w": candidate.get("selected_w"),
+                "selected_sigma": candidate.get("selected_sigma"),
                 "rescue_rate": candidate.get("rescue_rate"),
                 "successful_continuations": candidate.get("successful_continuations"),
                 "total_continuations": candidate.get("total_continuations"),
                 "differs_from_futurebridge": candidate.get("differs_from_futurebridge", False),
                 "status": candidate.get("status", grade.get("status", "ungraded")),
+                **cat_info,
             })
     return {
         "id": name, "questions": questions,
@@ -316,6 +424,7 @@ def artifacts(root, name, question_id, attempt, retry=None):
     A newer baseline retry must not silently replace the trajectory that was
     actually scored. Candidate retries remain selectable rather than overwritten.
     """
+    root = Path(root).resolve()
     chain = run_chain(root, name)
     baseline, grading, steering = (chain[k] for k in ("baseline", "grading", "steering"))
     run = load_json(baseline / "run.json")
@@ -438,6 +547,7 @@ def transcript_turns(turns, messages):
 
 
 def trajectory(root, name, question_id, attempt, retry=None):
+    root = Path(root).resolve()
     loaded = artifacts(root, name, question_id, attempt, retry)
     episode, candidate = loaded["episode"], loaded["candidate"]
     candidate = candidate or {}
@@ -512,42 +622,69 @@ def divergence_diagnostics(loaded):
     selection = (loaded["candidate"] or {}).get("selection") or {}
     scores = selection.get("turn_token_divergences") or []
     teacher = selection.get("teacher_turn_logprobs") or []
+    weights = selection.get("w") or []
     turns = (loaded["episode"] or {}).get("turns") or []
     result, cumulative_score, cumulative_gap, cumulative_tokens, cumulative_turn_d = [], 0.0, 0.0, 0, 0.0
+    cumulative_trusted_score, cumulative_trusted_pg_sum, cumulative_effective_tokens = 0.0, 0.0, 0.0
     for index, turn in enumerate(turns):
         student = [p.get("logprob") for p in (choice(turn).get("logprobs") or {}).get("content") or []]
         div = scores[index] if index < len(scores) else []
         teacher_lp = teacher[index] if index < len(teacher) else []
+        w_s = float(weights[index]) if index < len(weights) and isinstance(weights[index], (int, float)) else 1.0
         if not div or len(div) != len(student) or len(div) != len(teacher_lp):
             result.append({"turn": index, "available": False})
             # Once a turn is unmeasured, no later prefix may silently omit it.
             cumulative_score = cumulative_gap = cumulative_tokens = cumulative_turn_d = None
+            cumulative_trusted_score = cumulative_trusted_pg_sum = cumulative_effective_tokens = None
             continue
         if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in div + student + teacher_lp):
             result.append({"turn": index, "available": False})
             cumulative_score = cumulative_gap = cumulative_tokens = cumulative_turn_d = None
+            cumulative_trusted_score = cumulative_trusted_pg_sum = cumulative_effective_tokens = None
             continue
         gaps = [s - t for s, t in zip(student, teacher_lp)]
         mass, gap, count = sum(div), sum(gaps), len(div)
+        token_score_mean = mass / count
+        trusted_score_sum = w_s * mass
+        trusted_score_mean = w_s * token_score_mean
+        pg_advantage_sum = -gap
+        pg_advantage_mean = -gap / count
+        trusted_pg_advantage_sum = w_s * pg_advantage_sum
+        trusted_pg_advantage_mean = w_s * pg_advantage_mean
         item = {
-            "turn": index, "available": True, "tokens": count,
-            "token_score_sum": mass, "signed_gap_sum": gap, "signed_gap_mean": gap / count,
+            "turn": index, "available": True, "tokens": count, "w_s": w_s,
+            "token_score_sum": mass, "token_score_mean": token_score_mean,
+            "trusted_token_score_sum": trusted_score_sum, "trusted_token_score_mean": trusted_score_mean,
+            "signed_gap_sum": gap, "signed_gap_mean": gap / count,
+            "pg_advantage_sum": pg_advantage_sum, "pg_advantage_mean": pg_advantage_mean,
+            "trusted_pg_advantage_sum": trusted_pg_advantage_sum, "trusted_pg_advantage_mean": trusted_pg_advantage_mean,
             "max_token_score": max(div), "top_token_share": max(div) / mass if mass else 0.0,
             "exp_cap_tokens": sum(t - s > 20 for s, t in zip(student, teacher_lp)),
             "prior_token_score_sum": cumulative_score, "prior_signed_gap_sum": cumulative_gap,
             "prior_tokens": cumulative_tokens, "prior_turn_d_sum": cumulative_turn_d,
+            "prior_trusted_token_score_sum": cumulative_trusted_score,
+            "prior_effective_tokens": cumulative_effective_tokens,
         }
         if cumulative_tokens is not None:
             cumulative_score += mass
             cumulative_gap += gap
             cumulative_tokens += count
+            cumulative_trusted_score += trusted_score_sum
+            cumulative_trusted_pg_sum += trusted_pg_advantage_sum
+            cumulative_effective_tokens += w_s * count
             saved_d = selection.get("d") or []
             cumulative_turn_d = (cumulative_turn_d + saved_d[index]
                                  if cumulative_turn_d is not None and index < len(saved_d) else None)
         item.update({"through_token_score_sum": cumulative_score, "through_signed_gap_sum": cumulative_gap,
                      "through_tokens": cumulative_tokens, "through_turn_d_sum": cumulative_turn_d,
                      "through_token_score_mean": cumulative_score / cumulative_tokens if cumulative_tokens else None,
-                     "through_signed_gap_mean": cumulative_gap / cumulative_tokens if cumulative_tokens else None})
+                     "through_signed_gap_mean": cumulative_gap / cumulative_tokens if cumulative_tokens else None,
+                     "through_trusted_token_score_sum": cumulative_trusted_score,
+                     "through_trusted_token_score_mean": cumulative_trusted_score / cumulative_tokens if cumulative_tokens else None,
+                     "through_self_norm_trusted_token_score_mean": cumulative_trusted_score / cumulative_effective_tokens if cumulative_effective_tokens else None,
+                     "through_trusted_pg_advantage_mean": cumulative_trusted_pg_sum / cumulative_tokens if cumulative_tokens else None,
+                     "through_effective_tokens": cumulative_effective_tokens,
+                     "through_effective_trust_ratio": cumulative_effective_tokens / cumulative_tokens if cumulative_tokens else None})
         result.append(item)
     return result
 
@@ -562,12 +699,14 @@ def token_data(loaded, turn_index):
     selection = candidate.get("selection") or {}
     divergences = selection.get("turn_token_divergences") or []
     teacher = selection.get("teacher_turn_logprobs") or []
+    weights = selection.get("w") or []
+    w_s = float(weights[turn_index]) if turn_index < len(weights) and isinstance(weights[turn_index], (int, float)) else 1.0
     div = divergences[turn_index] if turn_index < len(divergences) else []
     teacher_lp = teacher[turn_index] if turn_index < len(teacher) else []
     ids = selected.get("token_ids") or []
     if div and len(logprobs) != len(div):
         raise ValueError("Saved token text and divergence arrays are not aligned")
-    return {"turn": turn_index, "tokens": [
+    return {"turn": turn_index, "w_s": w_s, "tokens": [
         {"text": p.get("token", ""), "student_logprob": p.get("logprob"),
          "teacher_logprob": teacher_lp[i] if i < len(teacher_lp) else None,
          "divergence": div[i] if i < len(div) else None,

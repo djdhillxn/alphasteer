@@ -217,7 +217,7 @@ function renderQuestions() {
     return `<button class="question ${active ? "active" : ""}" data-question="${escapeHTML(q.id)}" data-attempt="${q.attempt}" aria-pressed="${active}">
       <span class="question-top"><strong class="mono">${escapeHTML(q.id)}</strong><span>${catTag} ${badge(labels[q.outcome], ["baseline_pass","accepted"].includes(q.outcome) ? "pass" : ["rejected","baseline_fail"].includes(q.outcome) ? "fail" : "")}</span></span>
       <span class="question-title">${escapeHTML(q.question)}</span>
-      <span class="small muted">Attempt ${q.attempt + 1}${q.selected_turn != null ? ` · teacher replaces turn ${q.selected_turn}` : ""}${q.total_continuations != null ? ` · ${q.successful_continuations}/${q.total_continuations} correct` : ""}${q.differs_from_futurebridge ? " · ≠ FutureBridge" : ""}</span>
+      <span class="small muted">Attempt ${q.attempt + 1}${q.selected_turn != null ? ` · teacher replaces turn ${q.selected_turn}` : ""}${q.total_continuations != null ? ` · ${q.successful_continuations}/${q.total_continuations} correct` : ""}${q.differs_from_futurebridge ? " · ≠ Max D<sub>s</sub>" : ""}</span>
     </button>`;
   }).join("") || '<p class="empty">No matching questions.</p>';
 }
@@ -271,7 +271,7 @@ function transcriptIntro() {
 }
 function timeline() {
   const d = state.data, selected = d.selection?.selected_turn;
-  return `<nav class="timeline" aria-label="Original assistant turns">${d.original_turns.map(t => `<button class="turn-button ${t.turn === selected ? "selected" : ""} ${t.turn === state.turn ? "inspected" : ""}" data-turn="${t.turn}" title="Jump to the full response and tool results for assistant turn ${t.turn + 1}">Assistant turn ${t.turn + 1}${t.turn === selected ? " · teacher replaces" : ""}${t.turn === d.selection?.futurebridge_turn ? " · FutureBridge" : ""}</button>`).join('<span class="muted small" aria-hidden="true">→</span>')}</nav>`;
+  return `<nav class="timeline" aria-label="Original assistant turns">${d.original_turns.map(t => `<button class="turn-button ${t.turn === selected ? "selected" : ""} ${t.turn === state.turn ? "inspected" : ""}" data-turn="${t.turn}" title="Jump to the full response and tool results for assistant turn ${t.turn + 1}">Assistant turn ${t.turn + 1}${t.turn === selected ? " · teacher replaces" : ""}${t.turn === d.selection?.futurebridge_turn ? " · Max D<sub>s</sub>" : ""}</button>`).join('<span class="muted small" aria-hidden="true">→</span>')}</nav>`;
 }
 function renderDetail() {
   const d = state.data, task = d.task;
@@ -522,7 +522,7 @@ function renderRunSummary() {
         <div><strong>${baselinePass}/${totalQ} (${pct(totalQ ? baselinePass/totalQ : 0)})</strong><span>Baseline passed</span><span class="summary-subtext">${failedQ.length} failed trajectories enter steering</span></div>
         <div><strong class="pass-tone">${acceptedQ.length}/${completedQ.length || failedQ.length} (${completedQ.length ? (acceptedQ.length/completedQ.length*100).toFixed(1)+"%" : "—"})</strong><span>Accepted interventions</span><span class="summary-subtext">${acceptedQ.length}/${failedQ.length} (${failedQ.length ? (acceptedQ.length/failedQ.length*100).toFixed(1)+"%" : "—"}) of all failed · ${completedQ.length}/${failedQ.length} completed</span></div>
         <div><strong>${succCont}/${totalCont} (${totalCont ? (succCont/totalCont*100).toFixed(1)+"%" : "—"})</strong><span>Correct continuations</span><span class="summary-subtext">2/2: ${twoOfTwo} · 1/2: ${oneOfTwo} · 0/2: ${zeroOfTwo}</span></div>
-        <div><strong class="teacher-tone">${resumedAccepted} resumed · ${directAccepted} direct</strong><span>Accepted continuation mode</span><span class="summary-subtext">Differs from FutureBridge: ${differsFB}/${failedQ.length}</span></div>
+        <div><strong class="teacher-tone">${resumedAccepted} resumed · ${directAccepted} direct</strong><span>Accepted continuation mode</span><span class="summary-subtext">Differs from Max D<sub>s</sub>: ${differsFB}/${failedQ.length}</span></div>
       </div>
     </section>
     <section class="panel">
@@ -614,14 +614,14 @@ Detached OPD policy-gradient surrogate advantage (trainer.py): A_{s,t}^OPD = w�
     <section class="panel">
       <h3>Accepted interventions (${acceptedQ.length}) · click to inspect trajectory or divergence</h3>
       ${acceptedQ.length ? `<div class="scroll-table"><table>
-        <thead><tr><th>Question</th><th>${escapeHTML(dimName)}</th><th>Selected turn s*</th><th>FutureBridge turn</th><th>Turn d<sub>s*</sub></th><th>Drift δ<sub>s*</sub></th><th>Trust w<sub>s*</sub></th><th>Score σ<sub>s*</sub></th><th>L<sub>KD</sub><sup>trusted</sup>(τ)</th><th>Continuations</th><th>Inspect</th></tr></thead>
+        <thead><tr><th>Question</th><th>${escapeHTML(dimName)}</th><th>Selected turn s*</th><th>Max D<sub>s</sub> turn</th><th>Turn d<sub>s*</sub></th><th>Drift δ<sub>s*</sub></th><th>Trust w<sub>s*</sub></th><th>Score σ<sub>s*</sub></th><th>L<sub>KD</sub><sup>trusted</sup>(τ)</th><th>Continuations</th><th>Inspect</th></tr></thead>
         <tbody>${acceptedQ.map(q => {
           const rec = recByKey.get(`${q.id}:${q.attempt}`);
           const sel = rec?.selection;
           return `<tr>
             <td><strong class="mono">${escapeHTML(q.id)}</strong><div class="small muted" style="max-width:310px;overflow:hidden;text-overflow:ellipsis">${escapeHTML(q.question)}</div></td>
             <td>${badge(q.category || "—")}</td>
-            <td>Turn ${q.selected_turn ?? "—"}${q.differs_from_futurebridge ? " · ≠ FB" : ""}</td>
+            <td>Turn ${q.selected_turn ?? "—"}${q.differs_from_futurebridge ? " · ≠ Max D<sub>s</sub>" : ""}</td>
             <td>Turn ${q.futurebridge_turn ?? sel?.futurebridge_turn_1based ?? "—"}</td>
             <td>${num(q.selected_d ?? sel?.selected_d)}</td>
             <td>${num(q.selected_delta ?? sel?.selected_delta)}</td>
@@ -746,7 +746,7 @@ function renderSelection() {
   if (!sel) return `<section class="panel"><h2>Offline selector controls for this run</h2>${replayControls()}</section>${runAnalysisPanel()}<p class="empty">No selection metrics are saved for this trajectory.${d.grade?.verdict?.correct === true ? " Baseline passes do not enter the steering pipeline." : ""}</p>${klLesson()}`;
   const metrics = sel.per_turn_metrics || sel.d.map((value,i) => ({turn:i,d_s:value,delta_s:sel.delta[i],w_s:sel.w[i],sigma_s:sel.sigma[i],is_candidate:sel.candidate_turns.includes(i),d_think:sel.d_think?.[i],d_action:sel.d_action?.[i],d_all:sel.d_all?.[i]}));
   const mode = sel.selection_mode;
-  const rule = mode === "futurebridge_max" ? "This run selects the largest raw turn divergence (FutureBridge mode)." : mode === "fallback_max_divergence" ? "All eligible drift scores are zero; this run falls back to the largest raw divergence." : "This run selects the eligible turn with the largest drift-onset score σ. Ties go to the first eligible turn in the saved candidate order.";
+  const rule = mode === "futurebridge_max" ? "This run selects the largest raw turn divergence (Max D_s mode)." : mode === "fallback_max_divergence" ? "All eligible drift scores are zero; this run falls back to the largest raw divergence." : "This run selects the eligible turn with the largest drift-onset score σ. Ties go to the first eligible turn in the saved candidate order.";
   const floor = sel.baseline_floor ?? 0;
   const estimator = state.experiment.configs.steering?.steering?.estimator || "not recorded";
   const method = sel.methodology || state.experiment.metadata?.methodology || {};
@@ -756,17 +756,17 @@ function renderSelection() {
   const divergenceFormula = balanced ? `dₛ = ${weight ?? "recorded reasoning weight"} × d_think + ${weight == null ? "recorded action weight" : Number((1-weight).toFixed(6))} × d_action (use the available segment if one is absent)` : aggregation === "token_mean" ? "dₛ = mean divergence over all assistant-generated tokens" : aggregation === "thinking_only" ? "dₛ = d_think (thinking segment)" : aggregation === "action_only" ? "dₛ = d_action (action segment)" : "dₛ = saved turn divergence; aggregation was not recorded";
   const trustFormula = method.prefix_trust === "none" ? "wₛ = 1 (prefix attenuation disabled)" : method.prefix_trust === "raw" ? "wₛ = 1 / (1 + Σₖ<ₛ dₖ)" : "wₛ = 1 / (1 + Σₖ<ₛ max(0, dₖ − b))";
   return `<section class="panel"><h2>Why assistant turn ${sel.selected_turn + 1} was selected</h2><p>${escapeHTML(rule)}</p>
-    <div class="row">${badge(`Selected: assistant turn ${sel.selected_turn+1}`,"teacher")}${badge(`FutureBridge: assistant turn ${sel.futurebridge_turn+1}`)}${badge(sel.differs_from_futurebridge ? "Different selections" : "Same selection")}${badge(`Mode: ${mode}`)}</div>
+    <div class="row">${badge(`Selected: assistant turn ${sel.selected_turn+1}`,"teacher")}<span class="tag">Max D<sub>s</sub>: assistant turn ${sel.futurebridge_turn+1}</span>${badge(sel.differs_from_futurebridge ? "Different selections" : "Same selection")}${badge(`Mode: ${mode}`)}</div>
     <p class="small muted" style="margin-top:12px">Eligible turns: ${sel.candidate_turns.map(i => `Assistant turn ${i+1}`).join(", ")}. Baseline floor b = ${num(floor)}. Estimator: ${escapeHTML(estimator)}. Prompt and tool-observation tokens are excluded.</p>
     <div class="formula">${escapeHTML(divergenceFormula)}
 δₛ = max(0, dₛ − dₛ₋₁), with the pre-first-turn boundary d₀ = b
 ${escapeHTML(trustFormula)}
 σₛ = wₛ × δₛ; select argmax over eligible turns
-FutureBridge comparison: argmax dₛ over eligible turns</div>
+Max Dₛ comparison: argmax dₛ over eligible turns</div>
     <p class="small muted" style="margin-top:9px">These are saved measurements on the original student trajectory, not a divergence score for the teacher replacement. This run uses ${method.use_candidate_baseline_floor === true ? "the minimum eligible divergence as b when there are at least two eligible turns" : method.use_candidate_baseline_floor === false ? "a zero baseline floor" : "the recorded baseline floor"}, with prefix trust ${escapeHTML(method.prefix_trust || "not recorded")}. A divergence spike is a selection signal, not proof of the cause of failure.</p></section>
-    <p class="small muted">The saved “FutureBridge” comparison is a maximum-d ablation using this run's estimator, aggregation, and eligible turns. It is not a full reproduction: <a href="https://arxiv.org/html/2608.01953v2#S3.SS2" target="_blank" rel="noopener noreferrer">the paper</a> uses signed token log-ratios, a different eligible set, and paired future validation.</p>
+    <p class="small muted">The saved “Max D<sub>s</sub>” comparison is a maximum-d ablation using this run's estimator, aggregation, and eligible turns. It is not a full reproduction: <a href="https://arxiv.org/html/2608.01953v2#S3.SS2" target="_blank" rel="noopener noreferrer">the paper</a> uses signed token log-ratios, a different eligible set, and paired future validation.</p>
     <section class="panel"><h3>Drift and selection score</h3>${curveControls("drift",["d","delta","sigma","w","cumulative_prior_d"])}<div id="chart-drift">${chartSVG({...sel,cumulative_prior_d:metrics.map(m=>m.cumulative_prior_d)},false,"drift",["d","delta","sigma","w","cumulative_prior_d"])}</div>
-      <div class="scroll-table"><table id="metrics-table"><thead><tr><th>Original turn</th><th>Eligible</th><th>d think</th><th>d action</th><th>d all</th><th>${balanced ? "d balanced" : "Turn d"}</th><th>Drift δ</th><th>Prior ${method.prefix_trust === "excess" ? "excess" : "divergence"}</th><th>Trust w</th><th>Score σ</th><th>Think / action tokens</th></tr></thead><tbody>${metrics.map(m => `<tr data-turn="${m.turn}" class="${m.turn === sel.selected_turn ? "chosen" : ""} ${m.turn === state.turn ? "inspected" : ""}"><td><button data-turn="${m.turn}" class="turn-button">Assistant turn ${m.turn+1}${m.turn === sel.selected_turn ? " · selected" : ""}${m.turn === sel.futurebridge_turn ? " · FutureBridge" : ""}</button></td><td>${m.is_candidate ? "Yes" : "No"}</td><td>${num(m.d_think)}</td><td>${num(m.d_action)}</td><td>${num(m.d_all)}</td><td>${num(m.d_s)}</td><td>${num(m.delta_s)}</td><td>${num(m.cumulative_prior_d)}</td><td>${num(m.w_s)}</td><td><strong>${num(m.sigma_s)}</strong></td><td>${m.think_tokens ?? "—"} / ${m.action_tokens ?? "—"}</td></tr>`).join("")}</tbody></table></div></section>
+      <div class="scroll-table"><table id="metrics-table"><thead><tr><th>Original turn</th><th>Eligible</th><th>d think</th><th>d action</th><th>d all</th><th>${balanced ? "d balanced" : "Turn d"}</th><th>Drift δ</th><th>Prior ${method.prefix_trust === "excess" ? "excess" : "divergence"}</th><th>Trust w</th><th>Score σ</th><th>Think / action tokens</th></tr></thead><tbody>${metrics.map(m => `<tr data-turn="${m.turn}" class="${m.turn === sel.selected_turn ? "chosen" : ""} ${m.turn === state.turn ? "inspected" : ""}"><td><button data-turn="${m.turn}" class="turn-button">Assistant turn ${m.turn+1}${m.turn === sel.selected_turn ? " · selected" : ""}${m.turn === sel.futurebridge_turn ? " · Max D<sub>s</sub>" : ""}</button></td><td>${m.is_candidate ? "Yes" : "No"}</td><td>${num(m.d_think)}</td><td>${num(m.d_action)}</td><td>${num(m.d_all)}</td><td>${num(m.d_s)}</td><td>${num(m.delta_s)}</td><td>${num(m.cumulative_prior_d)}</td><td>${num(m.w_s)}</td><td><strong>${num(m.sigma_s)}</strong></td><td>${m.think_tokens ?? "—"} / ${m.action_tokens ?? "—"}</td></tr>`).join("")}</tbody></table></div></section>
     ${sel.d_think?.length ? `<details class="panel"><summary>Reasoning vs action divergence</summary>${curveControls("segments",["d_think","d_action","d_all","d"])}<div id="chart-segments">${chartSVG(sel,true,"segments")}</div></details>` : ""}
     ${aggregationExample(sel)}
     <section class="panel"><h2>Offline selector comparison</h2><p class="small muted">Change the rule on the saved original trajectory. This estimates a steering boundary, with no new generations or hypothetical rescue judgments. The same controls apply to the run-level comparison below. Estimator: ${escapeHTML(estimator)}; original eligible turns remain fixed.</p>${replayControls()}<div id="replay-output">${replayQuestion()}</div>${weightSweep(sel)}</section>

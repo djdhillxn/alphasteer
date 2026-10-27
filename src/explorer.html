@@ -6,7 +6,7 @@
   <title>Trajectory explorer · Student–teacher distillation</title>
   <style>
     :root { color-scheme: light; --ink:#202c38; --muted:#63707c; --line:#dce2e6; --paper:#fff;
-      --bg:#f5f6f7; --student:#176c67; --teacher:#7155a1; --pass:#24653b; --fail:#a33d37; }
+      --bg:#fff; --student:#176c67; --teacher:#7155a1; --pass:#24653b; --fail:#a33d37; }
     * { box-sizing:border-box; }
     body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
     button,input,select { font:inherit; color:inherit; }
@@ -23,7 +23,7 @@
     label { display:block; font-size:12px; color:var(--muted); }
     header select { max-width:420px; width:100%; } header .run-picker { flex:1; min-width:240px; max-width:410px; }
     .layout { display:grid; grid-template-columns:300px minmax(0,1fr); }
-    aside { border-right:1px solid var(--line); background:#fafbfc; height:calc(100vh - 90px); position:sticky; top:0; overflow:auto; padding:16px 12px; }
+    aside { border-right:1px solid var(--line); background:#fff; height:calc(100vh - 90px); position:sticky; top:0; overflow:auto; padding:16px 12px; }
     aside input,aside select { width:100%; margin-bottom:10px; }
     #question-count { margin:6px 4px 12px; }
     .question { display:block; text-align:left; width:100%; margin:0 0 7px; padding:10px; background:white; border:1px solid var(--line); }
@@ -156,7 +156,7 @@
         <option value="">All outcomes</option><option value="accepted">Accepted interventions</option>
         <option value="rejected">Rejected interventions</option><option value="baseline_pass">Baseline passed</option>
         <option value="baseline_fail">Baseline failed, no intervention</option><option value="pending">Steering incomplete</option>
-        <option value="ungraded">Ungraded</option><option value="different">Different from FutureBridge</option>
+        <option value="ungraded">Ungraded</option><option value="different">Different from Max D_s</option>
       </select>
       <div id="question-count" class="muted small"></div>
       <div id="questions"></div>

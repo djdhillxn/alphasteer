@@ -35,7 +35,7 @@ def validate_sft_config(config):
 def load_sft_data(config):
     """Load the prepared buffer once; verify integrity and training compatibility.
 
-    Source checksums, acceptance, filtering, and deduplication belong to data
+    Source checksums, acceptance, and deduplication belong to data
     preparation. Here we verify the saved export has not changed and still fits
     this run, without re-exporting or consulting the original collection runs.
     """
@@ -44,8 +44,8 @@ def load_sft_data(config):
     if manifest.get("stage") != "training_data" or file_sha256(directory / "turns.jsonl") != manifest.get("turns_sha256"):
         raise ValueError("Invalid or modified prepared SFT data")
     collection = manifest.get("collection_config", {})
-    if any(config.get(key) != collection.get(key) for key in ("sources", "deepforge_depths")):
-        raise ValueError("SFT sources or filters changed; run prepare-sft with a new data_output")
+    if config.get("sources") != collection.get("sources"):
+        raise ValueError("SFT sources changed; run prepare-sft with a new data_output")
     records = read_jsonl(directory / "turns.jsonl")
     if not records or any(record["kind"] != "teacher" or not record["prompt_token_ids"]
                           or not record["response_token_ids"] for record in records):

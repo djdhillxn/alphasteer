@@ -175,11 +175,6 @@ def combine_training_data(config, output):
         raise ValueError("Each collection source requires an alias and a nonempty run directory")
     if type(config.get("seed")) is not int or config["seed"] < 0:
         raise ValueError("Collection seed must be a nonnegative integer")
-    depths = config.get("deepforge_depths")
-    if depths is not None and (not isinstance(depths, list) or not depths
-                              or any(type(depth) is not int or depth not in (1, 2, 3, 4) for depth in depths)
-                              or len(set(depths)) != len(depths)):
-        raise ValueError("deepforge_depths must be null or a nonempty list of distinct depths in [1, 2, 3, 4]")
     kinds = config.get("record_kinds", ["student", "teacher", "continuation"])
     if not isinstance(kinds, list) or not kinds or len(set(kinds)) != len(kinds) or set(kinds) - {"student", "teacher", "continuation"}:
         raise ValueError("record_kinds must select student, teacher, and/or continuation records")
@@ -245,17 +240,6 @@ def combine_training_data(config, output):
             groups[qid][group_attempt] = reward
             if record["kind"] not in kinds:
                 continue
-            # Depth is the original DeepForge annotation, not an inferred label.
-            # Filtering changes which records receive updates, never the saved
-            # question or split. Keep the full source exclusions conservatively.
-            if depths is not None:
-                if dataset_name != "deepforge":
-                    continue
-                depth = record["task"].get("depth")
-                if type(depth) is not int or depth not in (1, 2, 3, 4):
-                    raise ValueError(f"{alias}: missing or invalid DeepForge depth for {qid}")
-                if depth not in depths:
-                    continue
             record["source"] = {**origin, "dataset": dataset_name, "source_split": split,
                                 "source_revision": revision, "group_attempt": group_attempt,
                                 "collection_alias": alias, "contributing_aliases": [alias]}
@@ -288,7 +272,7 @@ def combine_training_data(config, output):
                        "collection_outcomes": manifest.get("collection_outcomes"),
                        "source_question_count": len(manifest["groups"])})
     if not records:
-        raise ValueError("No training records match the collection's record_kinds/deepforge_depths")
+        raise ValueError("No training records match the collection's record_kinds")
     random.Random(config["seed"]).shuffle(records)
     counts = dict(Counter(record["kind"] for record in records))
     dataset_counts = {name: dict(Counter(record["kind"] for record in records if record["source"]["dataset"] == name))
@@ -299,8 +283,6 @@ def combine_training_data(config, output):
                 "question_ids": list(groups), "groups": {qid: [{"attempt": attempt, "reward": reward}
                     for attempt, reward in members.items()] for qid, members in groups.items()},
                 "counts": counts, "dataset_counts": dataset_counts, "duplicate_records_removed": dict(duplicates),
-                "deepforge_depth_counts": dict(Counter(str(record["task"].get("depth")) for record in records
-                                                      if record["source"]["dataset"] == "deepforge")),
                 "scored_student_turns": sum(record["kind"] == "student" and record["teacher_logprobs"] is not None for record in records),
                 "max_sequence_tokens": max(len(record["prompt_token_ids"]) + len(record["response_token_ids"]) for record in records),
                 "data_regime": "offline_replay", "full_vocabulary_teacher_logits": False,
@@ -312,7 +294,6 @@ def combine_training_data(config, output):
     return {"output": str(output), "counts": counts, "source_count": len(inputs),
             "datasets": [dataset["name"] for dataset in datasets.values()],
             "dataset_counts": dataset_counts,
-            "deepforge_depth_counts": manifest["deepforge_depth_counts"],
             "source_summaries": [{key: value for key, value in item.items() if key != "manifest"} for item in inputs],
             "duplicate_records_removed": dict(duplicates), "evaluation_exclusion_count": len(exclusions),
             "training_started": False, "data_regime": "offline_replay"}
@@ -324,6 +305,9 @@ def prepare_sft_data(config, output=None):
     Source runs retain their normal provenance/acceptance checks through the
     existing combiner. No separate question download, teacher generation, or
     train/development split is needed for these saved intervention pairs.
+
+    Include all accepted interventions from the selected sources. Dataset
+    subsets are chosen during collection, before this preparation step.
     """
     directory = output or config.get("data_output")
     if directory is None or not str(directory).strip():

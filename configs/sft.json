@@ -1,5 +1,5 @@
 {
-  "experiment": "deepforge_8b_one_hop_sft_v1",
+  "experiment": "deepforge_8b_sft_v1",
   "seed": 42,
   "sources": [
     {
@@ -11,9 +11,8 @@
       "run": "runs/deepforge-qwen3-8b-100-32b-newmix-steering-action75"
     }
   ],
-  "deepforge_depths": [1],
-  "data_output": "runs/deepforge-8b-one-hop-sft-v1",
-  "checkpoint_output": "checkpoints/deepforge-8b-one-hop-sft-v1",
+  "data_output": "runs/deepforge-8b-sft-v1",
+  "checkpoint_output": "checkpoints/deepforge-8b-sft-v1",
   "batch_size": 1,
   "epochs": 1,
   "learning_rate": 1e-06,

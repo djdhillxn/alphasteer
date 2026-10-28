@@ -110,7 +110,6 @@ def run_training(config, resume_from=None):
     from verl.utils import tensordict_utils as tu
     from verl.utils.dataset.dataset_utils import DatasetPadMode, SFTTensorCollator
     from verl.utils.distributed import initialize_global_process_group, destroy_global_process_group
-    from verl.utils.profiler import ProfilerConfig
     from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig, TrainingWorkerConfig
     from verl.workers.engine_workers import TrainingWorker
 
@@ -151,7 +150,7 @@ def run_training(config, resume_from=None):
                                         lr_warmup_steps=config.get("lr_warmup_steps", 0),
                                         lr_scheduler_type=config.get("lr_scheduler_type", "constant"))
         worker = TrainingWorker(TrainingWorkerConfig(model_type="language_model", model_config=model,
-                                engine_config=engine, optimizer_config=optimizer, checkpoint_config=CheckpointConfig(), profiler_config=ProfilerConfig()))
+                                engine_config=engine, optimizer_config=optimizer, checkpoint_config=CheckpointConfig()))
         worker.set_loss_fn(verl_loss)
         worker.reset()
         if resume_from:

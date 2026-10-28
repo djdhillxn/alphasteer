@@ -22,6 +22,8 @@ def validate_sft_config(config):
     for key in ("batch_size", "epochs", "max_sequence_tokens", "save_every"):
         if type(config.get(key)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
+    if type(config.get("max_checkpoints", 2)) is not int or config.get("max_checkpoints", 2) < 1:
+        raise ValueError("max_checkpoints must be a positive integer")
     for key, default in (("learning_rate", None), ("weight_decay", 0.0), ("clip_grad", 1.0)):
         value = config.get(key, default)
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or value == 0 and key != "weight_decay":
@@ -149,8 +151,11 @@ def run_training(config, resume_from=None):
         steps_per_epoch = math.ceil(len(records) / batch_size)
         model = HFModelConfig(path=local_model, use_remove_padding=False, enable_gradient_checkpointing=True,
                               override_config={"attn_implementation": "sdpa"})
+        # Native FSDP2 CPU offload keeps parameters, gradients, and Adam updates
+        # on the CPU between GPU computations. Merely moving optimizer state
+        # between batches still allocates Adam's moments on the GPU at step().
         engine = FSDPEngineConfig(strategy="fsdp2", use_dynamic_bsz=False, micro_batch_size_per_gpu=1,
-                                  optimizer_offload=config.get("optimizer_offload", True), use_torch_compile=False,
+                                  offload_policy=config.get("optimizer_offload", True), use_torch_compile=False,
                                   seed=config["seed"])
         optimizer = FSDPOptimizerConfig(lr=config["learning_rate"], total_training_steps=steps_per_epoch * config["epochs"],
                                         weight_decay=config.get("weight_decay", 0.0), clip_grad=config.get("clip_grad", 1.0),
@@ -162,6 +167,12 @@ def run_training(config, resume_from=None):
         worker.reset()
         if resume_from:
             worker.load_checkpoint(str(resume_from))
+            # verl's retention list is process-local; include completed saves
+            # from this run so the same disk limit also applies after resume.
+            completed = [path for path in output.glob("step-*")
+                         if path.name[5:].isdigit() and (path / "training_state.json").is_file()]
+            worker.engine.checkpoint_manager.previous_saved_paths = [
+                str(path) for path in sorted(completed, key=lambda path: int(path.name[5:]))]
         collate = SFTTensorCollator(pad_mode=DatasetPadMode.NO_PADDING)
         for epoch in range(state["epoch"], config["epochs"]):
             order = torch.randperm(len(records), generator=torch.Generator().manual_seed(config["seed"] + epoch)).tolist()
@@ -180,7 +191,8 @@ def run_training(config, resume_from=None):
                 print(json.dumps({"step": state["global_step"], "metrics": str(tu.get(result, "metrics"))}), flush=True)
                 if state["global_step"] % config["save_every"] == 0 or batch_index + 1 == steps_per_epoch:
                     path = output / f"step-{state['global_step']}"
-                    worker.save_checkpoint(str(path), global_step=state["global_step"])
+                    worker.save_checkpoint(str(path), global_step=state["global_step"],
+                                           max_ckpt_to_keep=config.get("max_checkpoints", 2))
                     save_json(path / "training_state.json", state)
     finally:
         destroy_global_process_group()

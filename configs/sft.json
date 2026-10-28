@@ -22,5 +22,6 @@
   "lr_scheduler_type": "constant",
   "max_sequence_tokens": 32768,
   "optimizer_offload": true,
-  "save_every": 10
+  "save_every": 10,
+  "max_checkpoints": 2
 }

@@ -105,6 +105,10 @@ def run_training(config, resume_from=None):
         raise ValueError("This engine integration targets verl==0.9.1")
     if int(os.environ.get("WORLD_SIZE", 0)) != 1:
         raise ValueError("Launch with torchrun --standalone --nproc-per-node=1")
+    # This driver uses one GPU. NCCL's internal Socket transport avoids needing
+    # a cloud RDMA plugin for local FSDP; explicit launch settings still win.
+    os.environ.setdefault("NCCL_NET", "Socket")
+    os.environ.setdefault("NCCL_NET_PLUGIN", "none")
     from huggingface_hub import snapshot_download
     from verl.trainer.config import CheckpointConfig
     from verl.utils import tensordict_utils as tu
@@ -123,21 +127,24 @@ def run_training(config, resume_from=None):
         if any(previous[k] != state[k] for k in ("config_sha256", "data_sha256")):
             raise ValueError("Resume configuration or data changed")
         state = previous
-    else:
-        output.mkdir(parents=True, exist_ok=False)
-        save_json(output / "config.json", config)
-        save_json(output / "data_manifest.json", manifest)
-        environment = environment_info("sft")
-        save_json(output / "environment.json", environment)
-        save_provenance(output, environment)
-    models = manifest["student"]
-    local_model = snapshot_download(repo_id=models["student"], revision=models["student_revision"])
-    if file_sha256(Path(local_model) / "tokenizer.json") != manifest["tokenizer_sha256"]:
-        raise ValueError("Training tokenizer differs from the one that produced these exact saved token IDs")
     torch.cuda.set_device(0)
     torch.manual_seed(config["seed"])
     initialize_global_process_group()
     try:
+        # NCCL initializes lazily. Exercise the same CUDA broadcast used by the
+        # FSDP loader before loading weights or creating an output directory.
+        torch.distributed.broadcast(torch.zeros(1, device="cuda"), src=0)
+        if resume_from is None:
+            output.mkdir(parents=True, exist_ok=False)
+            save_json(output / "config.json", config)
+            save_json(output / "data_manifest.json", manifest)
+            environment = environment_info("sft")
+            save_json(output / "environment.json", environment)
+            save_provenance(output, environment)
+        models = manifest["student"]
+        local_model = snapshot_download(repo_id=models["student"], revision=models["student_revision"])
+        if file_sha256(Path(local_model) / "tokenizer.json") != manifest["tokenizer_sha256"]:
+            raise ValueError("Training tokenizer differs from the one that produced these exact saved token IDs")
         batch_size = config["batch_size"]
         steps_per_epoch = math.ceil(len(records) / batch_size)
         model = HFModelConfig(path=local_model, use_remove_padding=False, enable_gradient_checkpointing=True,

@@ -1,6 +1,5 @@
-"""Prepare provenance-checked turn records and plans; never launch training here."""
+"""Prepare provenance-checked training data; never launch training here."""
 
-import argparse
 import json
 import math
 import random
@@ -114,9 +113,6 @@ def prepare_training_data(run_directory, output):
                                  selection["per_turn_metrics"][selection["selected_turn"]])
         record.update({"validation": validation, "methodology": selection.get("methodology") or overview["metadata"]["methodology"],
                        "teacher_prompt_token_ids": teacher["response"]["prompt_token_ids"]})
-        ids = record["response_token_ids"]
-        action_start = ids.index(151668) + 1 if 151668 in ids else 0
-        record["action_mask"] = [0] * action_start + [1] * (len(ids) - action_start)
         records.append(record)
         boundary = len(candidate["spliced_state"]["spliced_turns"])
         for continuation in candidate.get("continuations") or []:
@@ -146,7 +142,7 @@ def prepare_training_data(run_directory, output):
 
 
 def save_training_export(output, records, manifest):
-    """Write one immutable export usable by the existing planner and verl driver."""
+    """Write one immutable export with its manifest and source snapshot."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     payload = "".join(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n" for record in records).encode()
@@ -179,6 +175,11 @@ def combine_training_data(config, output):
         raise ValueError("Each collection source requires an alias and a nonempty run directory")
     if type(config.get("seed")) is not int or config["seed"] < 0:
         raise ValueError("Collection seed must be a nonnegative integer")
+    depths = config.get("deepforge_depths")
+    if depths is not None and (not isinstance(depths, list) or not depths
+                              or any(type(depth) is not int or depth not in (1, 2, 3, 4) for depth in depths)
+                              or len(set(depths)) != len(depths)):
+        raise ValueError("deepforge_depths must be null or a nonempty list of distinct depths in [1, 2, 3, 4]")
     kinds = config.get("record_kinds", ["student", "teacher", "continuation"])
     if not isinstance(kinds, list) or not kinds or len(set(kinds)) != len(kinds) or set(kinds) - {"student", "teacher", "continuation"}:
         raise ValueError("record_kinds must select student, teacher, and/or continuation records")
@@ -244,6 +245,17 @@ def combine_training_data(config, output):
             groups[qid][group_attempt] = reward
             if record["kind"] not in kinds:
                 continue
+            # Depth is the original DeepForge annotation, not an inferred label.
+            # Filtering changes which records receive updates, never the saved
+            # question or split. Keep the full source exclusions conservatively.
+            if depths is not None:
+                if dataset_name != "deepforge":
+                    continue
+                depth = record["task"].get("depth")
+                if type(depth) is not int or depth not in (1, 2, 3, 4):
+                    raise ValueError(f"{alias}: missing or invalid DeepForge depth for {qid}")
+                if depth not in depths:
+                    continue
             record["source"] = {**origin, "dataset": dataset_name, "source_split": split,
                                 "source_revision": revision, "group_attempt": group_attempt,
                                 "collection_alias": alias, "contributing_aliases": [alias]}
@@ -276,7 +288,7 @@ def combine_training_data(config, output):
                        "collection_outcomes": manifest.get("collection_outcomes"),
                        "source_question_count": len(manifest["groups"])})
     if not records:
-        raise ValueError("No training records match the collection's record_kinds")
+        raise ValueError("No training records match the collection's record_kinds/deepforge_depths")
     random.Random(config["seed"]).shuffle(records)
     counts = dict(Counter(record["kind"] for record in records))
     dataset_counts = {name: dict(Counter(record["kind"] for record in records if record["source"]["dataset"] == name))
@@ -287,6 +299,8 @@ def combine_training_data(config, output):
                 "question_ids": list(groups), "groups": {qid: [{"attempt": attempt, "reward": reward}
                     for attempt, reward in members.items()] for qid, members in groups.items()},
                 "counts": counts, "dataset_counts": dataset_counts, "duplicate_records_removed": dict(duplicates),
+                "deepforge_depth_counts": dict(Counter(str(record["task"].get("depth")) for record in records
+                                                      if record["source"]["dataset"] == "deepforge")),
                 "scored_student_turns": sum(record["kind"] == "student" and record["teacher_logprobs"] is not None for record in records),
                 "max_sequence_tokens": max(len(record["prompt_token_ids"]) + len(record["response_token_ids"]) for record in records),
                 "data_regime": "offline_replay", "full_vocabulary_teacher_logits": False,
@@ -298,66 +312,23 @@ def combine_training_data(config, output):
     return {"output": str(output), "counts": counts, "source_count": len(inputs),
             "datasets": [dataset["name"] for dataset in datasets.values()],
             "dataset_counts": dataset_counts,
+            "deepforge_depth_counts": manifest["deepforge_depth_counts"],
             "source_summaries": [{key: value for key, value in item.items() if key != "manifest"} for item in inputs],
             "duplicate_records_removed": dict(duplicates), "evaluation_exclusion_count": len(exclusions),
             "training_started": False, "data_regime": "offline_replay"}
 
 
-def training_plan(config, directory):
-    """Validate a proposed objective without loading models or starting workers."""
-    directory = Path(directory).resolve()
-    manifest = load_json(directory / "manifest.json")
-    if file_sha256(directory / "turns.jsonl") != manifest["turns_sha256"]:
-        raise ValueError("Prepared training records changed after export")
-    weights = config["objective"]
-    keys = ("steering_nll", "reverse_kl_pg", "grpo")
-    if any(type(weights[k]) not in (float, int) or not math.isfinite(weights[k]) or weights[k] < 0 for k in keys):
-        raise ValueError("Loss coefficients must be finite and nonnegative")
-    if not any(weights[k] for k in keys):
-        raise ValueError("Enable at least one objective")
-    for key in ("batch_size", "epochs", "max_sequence_tokens", "save_every"):
-        if type(config[key]) is not int or config[key] < 1:
-            raise ValueError(f"{key} must be a positive integer")
-    if not math.isfinite(config["learning_rate"]) or config["learning_rate"] <= 0:
-        raise ValueError("learning_rate must be positive and finite")
-    if not 0 < config["clip_ratio"] < 1:
-        raise ValueError("clip_ratio must be in (0, 1)")
-    if config.get("teacher_target", "full_turn") not in ("full_turn", "action_only"):
-        raise ValueError("teacher_target must be full_turn or action_only")
-    if weights["steering_nll"] and not manifest["counts"].get("teacher"):
-        raise ValueError("No accepted teacher turns were exported")
-    if weights["reverse_kl_pg"] and not manifest["scored_student_turns"]:
-        raise ValueError("No cached teacher scores were exported")
-    if weights["grpo"] and any(len(group) < 2 for group in manifest["groups"].values()):
-        raise ValueError("GRPO requires at least two original attempts per question; steered continuations are not substitutes")
-    if weights["grpo"] and not manifest["counts"].get("student"):
-        raise ValueError("GRPO requires original student records in this collection")
-    if (weights["reverse_kl_pg"] or weights["grpo"]) and not config.get("allow_replay_policy_surrogate", False):
-        raise ValueError("Cached policy-gradient losses require explicit allow_replay_policy_surrogate=true; these are not fresh on-policy rollouts")
-    notes = ["No models loaded and no optimizer update performed.",
-             "Prompts and tool observations receive no loss labels.",
-             "A rescue is empirical evidence, not a noise-free causal or preference label."]
-    if weights["reverse_kl_pg"]:
-        notes.append("KD uses detached sampled-token teacher-minus-behavior log probabilities on scored failed turns; no full-vocabulary KL is available.")
-    return {"experiment": config["experiment"], "data": str(directory), "objective": weights,
-            "teacher_target": config.get("teacher_target", "full_turn"), "counts": manifest["counts"],
-            "backend": "verl 0.9.1 TrainingWorker / FSDP2", "data_regime": manifest["data_regime"],
-            "source_student": manifest["student"], "datasets": manifest.get("datasets", []),
-            "evaluation_exclusion_count": len(manifest.get("evaluation_exclusions", [])),
-            "training_started": False, "notes": notes}
+def prepare_sft_data(config, output=None):
+    """Export accepted teacher turns from every named source using one recipe.
 
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "plan"))
-    parser.add_argument("--run", type=Path, required=True)
-    parser.add_argument("--output", type=Path)
-    parser.add_argument("--config", type=Path, default=ROOT / "configs/training.json")
-    args = parser.parse_args()
-    if args.action == "prepare":
-        if args.output is None:
-            parser.error("prepare requires --output NEW_DIRECTORY")
-        result = prepare_training_data(args.run, args.output)
-    else:
-        result = training_plan(load_json(args.config), args.run)
-    print(json.dumps(result, indent=2, ensure_ascii=False))
+    Source runs retain their normal provenance/acceptance checks through the
+    existing combiner. No separate question download, teacher generation, or
+    train/development split is needed for these saved intervention pairs.
+    """
+    directory = output or config.get("data_output")
+    if directory is None or not str(directory).strip():
+        raise ValueError("Supply data_output in the SFT config")
+    # Teacher-only curation is part of SFT, not an experiment switch. The shared
+    # combiner keeps its general export interface for inspecting collected data.
+    return combine_training_data({**config, "record_kinds": ["teacher"]},
+                                 ROOT / Path(directory).expanduser())

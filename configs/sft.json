@@ -1,0 +1,27 @@
+{
+  "experiment": "deepforge_8b_one_hop_sft_v1",
+  "seed": 42,
+  "sources": [
+    {
+      "alias": "newmix_action50",
+      "run": "runs/deepforge-qwen3-8b-100-32b-newmix-steering-action50"
+    },
+    {
+      "alias": "newmix_action75",
+      "run": "runs/deepforge-qwen3-8b-100-32b-newmix-steering-action75"
+    }
+  ],
+  "deepforge_depths": [1],
+  "data_output": "runs/deepforge-8b-one-hop-sft-v1",
+  "checkpoint_output": "checkpoints/deepforge-8b-one-hop-sft-v1",
+  "batch_size": 1,
+  "epochs": 1,
+  "learning_rate": 1e-06,
+  "weight_decay": 0.0,
+  "clip_grad": 1.0,
+  "lr_warmup_steps": 0,
+  "lr_scheduler_type": "constant",
+  "max_sequence_tokens": 32768,
+  "optimizer_offload": true,
+  "save_every": 10
+}

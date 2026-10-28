@@ -1,61 +1,76 @@
-"""Explicit opt-in verl engine scaffold for masked steering and replay losses.
-
-The default invocation only prints a plan. No rollout collection or training is
-started by importing this module. Fresh online OPD/GRPO collection is a separate
-future integration; historical pilot artifacts are always labeled offline replay.
-"""
+"""Fine-tune the student on prepared teacher interventions and save checkpoints."""
 
 import argparse
 import json
 import math
 import os
 import platform
-from functools import partial
 from importlib.metadata import version
 from pathlib import Path
 
 import torch
 
 from data import file_sha256, json_sha256, load_json, read_jsonl, save_json, save_provenance
-from main import environment_info
-from training import ROOT, training_plan
+from main import ROOT, environment_info, load_config
 
 
-def record_tensors(record, config, group_advantages=None):
-    """Keep full context, but label only chosen assistant-generated targets.
+def validate_sft_config(config):
+    """Check training settings once, when starting the trainer."""
+    for key in ("data_output", "checkpoint_output"):
+        if not isinstance(config.get(key), str) or not config[key].strip():
+            raise ValueError(f"SFT requires a nonempty {key} directory")
+    for key in ("batch_size", "epochs", "max_sequence_tokens", "save_every"):
+        if type(config.get(key)) is not int or config[key] < 1:
+            raise ValueError(f"{key} must be a positive integer")
+    for key, default in (("learning_rate", None), ("weight_decay", 0.0), ("clip_grad", 1.0)):
+        value = config.get(key, default)
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or value == 0 and key != "weight_decay":
+            raise ValueError(f"Invalid {key}: expected a finite {'nonnegative' if key == 'weight_decay' else 'positive'} number")
+    if type(config.get("lr_warmup_steps", 0)) is not int or config.get("lr_warmup_steps", 0) < 0:
+        raise ValueError("lr_warmup_steps must be a nonnegative integer")
+    if config.get("lr_scheduler_type", "constant") not in ("constant", "cosine"):
+        raise ValueError("lr_scheduler_type must be constant or cosine")
 
-    Action-only supervision masks the teacher's reasoning rather than deleting
-    it from the causal context. Full-turn supervision includes the entire saved
-    teacher generation, including every reasoning and tool-call token.
+
+def load_sft_data(config):
+    """Load the prepared buffer once; verify integrity and training compatibility.
+
+    Source checksums, acceptance, filtering, and deduplication belong to data
+    preparation. Here we verify the saved export has not changed and still fits
+    this run, without re-exporting or consulting the original collection runs.
+    """
+    directory = ROOT / Path(config["data_output"]).expanduser()
+    manifest = load_json(directory / "manifest.json")
+    if manifest.get("stage") != "training_data" or file_sha256(directory / "turns.jsonl") != manifest.get("turns_sha256"):
+        raise ValueError("Invalid or modified prepared SFT data")
+    collection = manifest.get("collection_config", {})
+    if any(config.get(key) != collection.get(key) for key in ("sources", "deepforge_depths")):
+        raise ValueError("SFT sources or filters changed; run prepare-sft with a new data_output")
+    records = read_jsonl(directory / "turns.jsonl")
+    if not records or any(record["kind"] != "teacher" or not record["prompt_token_ids"]
+                          or not record["response_token_ids"] for record in records):
+        raise ValueError("SFT requires a nonempty buffer of full teacher interventions")
+    if any(len(record["prompt_token_ids"]) + len(record["response_token_ids"]) > config["max_sequence_tokens"]
+           for record in records):
+        raise ValueError("A saved sequence exceeds max_sequence_tokens; truncation would change its context")
+    return manifest, records
+
+
+def record_tensors(record):
+    """Keep the student prefix as context and label every teacher-turn token.
+
+    Each intervention contributes its mean token NLL, so longer reasoning traces
+    do not automatically outweigh shorter interventions. Tool observations in
+    the prefix receive no labels; teacher reasoning and tool calls both do.
     """
     prompt, response = record["prompt_token_ids"], record["response_token_ids"]
     size, prefix = len(response), len(prompt)
-    mask = record["response_mask"]
-    is_teacher = record["kind"] == "teacher"
-    if is_teacher and config.get("teacher_target", "full_turn") == "action_only":
-        mask = record["action_mask"]
-    teacher_mask = mask if is_teacher else [0] * size
-    kd_mask = mask if record["kind"] == "student" and record["teacher_logprobs"] is not None else [0] * size
-    trust = record.get("turn_metrics", {}).get("w_s", 1) if config.get("prefix_trusted_kd", False) else 1
-    rescue_weight = record.get("validation", {}).get("rescue_rate", 1) if config.get("weight_steering_by_rescue_rate", False) else 1
-    advantage = (group_advantages or {}).get((record["source"]["question_id"], record["source"].get("group_attempt", record["source"]["attempt"])), 0)
-    values = {
+    return {
         "input_ids": torch.tensor(prompt + response, dtype=torch.long),
         "position_ids": torch.arange(prefix + size),
-        "loss_mask": torch.tensor([0] * prefix + mask, dtype=torch.float32),
-        "steer_weight": torch.tensor([0] * prefix + [m * rescue_weight / max(sum(teacher_mask), 1) for m in teacher_mask]),
-        "kd_weight": torch.tensor([0] * prefix + [m * trust for m in kd_mask]),
-        "rl_mask": torch.tensor([0] * prefix + (mask if record["kind"] == "student" else [0] * size)),
-        "behavior_lp": torch.tensor([0] * prefix + record["behavior_logprobs"], dtype=torch.float32),
-        "teacher_lp": torch.tensor([0] * prefix + (record["teacher_logprobs"] or [0] * size), dtype=torch.float32),
-        "outcome_advantage": torch.tensor([0] * prefix + [advantage] * size, dtype=torch.float32),
+        "loss_mask": torch.tensor([0] * prefix + [1] * size, dtype=torch.float32),
+        "steer_weight": torch.tensor([0] * prefix + [1 / size] * size, dtype=torch.float32),
     }
-    return values
-
-
-def sampled_teacher_advantage(teacher_logprob, behavior_logprob):
-    """Detached k1 reward for a PG surrogate, not a full-vocabulary KL tensor."""
-    return (teacher_logprob - behavior_logprob).detach()
 
 
 def steering_nll(logprob, weights, denominator):
@@ -63,118 +78,65 @@ def steering_nll(logprob, weights, denominator):
     return -(logprob * weights).sum() / max(float(denominator), 1)
 
 
-def batch_normalizers(records, samples):
-    """Normalize by target counts before applying trust or rescue weights.
+def verl_loss(model_output, data, dp_group=None):
+    """Align next-token predictions and average over the full logical batch.
 
-    Prefix trust scales the KD objective; it must not also scale its denominator.
-    Dividing by trusted token mass would cancel trust for a one-turn batch. Keep
-    these full-batch counts unchanged across verl's gradient microbatches.
+    verl predicts token i+1 at position i, so shift the weights one place. Each
+    sequence starts with a masked prompt token, making cross-sequence rolls zero.
+    Keep the full batch denominator across gradient microbatches; summing their
+    gradients then equals averaging the length-normalized intervention losses.
     """
-    return {
-        "steering_nll": sum(r["kind"] == "teacher" for r in records),
-        "reverse_kl_pg": sum(s["loss_mask"].sum().item() for r, s in zip(records, samples)
-                             if r["kind"] == "student" and r["teacher_logprobs"] is not None),
-        "grpo": sum(s["rl_mask"].sum().item() for s in samples),
-    }
-
-
-def verl_loss(config, actor_config, model_output, data, dp_group=None):
-    """Use verl's PPO surrogate; our boundary adds masks and steering NLL only.
-
-    verl's engine predicts token i+1 at position i. Shift all labels one place,
-    including cached log probabilities. The first token of each packed sequence
-    is a masked prompt token, so the cross-sequence roll contributes zero loss.
-    Full-mini-batch normalizers are retained across gradient microbatches.
-    """
-    from verl.trainer.ppo.core_algos import get_policy_loss_fn
     from verl.utils import tensordict_utils as tu
 
-    if tu.get(data, "dp_size", default=1) != 1:
-        raise ValueError("This initial replay scaffold supports one training GPU; distributed objective normalization needs validation")
-    def flat(tensor):
-        return tensor.values() if tensor.is_nested else tensor.reshape(-1)
-
-    new_lp = flat(model_output["log_probs"])
-    fields = {key: torch.roll(flat(data[key]), -1, 0).to(new_lp.device)
-              for key in ("steer_weight", "kd_weight", "rl_mask", "behavior_lp", "teacher_lp", "outcome_advantage")}
-    norms = tu.get(data, "objective_normalizers")
-    coefficients = config["objective"]
-    loss = new_lp.sum() * 0
-    metrics = {}
-    if coefficients["steering_nll"]:
-        term = steering_nll(new_lp, fields["steer_weight"], norms["steering_nll"])
-        loss = loss + coefficients["steering_nll"] * term
-        metrics["steering_nll"] = term.detach().item()
-    for name, mask, advantages in (
-        ("reverse_kl_pg", fields["kd_weight"], sampled_teacher_advantage(fields["teacher_lp"], fields["behavior_lp"])),
-        ("grpo", fields["rl_mask"], fields["outcome_advantage"].detach()),
-    ):
-        if not coefficients[name] or not mask.any():
-            continue
-        actor_config.global_batch_info.update(dp_size=1, batch_num_tokens=norms[name], global_batch_size=1, loss_scale_factor=None)
-        term, _ = get_policy_loss_fn("vanilla")(
-            old_log_prob=fields["behavior_lp"].unsqueeze(0), log_prob=new_lp.unsqueeze(0),
-            advantages=advantages.unsqueeze(0), response_mask=mask.unsqueeze(0),
-            loss_agg_mode="token-mean", config=actor_config,
-        )
-        loss = loss + coefficients[name] * term
-        metrics[name] = term.detach().item()
-    return loss, metrics
+    logprob, weights = model_output["log_probs"], data["steer_weight"]
+    logprob = logprob.values() if logprob.is_nested else logprob.reshape(-1)
+    weights = weights.values() if weights.is_nested else weights.reshape(-1)
+    loss = steering_nll(logprob, weights.roll(-1).to(logprob.device), tu.get(data, "global_batch_size"))
+    return loss, {"steering_nll": loss.detach().item()}
 
 
-def run_training(config, directory, output, resume_from=None):
-    """Delegate model/optimizer, sharding, clipping, and checkpoints to verl.
-
-    No teacher model or web tools are loaded by this replay driver. GPU execution
-    must be explicitly requested and is not implied by preparing a dataset/plan.
-    """
-    plan = training_plan(config, directory)
+def run_training(config, resume_from=None):
+    """Delegate model/optimizer, sharding, clipping, and checkpoints to verl."""
+    validate_sft_config(config)
+    manifest, records = load_sft_data(config)
     if platform.system() != "Linux" or not torch.cuda.is_available():
         raise ValueError("Execution requires the Linux/CUDA environment in requirements-gpu.txt")
     if version("verl") != "0.9.1":
         raise ValueError("This engine integration targets verl==0.9.1")
-    if int(os.environ.get("WORLD_SIZE", 1)) != 1:
-        raise ValueError("Use torchrun --standalone --nproc-per-node=1 for the initial scaffold")
+    if int(os.environ.get("WORLD_SIZE", 0)) != 1:
+        raise ValueError("Launch with torchrun --standalone --nproc-per-node=1")
     from huggingface_hub import snapshot_download
-    from tensordict.tensorclass import NonTensorData
     from verl.trainer.config import CheckpointConfig
-    from verl.trainer.ppo.core_algos import compute_grpo_outcome_advantage
     from verl.utils import tensordict_utils as tu
     from verl.utils.dataset.dataset_utils import DatasetPadMode, SFTTensorCollator
     from verl.utils.distributed import initialize_global_process_group, destroy_global_process_group
     from verl.utils.profiler import ProfilerConfig
-    from verl.workers.config import ActorConfig, FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig
-    from verl.workers.engine_workers import TrainingWorker, TrainingWorkerConfig
+    from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig, TrainingWorkerConfig
+    from verl.workers.engine_workers import TrainingWorker
 
-    manifest = load_json(Path(directory) / "manifest.json")
-    records = read_jsonl(Path(directory) / "turns.jsonl")
-    weights = config["objective"]
-    records = [r for r in records if (r["kind"] == "teacher" and weights["steering_nll"])
-               or (r["kind"] == "student" and (weights["grpo"] or weights["reverse_kl_pg"] and r["teacher_logprobs"] is not None))]
-    if not records:
-        raise ValueError("No records match the enabled objective")
-    limit = config["max_sequence_tokens"]
-    if any(len(r["prompt_token_ids"]) + len(r["response_token_ids"]) > limit for r in records):
-        raise ValueError("A saved sequence exceeds max_sequence_tokens; truncation would change its context")
-    output = Path(output).resolve()
-    if resume_from is None:
-        output.mkdir(parents=True, exist_ok=False)
-        save_json(output / "config.json", config)
-        save_json(output / "plan.json", plan)
-        environment = environment_info("training")
-        save_json(output / "environment.json", environment)
-        save_provenance(output, environment)
+    output = (ROOT / Path(config["checkpoint_output"]).expanduser()).resolve()
     state = {"global_step": 0, "epoch": 0, "batch": 0, "config_sha256": json_sha256(config), "data_sha256": manifest["turns_sha256"]}
     if resume_from:
-        previous = load_json(Path(resume_from) / "training_state.json")
+        resume_from = (ROOT / Path(resume_from).expanduser()).resolve()
+        if resume_from.parent != output:
+            raise ValueError("Resume checkpoint must belong to checkpoint_output")
+        previous = load_json(resume_from / "training_state.json")
         if any(previous[k] != state[k] for k in ("config_sha256", "data_sha256")):
             raise ValueError("Resume configuration or data changed")
         state = previous
+    else:
+        output.mkdir(parents=True, exist_ok=False)
+        save_json(output / "config.json", config)
+        save_json(output / "data_manifest.json", manifest)
+        environment = environment_info("sft")
+        save_json(output / "environment.json", environment)
+        save_provenance(output, environment)
     models = manifest["student"]
     local_model = snapshot_download(repo_id=models["student"], revision=models["student_revision"])
     if file_sha256(Path(local_model) / "tokenizer.json") != manifest["tokenizer_sha256"]:
         raise ValueError("Training tokenizer differs from the one that produced these exact saved token IDs")
     torch.cuda.set_device(0)
+    torch.manual_seed(config["seed"])
     initialize_global_process_group()
     try:
         batch_size = config["batch_size"]
@@ -182,34 +144,31 @@ def run_training(config, directory, output, resume_from=None):
         model = HFModelConfig(path=local_model, use_remove_padding=False, enable_gradient_checkpointing=True,
                               override_config={"attn_implementation": "sdpa"})
         engine = FSDPEngineConfig(strategy="fsdp2", use_dynamic_bsz=False, micro_batch_size_per_gpu=1,
-                                  optimizer_offload=config.get("optimizer_offload", True), use_torch_compile=False)
-        optimizer = FSDPOptimizerConfig(lr=config["learning_rate"], total_training_steps=steps_per_epoch * config["epochs"])
+                                  optimizer_offload=config.get("optimizer_offload", True), use_torch_compile=False,
+                                  seed=config["seed"])
+        optimizer = FSDPOptimizerConfig(lr=config["learning_rate"], total_training_steps=steps_per_epoch * config["epochs"],
+                                        weight_decay=config.get("weight_decay", 0.0), clip_grad=config.get("clip_grad", 1.0),
+                                        lr_warmup_steps=config.get("lr_warmup_steps", 0),
+                                        lr_scheduler_type=config.get("lr_scheduler_type", "constant"))
         worker = TrainingWorker(TrainingWorkerConfig(model_type="language_model", model_config=model,
                                 engine_config=engine, optimizer_config=optimizer, checkpoint_config=CheckpointConfig(), profiler_config=ProfilerConfig()))
-        actor = ActorConfig(strategy="fsdp2", ppo_micro_batch_size_per_gpu=1,
-                            clip_ratio=config["clip_ratio"], clip_ratio_low=config["clip_ratio"], clip_ratio_high=config["clip_ratio"])
-        worker.set_loss_fn(partial(verl_loss, config, actor))
+        worker.set_loss_fn(verl_loss)
         worker.reset()
         if resume_from:
-            worker.load_checkpoint(str(Path(resume_from).resolve()))
-        group_advantages = {}
-        if weights["grpo"]:
-            import numpy as np
-            members = [(qid, attempt) for qid, attempts in manifest["groups"].items() for attempt in attempts]
-            rewards = torch.tensor([[a["reward"]] for _, a in members])
-            advantages, _ = compute_grpo_outcome_advantage(rewards, torch.ones_like(rewards), np.array([q for q, _ in members]))
-            group_advantages = {(q, a["attempt"]): advantages[i, 0].item() for i, (q, a) in enumerate(members)}
+            worker.load_checkpoint(str(resume_from))
         collate = SFTTensorCollator(pad_mode=DatasetPadMode.NO_PADDING)
         for epoch in range(state["epoch"], config["epochs"]):
             order = torch.randperm(len(records), generator=torch.Generator().manual_seed(config["seed"] + epoch)).tolist()
             first_batch = state["batch"] if epoch == state["epoch"] else 0
             for batch_index in range(first_batch, steps_per_epoch):
                 selected = [records[i] for i in order[batch_index * batch_size:(batch_index + 1) * batch_size]]
-                samples = [record_tensors(r, config, group_advantages) for r in selected]
-                norms = batch_normalizers(selected, samples)
+                samples = [record_tensors(r) for r in selected]
+                # get_tensordict wraps metadata in NonTensorData itself. Pass
+                # the plain list so verl's FLOP counter receives token counts,
+                # rather than a second nested NonTensorData wrapper.
                 batch = tu.get_tensordict(collate(samples), {"temperature": 1.0, "pad_mode": "no_padding",
-                    "global_batch_size": len(selected), "objective_normalizers": norms,
-                    "global_token_num": NonTensorData([len(s["input_ids"]) for s in samples]), "update_lr_scheduler": True})
+                    "global_batch_size": len(selected),
+                    "global_token_num": [len(s["input_ids"]) for s in samples], "update_lr_scheduler": True})
                 result = worker.train_batch(batch)
                 state.update(global_step=state["global_step"] + 1, epoch=epoch, batch=batch_index + 1)
                 print(json.dumps({"step": state["global_step"], "metrics": str(tu.get(result, "metrics"))}), flush=True)
@@ -223,16 +182,7 @@ def run_training(config, directory, output, resume_from=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=ROOT / "configs/training.json")
-    parser.add_argument("--run", type=Path, required=True, help="Prepared training-data directory")
-    parser.add_argument("--output", type=Path)
+    parser.add_argument("--config", type=Path, default=ROOT / "configs/sft.json")
     parser.add_argument("--resume-from", type=Path)
-    parser.add_argument("--execute", action="store_true", help="Explicitly start GPU training; omitted by default")
     args = parser.parse_args()
-    settings = load_json(args.config)
-    if not args.execute:
-        print(json.dumps(training_plan(settings, args.run), indent=2))
-    elif args.output is None:
-        parser.error("--execute requires --output")
-    else:
-        run_training(settings, args.run, args.output, args.resume_from)
+    run_training(load_config(args.config), args.resume_from)

@@ -91,7 +91,7 @@ def main():
     parser.add_argument("action", nargs="?", default="setup", choices=(
         "setup", "download", "inspect", "serve", "baseline", "summary", "trajectory",
         "check-tools", "serve-judge", "grade", "grade-summary",
-        "serve-teacher", "steer", "steer-summary", "explore", "prepare-training", "combine-training", "training-plan",
+        "serve-teacher", "steer", "steer-summary", "explore", "prepare-training", "combine-training", "prepare-sft",
     ))
     parser.add_argument("--config", type=Path, help="JSON settings; resume defaults to the saved run settings")
     parser.add_argument("--show-config", action="store_true", help="Print settings without running an action")
@@ -136,10 +136,13 @@ def main():
 
             serve_explorer(args.runs_dir, args.port)
             return
-        if args.action in ("prepare-training", "combine-training", "training-plan"):
-            from training import combine_training_data, prepare_training_data, training_plan
+        if args.action in ("prepare-training", "combine-training", "prepare-sft"):
+            from training import combine_training_data, prepare_sft_data, prepare_training_data
 
-            if args.action == "combine-training":
+            if args.action == "prepare-sft":
+                settings = load_config(args.config or ROOT / "configs/sft.json", args.experiment, args.seed)
+                result = prepare_sft_data(settings, args.output)
+            elif args.action == "combine-training":
                 if args.config is None or args.output is None:
                     raise ValueError("Supply combine-training --config COLLECTION_JSON --output NEW_DIRECTORY")
                 result = combine_training_data(load_json(args.config), ROOT / args.output.expanduser())
@@ -149,9 +152,6 @@ def main():
                 if args.output is None:
                     raise ValueError("Supply --output NEW_TRAINING_DATA_DIRECTORY")
                 result = prepare_training_data(ROOT / args.run.expanduser(), ROOT / args.output.expanduser())
-            else:
-                settings = load_config(args.config or ROOT / "configs/training.json", args.experiment, args.seed)
-                result = training_plan(settings, ROOT / args.run.expanduser())
             print(json.dumps(result, indent=2, ensure_ascii=False))
             return
         directory = ROOT / args.run.expanduser() if args.run is not None else None

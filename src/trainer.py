@@ -5,6 +5,8 @@ import json
 import math
 import os
 import platform
+import shutil
+from fnmatch import fnmatch
 from importlib.metadata import version
 from pathlib import Path
 
@@ -19,11 +21,16 @@ def validate_sft_config(config):
     for key in ("data_output", "checkpoint_output"):
         if not isinstance(config.get(key), str) or not config[key].strip():
             raise ValueError(f"SFT requires a nonempty {key} directory")
-    for key in ("batch_size", "epochs", "max_sequence_tokens", "save_every"):
+    for key in ("batch_size", "epochs", "max_sequence_tokens"):
         if type(config.get(key)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
-    if type(config.get("max_checkpoints", 2)) is not int or config.get("max_checkpoints", 2) < 1:
+    # save_every counts optimizer steps between resumable checkpoints; 0 disables them.
+    if type(config.get("save_every", 0)) is not int or config.get("save_every", 0) < 0:
+        raise ValueError("save_every must be a nonnegative integer (0 disables resumable checkpoints)")
+    if type(config.get("max_checkpoints", 1)) is not int or config.get("max_checkpoints", 1) < 1:
         raise ValueError("max_checkpoints must be a positive integer")
+    if type(config.get("keep_resume_checkpoints", False)) is not bool:
+        raise ValueError("keep_resume_checkpoints must be true or false")
     for key, default in (("learning_rate", None), ("weight_decay", 0.0), ("clip_grad", 1.0)):
         value = config.get(key, default)
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or value == 0 and key != "weight_decay":
@@ -97,6 +104,42 @@ def verl_loss(model_output, data, dp_group=None):
     return loss, {"steering_nll": loss.detach().item()}
 
 
+# Base-snapshot files that hold weights; everything else (config, generation
+# config, tokenizer, license) is copied unchanged into the exported model.
+WEIGHT_FILES = ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.index.json")
+
+
+def export_final_model(module, local_model, path):
+    """Write the trained weights once as a loadable bf16 Hugging Face model.
+
+    Training keeps fp32 master weights (verl's default model_dtype), and
+    verl's own hf_model export saves that state dict as-is. Inference uses
+    bf16, so casting here halves the export (~16 GB for 8B) and the directory
+    loads directly in vLLM/transformers without verl's model merger. Writing to
+    a partial directory and renaming keeps an interrupted export from looking
+    complete.
+    """
+    from huggingface_hub import save_torch_state_dict
+    from verl.utils.fsdp_utils import get_fsdp_full_state_dict
+
+    state = get_fsdp_full_state_dict(module, offload_to_cpu=True, rank0_only=True)
+    if torch.distributed.get_rank() == 0:
+        partial = path.with_name(path.name + ".partial")
+        if partial.exists():
+            shutil.rmtree(partial)
+        partial.mkdir(parents=True)
+        for source in Path(local_model).iterdir():
+            if source.is_file() and not any(fnmatch(source.name, pattern) for pattern in WEIGHT_FILES):
+                shutil.copy2(source, partial / source.name)
+        # Cast tensor by tensor so the fp32 copy is released as we go.
+        for key in list(state):
+            state[key] = state[key].to(torch.bfloat16)
+        save_torch_state_dict(state, partial, max_shard_size="5GB")
+        partial.rename(path)
+    del state
+    torch.distributed.barrier()
+
+
 def run_training(config, resume_from=None):
     """Delegate model/optimizer, sharding, clipping, and checkpoints to verl."""
     validate_sft_config(config)
@@ -149,6 +192,8 @@ def run_training(config, resume_from=None):
             raise ValueError("Training tokenizer differs from the one that produced these exact saved token IDs")
         batch_size = config["batch_size"]
         steps_per_epoch = math.ceil(len(records) / batch_size)
+        total_steps = steps_per_epoch * config["epochs"]
+        save_every = config.get("save_every", 0)
         model = HFModelConfig(path=local_model, use_remove_padding=False, enable_gradient_checkpointing=True,
                               override_config={"attn_implementation": "sdpa"})
         # Native FSDP2 CPU offload keeps parameters, gradients, and Adam updates
@@ -157,12 +202,18 @@ def run_training(config, resume_from=None):
         engine = FSDPEngineConfig(strategy="fsdp2", use_dynamic_bsz=False, micro_batch_size_per_gpu=1,
                                   offload_policy=config.get("optimizer_offload", True), use_torch_compile=False,
                                   seed=config["seed"])
-        optimizer = FSDPOptimizerConfig(lr=config["learning_rate"], total_training_steps=steps_per_epoch * config["epochs"],
+        optimizer = FSDPOptimizerConfig(lr=config["learning_rate"], total_training_steps=total_steps,
                                         weight_decay=config.get("weight_decay", 0.0), clip_grad=config.get("clip_grad", 1.0),
                                         lr_warmup_steps=config.get("lr_warmup_steps", 0),
                                         lr_scheduler_type=config.get("lr_scheduler_type", "constant"))
+        # Resumable checkpoints exist only for crash recovery: sharded fp32
+        # weights + Adam moments + scheduler/RNG (~100 GB for 8B). The usable
+        # model is the single bf16 export written after training.
+        resume_contents = ["model", "optimizer", "extra"]
         worker = TrainingWorker(TrainingWorkerConfig(model_type="language_model", model_config=model,
-                                engine_config=engine, optimizer_config=optimizer, checkpoint_config=CheckpointConfig()))
+                                engine_config=engine, optimizer_config=optimizer,
+                                checkpoint_config=CheckpointConfig(save_contents=resume_contents,
+                                                                   load_contents=resume_contents)))
         worker.set_loss_fn(verl_loss)
         worker.reset()
         if resume_from:
@@ -189,11 +240,23 @@ def run_training(config, resume_from=None):
                 result = worker.train_batch(batch)
                 state.update(global_step=state["global_step"] + 1, epoch=epoch, batch=batch_index + 1)
                 print(json.dumps({"step": state["global_step"], "metrics": str(tu.get(result, "metrics"))}), flush=True)
-                if state["global_step"] % config["save_every"] == 0 or batch_index + 1 == steps_per_epoch:
+                # The last step is covered by the final export, so never write
+                # a resumable checkpoint that would be deleted moments later.
+                if save_every and state["global_step"] % save_every == 0 and state["global_step"] < total_steps:
                     path = output / f"step-{state['global_step']}"
                     worker.save_checkpoint(str(path), global_step=state["global_step"],
-                                           max_ckpt_to_keep=config.get("max_checkpoints", 2))
+                                           max_ckpt_to_keep=config.get("max_checkpoints", 1))
                     save_json(path / "training_state.json", state)
+        final = output / "final"
+        export_final_model(worker.engine.module, local_model, final)
+        save_json(output / "training_state.json", state)
+        print(json.dumps({"final_model": str(final)}), flush=True)
+        if not config.get("keep_resume_checkpoints", False):
+            # Optimizer state is only needed to resume; drop it once the
+            # final model is safely on disk.
+            for path in output.glob("step-*"):
+                if path.is_dir() and path.name[5:].isdigit():
+                    shutil.rmtree(path)
     finally:
         destroy_global_process_group()
 

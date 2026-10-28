@@ -13,15 +13,16 @@
   ],
   "data_output": "runs/deepforge-8b-sft-v1",
   "checkpoint_output": "checkpoints/deepforge-8b-sft-v1",
-  "batch_size": 1,
-  "epochs": 1,
-  "learning_rate": 1e-06,
+  "batch_size": 5,
+  "epochs": 3,
+  "learning_rate": 1e-05,
   "weight_decay": 0.0,
   "clip_grad": 1.0,
-  "lr_warmup_steps": 0,
-  "lr_scheduler_type": "constant",
+  "lr_warmup_steps": 1,
+  "lr_scheduler_type": "cosine",
   "max_sequence_tokens": 32768,
   "optimizer_offload": true,
-  "save_every": 10,
-  "max_checkpoints": 2
+  "save_every": 0,
+  "max_checkpoints": 1,
+  "keep_resume_checkpoints": false
 }

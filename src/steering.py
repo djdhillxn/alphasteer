@@ -1460,6 +1460,7 @@ def run_student_continuation(
     student,
     web,
     stop,
+    seed_key=None,
 ):
     """Roll out the student policy pi_theta from the spliced state h^+ = (h_{s*}, a*, o*) to completion.
 
@@ -1467,7 +1468,8 @@ def run_student_continuation(
     `src/agent.py`, starting from turn index `len(initial_turns)` with the prefix + teacher
     messages and tool counts already populated. Each continuation `continuation_idx` in
     `0 .. M-1` receives a distinct deterministic seed so Monte Carlo continuations explore
-    independent student completions from `h^+`.
+    independent student completions from `h^+`. `seed_key` lets other stages (RL rollouts
+    from the pre-intervention prefix h_{s*}) use their own seed namespace.
     """
     settings = config["inference"]
     record = {
@@ -1512,7 +1514,7 @@ def run_student_continuation(
                 })
             before = len(record["messages"])
             call_started = time.monotonic()
-            seed = episode_seed(config["seed"], f"{question_id}:steer:c{continuation_idx}", attempt, turn)
+            seed = episode_seed(config["seed"], seed_key or f"{question_id}:steer:c{continuation_idx}", attempt, turn)
             result = student.generate(record["messages"], seed, remaining, final_turn, required_reasoning=required_reasoning)
             if result.get("context_exhausted"):
                 record["status"] = "context_budget_exhausted"

@@ -230,7 +230,10 @@ class Student:
             raise ValueError(f"Expected vLLM {VLLM_VERSION}; start the server using our serve command")
         models, _ = request_with_retries("student", lambda: self.client.models.list(), self.retries)
         matches = [model.model_dump(mode="json") for model in models.data if model.id == self.settings["served_model"]]
-        if not matches or matches[0].get("root") != config["models"]["student"]:
+        # RL serves a fine-tuned local export of the same architecture/tokenizer;
+        # its server root is that directory rather than the Hub repository.
+        expected_root = config["models"].get("student_served_root") or config["models"]["student"]
+        if not matches or matches[0].get("root") != expected_root:
             raise ValueError("The running server does not expose the configured student model")
         # Server restart timestamps and permission IDs are not model identity.
         self.server["model"] = {key: matches[0].get(key) for key in ("id", "root", "max_model_len")}

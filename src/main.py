@@ -91,7 +91,7 @@ def main():
     parser.add_argument("action", nargs="?", default="setup", choices=(
         "setup", "download", "inspect", "serve", "baseline", "summary", "trajectory",
         "check-tools", "serve-judge", "grade", "grade-summary",
-        "serve-teacher", "steer", "steer-summary", "explore", "prepare-training", "combine-training", "prepare-sft",
+        "serve-teacher", "steer", "steer-summary", "explore", "prepare-training", "combine-training", "prepare-sft", "rl",
     ))
     parser.add_argument("--config", type=Path, help="JSON settings; resume defaults to the saved run settings")
     parser.add_argument("--show-config", action="store_true", help="Print settings without running an action")
@@ -101,8 +101,8 @@ def main():
     parser.add_argument("--count", type=int, default=1, help="Number of questions to inspect")
     parser.add_argument("--run", type=Path, help="Baseline or grading directory, relative to the repository or absolute")
     parser.add_argument("--output", type=Path, help="Separate directory for grading, steering, or a tool check")
-    parser.add_argument("--resume", action="store_true", help="Resume baseline, grading, or steering; retain completed results and earlier retries")
-    parser.add_argument("--dry-run", action="store_true", help="Show a serving, collection, grading, steering, or tool-check plan without API calls")
+    parser.add_argument("--resume", action="store_true", help="Resume baseline, grading, steering, or RL; RL also resumes automatically")
+    parser.add_argument("--dry-run", action="store_true", help="Show a serving, collection, grading, steering, RL, or tool-check plan without API calls")
     for name in ("limit", "offset", "attempts", "workers"):
         parser.add_argument("--" + name, type=int, help=f"Override baseline.{name}")
     parser.add_argument("--think-weight", type=float, help="Override steering.think_weight in [0, 1] (e.g. 0.25 for 25%% reasoning / 75%% action)")
@@ -127,14 +127,28 @@ def main():
             raise ValueError("--split selects an inspection view; download preserves every configured official split")
         if args.subset != "all" and args.action != "inspect":
             raise ValueError("--subset is an inspection-only view")
-        if args.resume and (args.action not in ("baseline", "grade", "steer") or args.run is None):
+        if args.resume and args.action != "rl" and (args.action not in ("baseline", "grade", "steer") or args.run is None):
             raise ValueError("Use --resume with baseline, grade, or steer and --run DIRECTORY")
-        if args.dry_run and args.action not in ("serve", "baseline", "serve-judge", "grade", "check-tools", "serve-teacher", "steer"):
+        if args.dry_run and args.action not in ("serve", "baseline", "serve-judge", "grade", "check-tools", "serve-teacher", "steer", "rl"):
             raise ValueError("--dry-run is available for serving, baseline, grading, steering, and tool checks")
         if args.action == "explore":
             from explorer import serve_explorer
 
             serve_explorer(args.runs_dir, args.port)
+            return
+        if args.action == "rl":
+            from rl import load_rl_config, rl_plan, run_rl
+
+            if (args.run is not None or args.output is not None
+                    or any(getattr(args, name) is not None for name in ("limit", "offset", "attempts", "workers", "think_weight",
+                                                                       "turn_aggregation", "selection_method", "prefix_trust"))):
+                raise ValueError("Put RL paths and rollout settings in the RL config file")
+            path = (args.config or ROOT / "configs/rl.json").resolve()
+            if args.experiment is not None or args.seed is not None:
+                raise ValueError("Put experiment/seed in the RL config file")
+            runtime = load_rl_config(path)
+            result = runtime if args.show_config else rl_plan(runtime, path) if args.dry_run else run_rl(path)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
             return
         if args.action in ("prepare-training", "combine-training", "prepare-sft"):
             from training import combine_training_data, prepare_sft_data, prepare_training_data

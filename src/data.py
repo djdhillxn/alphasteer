@@ -1,4 +1,4 @@
-"""Download FRAMES and expose readable question records for later student runs."""
+"""File helpers, run provenance, and the benchmark/training dataset downloads."""
 
 import ast
 import base64
@@ -7,11 +7,14 @@ import gzip
 import hashlib
 import json
 import os
+import platform
 import random
 import re
+import subprocess
 import tempfile
 from collections import Counter
 from datetime import datetime, timezone
+from importlib.metadata import distributions
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -56,69 +59,40 @@ def file_sha256(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def steering_methodology(config):
-    """Resolve collection choices once and persist them beside measured results."""
-    settings = config.get("steering", {})
-    return {
-        "selection_method": settings.get("selection_method", "drift_onset"),
-        "estimator": settings.get("estimator", "k3"),
-        "turn_aggregation": settings.get("turn_aggregation", "segment_balanced"),
-        "think_weight": settings.get("think_weight", 0.5),
-        "use_candidate_baseline_floor": settings.get("use_candidate_baseline_floor", True),
-        "exclude_final_answer_turn": settings.get("exclude_final_answer_turn", False),
-        "prefix_trust": settings.get("prefix_trust", "excess"),
-        "teacher_thinking_enabled": config.get("teacher", {}).get("enable_thinking"),
-        "thinking_fallback": config.get("teacher", {}).get("thinking_fallback", "retry_without_thinking"),
-        "strip_teacher_reasoning_for_student": settings.get("strip_teacher_reasoning_for_student", True),
-        "continuations": settings.get("continuations"),
-        "acceptance_threshold": settings.get("acceptance_threshold"),
-    }
-
-
-def reasoning_info(step, passed_message=None):
-    """Distinguish permission to think, actual reasoning, and student visibility.
-
-    Tag tokens can exist around an empty scratchpad. Count nonempty text
-    separately; no missing reasoning is inferred or manufactured from markers.
-    """
-    step = step or {}
-    selected = ((step.get("response") or {}).get("choices") or [{}])[0]
-    message = selected.get("message") or {}
-    text = message.get("reasoning") or message.get("reasoning_content") or ""
-    raw = step.get("raw_assistant_text") or ""
-    if not text and "<think>" in raw and "</think>" in raw:
-        text = raw.split("<think>", 1)[1].split("</think>", 1)[0]
-    ids = selected.get("token_ids") or []
-    return {
-        "requested": (step.get("request_options") or {}).get("chat_template_kwargs", {}).get("enable_thinking"),
-        "has_reasoning": bool(text.strip()), "reasoning_characters": len(text.strip()),
-        "tokens_through_think_end": ids.index(151668) + 1 if 151668 in ids else None,
-        "passed_to_student": bool(((passed_message or {}).get("reasoning") or (passed_message or {}).get("reasoning_content") or "").strip()),
-        "fallback_used": bool(step.get("thinking_fallback_used")),
-        "generated_tokens": len(ids),
-    }
-
-
-def save_provenance(directory, environment):
-    """Save restorable runtime sources even when the recorded Git commit is dirty.
-
-    Active experiment settings are already stored in config.json. Copy runtime
-    Python, browser assets, and dependency lists without including data or keys.
-    Existing per-stage source/ snapshots remain intact for resume validation.
-    """
-    directory = Path(directory)
+def git_state():
+    """Commit and uncommitted diff of this repository (None outside a Git checkout)."""
     root = Path(__file__).resolve().parents[1]
-    files = sorted(p for p in (root / "src").iterdir() if p.suffix in (".py", ".js", ".html"))
-    files += sorted(root.glob("requirements*.txt"))
-    manifest = {"git": environment.get("git"), "files": {}}
-    for source in files:
-        relative = source.relative_to(root)
-        target = directory / "code" / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        save_bytes(target, source.read_bytes())
-        manifest["files"][relative.as_posix()] = file_sha256(target)
-    save_json(directory / "provenance.json", manifest)
-    return manifest
+    try:
+        top, commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "--show-toplevel", "HEAD"],
+                                              text=True, stderr=subprocess.DEVNULL).split()
+        if Path(top).resolve() != root:
+            return {"commit": None}
+        diff = subprocess.check_output(["git", "-C", str(root), "diff", "HEAD"], text=True, stderr=subprocess.DEVNULL)
+        untracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "--others", "--exclude-standard", "src", "configs"],
+                                            text=True, stderr=subprocess.DEVNULL).split()
+        return {"commit": commit, "dirty": bool(diff or untracked), "diff": diff, "untracked": untracked}
+    except (FileNotFoundError, subprocess.CalledProcessError, ValueError):
+        return {"commit": None}
+
+
+def save_provenance(directory, stage, extra=None):
+    """Append this session to provenance.json: Git state, environment, and any server identities.
+
+    This is a record, never a gate. Resuming after editing code simply adds a new session, so a
+    run can always be traced back to `git checkout <commit>` plus the saved diff.
+    """
+    try:
+        gpus = subprocess.check_output(["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader"],
+                                       text=True, stderr=subprocess.DEVNULL, timeout=10).splitlines()
+    except (FileNotFoundError, subprocess.SubprocessError):
+        gpus = []
+    path = Path(directory) / "provenance.json"
+    sessions = load_json(path) if path.is_file() else []
+    sessions.append({"stage": stage, "started_at_utc": datetime.now(timezone.utc).isoformat(), "git": git_state(),
+                     "python": platform.python_version(), "platform": platform.platform(), "gpus": gpus,
+                     "packages": dict(sorted((d.metadata["Name"], d.version) for d in distributions() if d.metadata["Name"])),
+                     **(extra or {})})
+    save_json(path, sessions)
 
 
 def read_frames(path):

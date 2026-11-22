@@ -1,12 +1,16 @@
-"""Resumable Qwen search episodes through vLLM's native chat/tool interface."""
+"""The search agent: vLLM endpoints, the tool-calling rollout loop, and baseline collection.
+
+One rollout loop serves every actor. A baseline episode starts from the question; a steering
+continuation starts from the spliced state after the teacher's turn. Both record each turn's
+exact prompt token IDs, generated token IDs and raw log-probabilities, which is what the
+teacher scores and what SFT later trains on.
+"""
 
 import hashlib
 import json
-import math
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import threading
@@ -17,293 +21,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from data import file_sha256, json_sha256, load_dataset, load_frames, load_json, save_bytes, save_json, save_provenance
-from tools import InfrastructureError, REQUIRED_ENV, TOOL_SCHEMAS, WebTools, public_url, request_with_retries, tool_environment
+from data import load_dataset, load_json, save_bytes, save_json, save_provenance
+from tools import InfrastructureError, REQUIRED_ENV, TOOL_SCHEMAS, WebTools, request_with_retries, tool_environment
 
 
 ROOT = Path(__file__).resolve().parents[1]
 VLLM_VERSION = "0.24.0"
-RETRY_STATUSES = {"running", "interrupted", "infrastructure_error"}
+UNFINISHED = {"pending", "running", "interrupted", "infrastructure_error"}
+FINAL_STEP = "Final step: no further tools are available. Give your final answer now."
+TOKENIZER_FILES = ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "config.json",
+                   "generation_config.json", "special_tokens_map.json"]
 
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def validate_config(config):
-    settings, baseline, tools = config["inference"], config["baseline"], config["tools"]
-    if not re.fullmatch(r"[0-9a-f]{40}", config["models"]["student_revision"]):
-        raise ValueError("models.student_revision must be a full commit hash")
-    if not public_url(settings["base_url"]) or not settings["base_url"].rstrip("/").endswith("/v1"):
-        raise ValueError("inference.base_url must be an HTTP(S) URL ending in /v1")
-    if urlparse(settings["base_url"]).query:
-        raise ValueError("inference.base_url must not contain query parameters")
-    for section, keys in (
-        (settings, ("max_model_len", "max_tokens_per_turn", "max_generated_tokens", "max_tool_calls",
-                    "max_assistant_turns", "tensor_parallel_size", "max_num_seqs", "timeout_seconds")),
-        (baseline, ("limit", "attempts", "workers")),
-        (tools, ("search_results", "max_queries", "reader_max_tokens", "reader_chunk_tokens",
-                 "search_timeout_seconds", "browse_timeout_seconds")),
-    ):
-        if any(type(section[key]) is not int or section[key] < 1 for key in keys):
-            raise ValueError("Counts, limits, and timeouts must be positive integers")
-    if type(baseline["offset"]) is not int or baseline["offset"] < 0:
-        raise ValueError("baseline.offset must be a nonnegative integer")
-    if type(tools["retries"]) is not int or tools["retries"] < 0:
-        raise ValueError("tools.retries must be a nonnegative integer")
-    if not 0 <= tools["reader_overlap_tokens"] < tools["reader_chunk_tokens"]:
-        raise ValueError("Reader overlap must be smaller than its chunk size")
-    if not (0 < settings["top_p"] <= 1 and settings["temperature"] >= 0
-            and 0 < settings["gpu_memory_utilization"] < 1):
-        raise ValueError("Invalid sampling or GPU memory settings")
-    if type(settings["top_k"]) is not int or settings["top_k"] < -1:
-        raise ValueError("inference.top_k must be -1, 0, or a positive integer")
-    if not all(public_url(tools[key]) for key in ("search_url", "jina_url")):
-        raise ValueError("Search and Jina endpoints must be HTTP(S) URLs")
-    validate_cuda_devices(settings, "inference")
-    performance_server_options(settings)
-
-
-def validate_cuda_devices(settings, section):
-    """Check the optional GPU pinning of one vLLM server.
-
-    `cuda_visible_devices` is a comma-separated list of physical GPU indices such as "0" or
-    "0,1", or null to inherit the shell's CUDA_VISIBLE_DEVICES. Pinning lets the 32B
-    teacher/judge and the 4B student occupy separate GPUs of one VM, so every steering phase
-    runs in a single command instead of stopping one server to start the other. Tensor
-    parallelism needs at least as many visible GPUs as shards.
-    """
-    devices = settings.get("cuda_visible_devices")
-    if devices is None:
-        return
-    if not isinstance(devices, str) or not re.fullmatch(r"\d+(,\d+)*", devices):
-        raise ValueError(f"{section}.cuda_visible_devices must be null or a list such as \"0\" or \"0,1\"")
-    if len(devices.split(",")) < settings["tensor_parallel_size"]:
-        raise ValueError(f"{section}.cuda_visible_devices exposes fewer GPUs than tensor_parallel_size")
-    if len(set(devices.split(","))) != len(devices.split(",")):
-        raise ValueError(f"{section}.cuda_visible_devices must contain distinct GPU indices")
-
-
-def performance_server_options(settings):
-    """Keep the throughput controls consistent across the three serving entry points.
-
-    Chunking schedules a long prefill across iterations without shortening its prompt.
-    BF16 weights and the automatic (model dtype) KV cache retain the existing precision.
-    The token budget controls work per scheduler iteration, not the context/output budget.
-    Missing settings preserve compatibility with saved configurations from earlier runs.
-    """
-    budget = settings.get("max_num_batched_tokens", 8192)
-    if type(budget) is not int or budget < settings["max_num_seqs"]:
-        raise ValueError("max_num_batched_tokens must be an integer at least max_num_seqs")
-    return ["--enable-chunked-prefill", "--max-num-batched-tokens", str(budget),
-            "--kv-cache-dtype", "auto"]
-
-
-def model_api_key(config, role):
-    """Resolve authentication consistently when teacher and judge share one server.
-
-    A single server has one credential. Either role's environment variable can supply it;
-    conflicting values are rejected before requests or server startup. Secrets remain in
-    memory and the process environment, outside saved configurations and dry-run output.
-    """
-    key = os.environ.get(role.upper() + "_API_KEY")
-    teacher, judge = config.get("teacher"), config.get("judge")
-    if (role in ("teacher", "judge") and teacher and judge
-            and teacher["base_url"].rstrip("/") == judge["base_url"].rstrip("/")):
-        other = os.environ.get("JUDGE_API_KEY" if role == "teacher" else "TEACHER_API_KEY")
-        if key and other and key != other:
-            raise ValueError("A shared teacher/judge server requires matching TEACHER_API_KEY and JUDGE_API_KEY, or only one set")
-        key = key or other
-    return key
-
-
-def server_environment(settings, api_key):
-    """Build the environment for a local vLLM server process.
-
-    The configured GPU list overrides an inherited CUDA_VISIBLE_DEVICES so that the saved
-    configuration, not shell state, records where each model ran. FlashInfer's optional
-    top-k/top-p sampler stays disabled by default because its warmup needs nvcc (see GCP.md);
-    vLLM then uses its other GPU sampler with the same sampling parameters.
-    """
-    environment = os.environ.copy()
-    environment.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
-    if settings.get("cuda_visible_devices") is not None:
-        environment["CUDA_VISIBLE_DEVICES"] = settings["cuda_visible_devices"]
-    if api_key:
-        environment["VLLM_API_KEY"] = api_key
-    else:
-        environment.pop("VLLM_API_KEY", None)
-    return environment
-
-
-def server_command(config):
-    validate_config(config)
-    settings = config["inference"]
-    endpoint = urlparse(settings["base_url"])
-    if endpoint.hostname not in ("127.0.0.1", "localhost") or endpoint.scheme != "http":
-        raise ValueError("The local serve command expects an http://127.0.0.1:PORT/v1 base URL")
-    return [
-        sys.executable, "-m", "vllm.entrypoints.openai.api_server",
-        "--model", config["models"]["student"], "--revision", config["models"]["student_revision"],
-        "--tokenizer-revision", config["models"]["student_revision"],
-        "--served-model-name", settings["served_model"], "--host", endpoint.hostname,
-        "--port", str(endpoint.port or 80), "--dtype", settings["dtype"],
-        "--tensor-parallel-size", str(settings["tensor_parallel_size"]),
-        "--max-model-len", str(settings["max_model_len"]),
-        "--gpu-memory-utilization", str(settings["gpu_memory_utilization"]),
-        "--max-num-seqs", str(settings["max_num_seqs"]),
-        "--enable-auto-tool-choice", "--tool-call-parser", "hermes", "--reasoning-parser", "qwen3",
-        "--generation-config", "vllm", "--logprobs-mode", "raw_logprobs",
-        # Every agent turn resends the whole conversation. Prefix caching reuses the KV blocks
-        # of the unchanged history, so only the newest assistant/tool tokens are prefilled.
-        # It is vLLM V1's default; stating it keeps the saved command explicit. Cached blocks
-        # hold the same keys/values, so prompts, sampling, and budgets are unchanged.
-        "--enable-prefix-caching",
-    ] + performance_server_options(settings)
-
-
-def serve(config, dry_run=False):
-    command = server_command(config)
-    key = model_api_key(config, "student")
-    devices = config["inference"].get("cuda_visible_devices")
-    prefix = f"CUDA_VISIBLE_DEVICES={devices} " if devices is not None else ""
-    if dry_run:
-        print(prefix + "VLLM_USE_FLASHINFER_SAMPLER=0 " + shlex.join(command))
-        return
-    from importlib.metadata import version
-
-    # CUDA wheel metadata can append a local build suffix such as +cu129.
-    if sys.platform != "linux" or version("vllm").split("+", 1)[0] != VLLM_VERSION:
-        raise ValueError("Use Linux and the pinned requirements-gpu.txt environment")
-    subprocess.run(command, env=server_environment(config["inference"], key), check=True)
-
-
-def selected_records(config):
-    name = config["data"]["name"]
-    if name not in ("frames", "deepforge"):
-        raise ValueError("Collection supports FRAMES and DeepForge; BrowseComp/GAIA currently support download and inspection")
-    if name == "deepforge" and config["data"].get("split", "train") != "train":
-        raise ValueError("DeepForge collection requires the strict-English SSPO-stratified train split")
-    records, manifest = load_dataset(config["data"], ROOT / config["data"]["directory"], config["data"].get("split"))
-    start, count = config["baseline"]["offset"], config["baseline"]["limit"]
-    if start >= len(records) or start + count > len(records):
-        raise ValueError(f"Requested subset exceeds the {len(records)} downloaded questions")
-    return records[start:start + count], manifest
-
-
-def plan(config):
-    validate_config(config)
-    records, _ = selected_records(config)
-    result = {
-        "student": config["models"]["student"], "revision": config["models"]["student_revision"],
-        "dataset": config["data"]["name"], "split": config["data"].get("split"),
-        "question_ids": [record["id"] for record in records],
-        "attempts_per_question": config["baseline"]["attempts"], "workers": config["baseline"]["workers"],
-        "endpoint": config["inference"]["base_url"],
-        "required_environment": {name: bool(os.environ.get(name)) for name in REQUIRED_ENV},
-        "tools": [tool["function"]["name"] for tool in TOOL_SCHEMAS],
-    }
-    if records and "depth" in records[0]:
-        depths = Counter(record["depth"] for record in records)
-        result["depth_counts"] = {str(depth): depths[depth] for depth in sorted(depths)}
-    return result
-
-
-class Student:
-    def __init__(self, config, directory):
-        import httpx
-        from huggingface_hub import snapshot_download
-        from openai import OpenAI
-        from tokenizers import Tokenizer
-
-        self.config = config
-        self.settings = config["inference"]
-        self.retries = config["tools"]["retries"]
-        base = self.settings["base_url"].rstrip("/")
-        key = model_api_key(config, "student") or "EMPTY"
-        self.http = httpx.Client(headers={"Authorization": "Bearer " + key}, timeout=self.settings["timeout_seconds"])
-        self.root_url = base[:-3]
-        self.client = OpenAI(base_url=base, api_key=key, timeout=self.settings["timeout_seconds"], max_retries=0)
-        response, _ = request_with_retries("student", lambda: self.http.get(self.root_url + "/version"), self.retries)
-        self.server = {"version": response.json()["version"]}
-        if self.server["version"].split("+", 1)[0] != VLLM_VERSION:
-            raise ValueError(f"Expected vLLM {VLLM_VERSION}; start the server using our serve command")
-        models, _ = request_with_retries("student", lambda: self.client.models.list(), self.retries)
-        matches = [model.model_dump(mode="json") for model in models.data if model.id == self.settings["served_model"]]
-        # RL serves a fine-tuned local export of the same architecture/tokenizer;
-        # its server root is that directory rather than the Hub repository.
-        expected_root = config["models"].get("student_served_root") or config["models"]["student"]
-        if not matches or matches[0].get("root") != expected_root:
-            raise ValueError("The running server does not expose the configured student model")
-        # Server restart timestamps and permission IDs are not model identity.
-        self.server["model"] = {key: matches[0].get(key) for key in ("id", "root", "max_model_len")}
-
-        # Save only tokenizer/configuration files; model weights stay in the cluster's HF cache.
-        tokenizer_dir = Path(directory) / "tokenizer"
-        snapshot_download(
-            repo_id=config["models"]["student"], revision=config["models"]["student_revision"],
-            allow_patterns=["tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
-                            "config.json", "generation_config.json", "special_tokens_map.json"],
-            local_dir=tokenizer_dir,
-        )
-        self.tokenizer = Tokenizer.from_file(str(tokenizer_dir / "tokenizer.json"))
-        self.server["tokenizer_files"] = {
-            path.name: file_sha256(path) for path in tokenizer_dir.iterdir() if path.is_file()
-        }
-        self.server["requested_model_revision"] = config["models"]["student_revision"]
-
-    def close(self):
-        self.client.close()
-        self.http.close()
-
-    def generate(self, messages, seed, remaining_tokens, final_turn, required_reasoning=None):
-        template = {"enable_thinking": self.settings["enable_thinking"]}
-        prompt_request = {"model": self.settings["served_model"], "messages": messages,
-                          "tools": TOOL_SCHEMAS, "chat_template_kwargs": template, "add_generation_prompt": True}
-        response, tokenization_attempts = request_with_retries("student_tokenize", lambda: self.http.post(
-            self.root_url + "/tokenize", json=prompt_request,
-        ), self.retries)
-        prompt = response.json()
-        if prompt["max_model_len"] != self.settings["max_model_len"]:
-            raise InfrastructureError("student", "Server context limit differs from configuration")
-        # A retained reasoning field is insufficient if a server's chat template
-        # drops it. Check the exact tokenized input before spending a generation
-        # call; the response below also verifies these are the generation tokens.
-        if required_reasoning and required_reasoning.strip() not in self.tokenizer.decode(prompt["tokens"], skip_special_tokens=False):
-            raise InfrastructureError("student_tokenize", "Retained teacher reasoning is missing from the rendered student prompt")
-        context_left = self.settings["max_model_len"] - prompt["count"]
-        if context_left < 1:
-            return {"context_exhausted": True, "prompt_token_count": prompt["count"],
-                    "prompt_token_ids": prompt["tokens"], "tokenization_attempts": tokenization_attempts}
-        options = {
-            "model": self.settings["served_model"], "tools": TOOL_SCHEMAS,
-            "tool_choice": "none" if final_turn else "auto",
-            "temperature": self.settings["temperature"], "top_p": self.settings["top_p"],
-            "max_tokens": min(context_left, remaining_tokens, self.settings["max_tokens_per_turn"]),
-            "seed": seed, "logprobs": True, "top_logprobs": 0, "stream": False,
-        }
-        extras = {"top_k": self.settings["top_k"], "return_token_ids": True,
-                  "return_prompt_text": True, "chat_template_kwargs": template}
-        response, attempts = request_with_retries("student", lambda: self.client.chat.completions.create(
-            messages=messages, **options, extra_body=extras,
-        ), self.retries)
-        raw = response.model_dump(mode="json")
-        choice = raw["choices"][0]
-        ids = choice.get("token_ids")
-        probabilities = (choice.get("logprobs") or {}).get("content")
-        if not ids or not probabilities or len(ids) != len(probabilities):
-            raise InfrastructureError("student", "Server did not return aligned generated token IDs and log-probabilities")
-        if raw.get("prompt_token_ids") != prompt["tokens"]:
-            raise InfrastructureError("student", "Tokenize and generation endpoints used different prompt tokens")
-        if any(not math.isfinite(item["logprob"]) for item in probabilities):
-            raise InfrastructureError("student", "Server returned invalid token log-probabilities")
-        if not isinstance(raw.get("prompt_text"), str):
-            raise InfrastructureError("student", "Server did not return its rendered ChatML prompt")
-        if self.tokenizer.encode(raw["prompt_text"], add_special_tokens=False).ids != raw["prompt_token_ids"]:
-            raise InfrastructureError("student", "Saved tokenizer does not match the server's prompt tokenization")
-        return {"request_options": {**options, **extras}, "response": raw,
-                "raw_assistant_text": self.tokenizer.decode(ids, skip_special_tokens=False),
-                "tokenization_attempts": tokenization_attempts, "generation_attempts": attempts}
 
 
 def attempt_key(question_id, attempt):
@@ -311,35 +42,301 @@ def attempt_key(question_id, attempt):
     return f"{readable}-{hashlib.sha256(question_id.encode()).hexdigest()[:8]}-a{attempt}"
 
 
-def latest_episode(directory, question_id, attempt):
-    paths = list((Path(directory) / "episodes").glob(attempt_key(question_id, attempt) + "-r*.json.gz"))
-    if not paths:
-        return None, None
-    path = max(paths, key=lambda item: int(item.name.split("-r")[-1].split(".")[0]))
-    return path, load_json(path)
-
-
-def episode_seed(seed, question_id, attempt, turn):
-    value = json_sha256([seed, question_id, attempt, turn])
+def episode_seed(seed, key, attempt, turn):
+    value = hashlib.sha256(json.dumps([seed, key, attempt, turn]).encode()).hexdigest()
     return int(value[:8], 16) % (2 ** 31)
 
 
-def run_episode(config, task, attempt, retry, directory, student, web, stop):
-    settings = config["inference"]
-    path = Path(directory) / "episodes" / f"{attempt_key(task['id'], attempt)}-r{retry}.json.gz"
-    system = (settings["system_prompt"] + f"\nYou have at most {settings['max_tool_calls']} tool calls. "
-              f"A search call may contain up to {config['tools']['max_queries']} queries. "
-              "When tools are exhausted, answer using the information already available.")
-    # Reference answers and URLs stay in the artifact. Only the question enters the actor's prompt.
-    record = {"schema_version": 1, "question_id": task["id"], "attempt": attempt, "retry": retry,
-              "seed": episode_seed(config["seed"], task["id"], attempt, -1), "task": task,
-              "status": "running", "created_at_utc": utc_now(), "final_answer": None,
-              "messages": [{"role": "system", "content": system}, {"role": "user", "content": task["question"]}],
-              "turns": [], "tool_calls": 0, "generated_tokens": 0, "search_queries": 0}
-    save_json(path, record)
-    started = time.monotonic()
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+def validate_config(config):
+    """Fail fast on settings that would waste a GPU session. Sections are checked when present."""
+    def require(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    def counts(section, name, keys):
+        for key in keys:
+            require(type(section[key]) is int and section[key] >= 1, f"{name}.{key} must be a positive integer")
+
+    def server(section, name, revision):
+        require(re.fullmatch(r"[0-9a-f]{40}", revision or ""), f"{name}: pin the model to a full commit hash")
+        require(urlparse(section["base_url"]).path.rstrip("/") == "/v1", f"{name}.base_url must end in /v1")
+        counts(section, name, ("max_model_len", "max_num_seqs", "timeout_seconds", "tensor_parallel_size"))
+        require(0 < section["gpu_memory_utilization"] < 1, f"{name}.gpu_memory_utilization must be in (0, 1)")
+        require(section["temperature"] >= 0 and 0 < section["top_p"] <= 1, f"{name}: invalid sampling settings")
+
+    inference, tools = config["inference"], config["tools"]
+    server(inference, "inference", config["models"]["student_revision"])
+    counts(inference, "inference", ("max_tokens_per_turn", "max_generated_tokens", "max_tool_calls", "max_assistant_turns"))
+    require(0 <= inference.get("top_logprobs", 0) <= 20, "inference.top_logprobs must be 0–20 (vLLM's limit)")
+    counts(tools, "tools", ("search_results", "max_queries", "reader_max_tokens", "reader_chunk_tokens",
+                            "search_timeout_seconds", "browse_timeout_seconds"))
+    require(0 <= tools["reader_overlap_tokens"] < tools["reader_chunk_tokens"], "Reader overlap must be smaller than its chunk")
+    if "baseline" in config:
+        counts(config["baseline"], "baseline", ("limit", "attempts", "workers"))
+        require(type(config["baseline"]["offset"]) is int and config["baseline"]["offset"] >= 0, "baseline.offset must be ≥ 0")
+    if "teacher" in config:
+        teacher = config["teacher"]
+        server(teacher, "teacher", teacher["revision"])
+        counts(teacher, "teacher", ("max_tokens_per_turn",))
+    if "judge" in config:
+        judge, teacher = config["judge"], config.get("teacher", {})
+        server(judge, "judge", judge["revision"])
+        require(0 < judge["max_tokens"] < judge["max_model_len"], "judge.max_tokens must leave room for the prompt")
+        require(0 <= config["grading"]["format_reward_weight"] <= 1, "grading.format_reward_weight must be in [0, 1]")
+        if teacher.get("base_url", "").rstrip("/") == judge["base_url"].rstrip("/"):
+            for key in ("model", "revision", "served_model", "max_model_len"):
+                require(teacher[key] == judge[key], f"teacher and judge share one server but differ in {key}")
+    if "steering" in config:
+        steering = config["steering"]
+        require(steering["estimator"] in ("sampled", "topk"), "steering.estimator must be sampled or topk")
+        require(steering["selection_method"] in ("drift_onset", "max"), "steering.selection_method must be drift_onset or max")
+        require(0 <= steering["action_weight"] <= 1, "steering.action_weight must be in [0, 1]")
+        require(0 <= steering["trim"] < 0.5, "steering.trim must be in [0, 0.5)")
+        require(type(steering["exclude_final_answer_turn"]) is bool, "steering.exclude_final_answer_turn must be true/false")
+        counts(steering, "steering", ("continuations", "workers"))
+        require(0 < steering["acceptance_threshold"] <= 1, "steering.acceptance_threshold must be in (0, 1]")
+
+
+# ---------------------------------------------------------------------------
+# Local vLLM servers
+# ---------------------------------------------------------------------------
+
+def model_api_key(config, role):
+    """API key for a role's server. A teacher/judge pair sharing one server shares one key."""
+    key = os.environ.get(role.upper() + "_API_KEY")
+    if role in ("teacher", "judge") and "teacher" in config and "judge" in config:
+        other = os.environ.get("JUDGE_API_KEY" if role == "teacher" else "TEACHER_API_KEY")
+        if key and other and key != other:
+            raise ValueError("A shared teacher/judge server needs matching TEACHER_API_KEY and JUDGE_API_KEY")
+        key = key or other
+    return key
+
+
+def server_environment(settings, api_key):
+    """FlashInfer's sampler needs nvcc to warm up, so vLLM uses its other GPU sampler (see GCP.md)."""
+    environment = os.environ.copy()
+    environment.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    if settings.get("cuda_visible_devices") is not None:
+        environment["CUDA_VISIBLE_DEVICES"] = settings["cuda_visible_devices"]
+    environment.pop("VLLM_API_KEY", None)
+    if api_key:
+        environment["VLLM_API_KEY"] = api_key
+    return environment
+
+
+def vllm_command(model, revision, settings):
+    """Serve one model with Qwen3's reasoning and tool-call parsers and raw log-probabilities.
+
+    Prefix caching reuses the unchanged conversation history of every agent turn. Requests that
+    ask for prompt log-probabilities (teacher scoring) are recomputed by vLLM, so scoring still
+    sees every position.
+    """
+    endpoint = urlparse(settings["base_url"])
+    if endpoint.hostname not in ("127.0.0.1", "localhost") or endpoint.scheme != "http":
+        raise ValueError("Local serving expects an http://127.0.0.1:PORT/v1 base URL")
+    return [
+        sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+        "--model", model, "--revision", revision, "--tokenizer-revision", revision,
+        "--served-model-name", settings["served_model"], "--host", endpoint.hostname,
+        "--port", str(endpoint.port or 80), "--dtype", settings["dtype"],
+        "--tensor-parallel-size", str(settings["tensor_parallel_size"]),
+        "--max-model-len", str(settings["max_model_len"]),
+        "--gpu-memory-utilization", str(settings["gpu_memory_utilization"]),
+        "--max-num-seqs", str(settings["max_num_seqs"]),
+        "--enable-auto-tool-choice", "--tool-call-parser", "hermes", "--reasoning-parser", "qwen3",
+        "--generation-config", "vllm", "--logprobs-mode", "raw_logprobs", "--enable-prefix-caching",
+        "--enable-chunked-prefill", "--max-num-batched-tokens", str(settings.get("max_num_batched_tokens", 8192)),
+    ]
+
+
+def server_command(config):
+    validate_config(config)
+    return vllm_command(config["models"]["student"], config["models"]["student_revision"], config["inference"])
+
+
+def launch(command, settings, api_key, dry_run=False):
+    """Run a vLLM server in the foreground (or print the command for a dry run)."""
+    devices = settings.get("cuda_visible_devices")
+    if dry_run:
+        print((f"CUDA_VISIBLE_DEVICES={devices} " if devices is not None else "") + shlex.join(command))
+        return
+    from importlib.metadata import version
+
+    # CUDA wheel metadata can append a local build suffix such as +cu129.
+    if sys.platform != "linux" or version("vllm").split("+", 1)[0] != VLLM_VERSION:
+        raise ValueError("Use Linux and the pinned requirements-gpu.txt environment")
+    subprocess.run(command, env=server_environment(settings, api_key), check=True)
+
+
+def serve(config, dry_run=False):
+    launch(server_command(config), config["inference"], model_api_key(config, "student"), dry_run)
+
+
+def load_tokenizer(directory):
+    """The Qwen3 tokenizer saved beside a baseline run (shared by the 8B student and 32B teacher)."""
+    from tokenizers import Tokenizer
+
+    return Tokenizer.from_file(str(Path(directory) / "tokenizer" / "tokenizer.json"))
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+class Endpoint:
+    """An OpenAI-compatible vLLM server for one role; it refuses to talk to the wrong model."""
+
+    def __init__(self, settings, model, api_key, tokenizer=None):
+        import httpx
+        from openai import OpenAI
+
+        self.settings, self.tokenizer = settings, tokenizer
+        self.retries = settings.get("retries", 2)
+        base = settings["base_url"].rstrip("/")
+        self.root_url = base[:-3]
+        self.http = httpx.Client(headers={"Authorization": "Bearer " + (api_key or "EMPTY")},
+                                 timeout=settings["timeout_seconds"])
+        self.client = OpenAI(base_url=base, api_key=api_key or "EMPTY", timeout=settings["timeout_seconds"], max_retries=0)
+        try:
+            version = request_with_retries("server", lambda: self.http.get(self.root_url + "/version"), self.retries)[0]
+            models = request_with_retries("server", lambda: self.client.models.list(), self.retries)[0]
+            match = next((m.model_dump(mode="json") for m in models.data if m.id == settings["served_model"]), {})
+            version = version.json()["version"]
+            if (version.split("+", 1)[0] != VLLM_VERSION or match.get("root") != model
+                    or match.get("max_model_len") != settings["max_model_len"]):
+                raise ValueError(f"{base} is not serving {model} with the configured context; check which server is running")
+        except BaseException:
+            self.close()
+            raise
+        self.identity = {"version": version, "model": model, "max_model_len": settings["max_model_len"]}
+
+    def close(self):
+        self.client.close()
+        self.http.close()
+
+    def chat(self, messages, seed, max_tokens, final_turn=False, required_reasoning=None):
+        """Generate one assistant turn, keeping exact prompt/generated token IDs and raw log-probs.
+
+        With `inference.top_logprobs: k` the student's top-k log-probabilities at every generated
+        position are kept as compact arrays (needed by the top-k divergence estimator).
+        """
+        settings = self.settings
+        template = {"enable_thinking": settings["enable_thinking"]}
+        request = {"model": settings["served_model"], "messages": messages, "tools": TOOL_SCHEMAS,
+                   "chat_template_kwargs": template, "add_generation_prompt": True}
+        response, tokenization_attempts = request_with_retries(
+            "tokenize", lambda: self.http.post(self.root_url + "/tokenize", json=request), self.retries)
+        prompt = response.json()
+        # Teacher reasoning kept in the history must survive the chat template, so check the
+        # rendered prompt itself rather than the message dictionary.
+        if required_reasoning and required_reasoning.strip() not in self.tokenizer.decode(prompt["tokens"], skip_special_tokens=False):
+            raise InfrastructureError("tokenize", "Retained teacher reasoning is missing from the rendered prompt")
+        room = settings["max_model_len"] - prompt["count"]
+        if room < 1:
+            return {"context_exhausted": True, "prompt_token_count": prompt["count"],
+                    "tokenization_attempts": tokenization_attempts}
+        top = settings.get("top_logprobs", 0)
+        options = {"model": settings["served_model"], "tools": TOOL_SCHEMAS, "tool_choice": "none" if final_turn else "auto",
+                   "temperature": settings["temperature"], "top_p": settings["top_p"], "max_tokens": min(room, max_tokens),
+                   "seed": seed, "logprobs": True, "top_logprobs": top, "stream": False}
+        extras = {"top_k": settings["top_k"], "return_token_ids": True, "return_prompt_text": True,
+                  "chat_template_kwargs": template, "return_tokens_as_token_ids": bool(top)}
+        response, attempts = request_with_retries("generate", lambda: self.client.chat.completions.create(
+            messages=messages, **options, extra_body=extras), self.retries)
+        raw = response.model_dump(mode="json")
+        choice = raw["choices"][0]
+        ids, content = choice.get("token_ids"), (choice.get("logprobs") or {}).get("content")
+        if not ids or not content or len(ids) != len(content) or raw.get("prompt_token_ids") != prompt["tokens"]:
+            raise InfrastructureError("generate", "Server did not return aligned prompt/generated token IDs and log-probabilities")
+        step = {"request_options": {**options, **extras}, "response": raw,
+                "raw_assistant_text": self.tokenizer.decode(ids, skip_special_tokens=False),
+                "tokenization_attempts": tokenization_attempts, "generation_attempts": attempts}
+        if top:
+            # vLLM spells each candidate as "token_id:N"; keep k ids and log-probs per position.
+            lists = [entry.pop("top_logprobs") or [] for entry in content]
+            step["top_logprobs"] = {"ids": [[int(item["token"].split(":", 1)[1]) for item in top_k] for top_k in lists],
+                                    "logprobs": [[round(item["logprob"], 5) for item in top_k] for top_k in lists]}
+        return step
+
+
+class Student(Endpoint):
+    def __init__(self, config, directory):
+        from huggingface_hub import snapshot_download
+
+        models = config["models"]
+        # RL serves a fine-tuned local export, whose server root is that directory.
+        super().__init__(config["inference"], models.get("student_served_root") or models["student"],
+                         model_api_key(config, "student"))
+        try:
+            snapshot_download(repo_id=models["student"], revision=models["student_revision"],
+                              allow_patterns=TOKENIZER_FILES, local_dir=Path(directory) / "tokenizer")
+            self.tokenizer = load_tokenizer(directory)
+        except BaseException:
+            self.close()
+            raise
+
+
+# ---------------------------------------------------------------------------
+# Rollout
+# ---------------------------------------------------------------------------
+
+def assistant_message(message):
+    """The assistant message fed back into the chat template, with its reasoning and tool calls."""
+    reply = {"role": "assistant", "content": message.get("content") or ""}
+    reasoning = message.get("reasoning", message.get("reasoning_content"))
+    if reasoning is not None:
+        reply["reasoning"] = reasoning
+    if message.get("tool_calls"):
+        reply["tool_calls"] = message["tool_calls"]
+    return reply
+
+
+def final_answer(content):
+    """(status, answer) for an assistant message without tool calls."""
+    content = (content or "").strip()
+    if any(tag in content for tag in ("<tool_call>", "</tool_call>", "<tool_response>")):
+        return "unparsed_tool_call", None
+    return ("answered", content) if content else ("empty_final_answer", None)
+
+
+def run_tools(record, step, calls, web, max_tool_calls, stop):
+    """Execute a turn's tool calls; each observation becomes a tool message in `record`."""
+    for call in calls:
+        if stop.is_set():
+            return False
+        function, started = call["function"], time.monotonic()
+        if record["tool_calls"] >= max_tool_calls:
+            output = {"observation": {"error": "tool_budget_exhausted"}, "cache": []}
+        else:
+            record["tool_calls"] += 1
+            try:
+                arguments = json.loads(function["arguments"]) if isinstance(function["arguments"], str) else function["arguments"]
+            except (ValueError, TypeError):
+                output = {"observation": {"error": "invalid_arguments", "message": "Arguments must be valid JSON"}, "cache": []}
+            else:
+                output = web.execute(function["name"], arguments)
+        record["search_queries"] += output.get("search_queries", 0)
+        step["tool_results"].append({"tool_call_id": call["id"], "name": function["name"],
+                                     "seconds": time.monotonic() - started, **output})
+        record["messages"].append({"role": "tool", "tool_call_id": call["id"],
+                                   "content": json.dumps(output["observation"], ensure_ascii=False)})
+    return True
+
+
+def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None, required_reasoning=None):
+    """Continue `record` (messages and budget counters) until the model answers or a budget ends.
+
+    `first_turn` numbers the first new turn: 0 for a fresh episode, s*+1 after a teacher turn.
+    Budgets (generated tokens, tool calls, turns) count the whole trajectory, prefix included.
+    """
+    settings, started = config["inference"], time.monotonic()
+    record["status"] = "running"
     try:
-        for turn in range(settings["max_assistant_turns"]):
+        for turn in range(first_turn, settings["max_assistant_turns"]):
             if stop.is_set():
                 record["status"] = "interrupted"
                 break
@@ -349,196 +346,164 @@ def run_episode(config, task, attempt, retry, directory, student, web, stop):
                 break
             final_turn = record["tool_calls"] >= settings["max_tool_calls"] or turn == settings["max_assistant_turns"] - 1
             if final_turn:
-                record["messages"].append({"role": "user", "content": "Final step: no further tools are available. Give your final answer now."})
-            before = len(record["messages"])
-            call_started = time.monotonic()
-            result = student.generate(record["messages"], episode_seed(config["seed"], task["id"], attempt, turn), remaining, final_turn)
+                record["messages"].append({"role": "user", "content": FINAL_STEP})
+            before, call_started = len(record["messages"]), time.monotonic()
+            result = model.chat(record["messages"], episode_seed(config["seed"], seed_key, record["attempt"], turn),
+                                min(remaining, settings["max_tokens_per_turn"]), final_turn, required_reasoning)
             if result.get("context_exhausted"):
-                record["status"] = "context_budget_exhausted"
-                record["next_prompt_token_count"] = result["prompt_token_count"]
-                record["terminal_prompt"] = result
+                record.update(status="context_budget_exhausted", next_prompt_token_count=result["prompt_token_count"])
                 break
-            step = {"turn": turn, "message_count_before": before, "seconds": time.monotonic() - call_started,
-                    "created_at_utc": utc_now(), **result, "tool_results": []}
-            record["turns"].append(step)
             choice = result["response"]["choices"][0]
-            message = choice["message"]
-            assistant = {"role": "assistant", "content": message.get("content") or ""}
-            reasoning = message.get("reasoning", message.get("reasoning_content"))
-            if reasoning is not None:
-                assistant["reasoning"] = reasoning
-            calls = message.get("tool_calls") or []
-            if calls:
-                assistant["tool_calls"] = calls
-            record["messages"].append(assistant)
+            message = assistant_message(choice["message"])
+            step = {"turn": turn, "actor": "student", "message_count_before": before,
+                    "seconds": time.monotonic() - call_started, "created_at_utc": utc_now(), **result, "tool_results": []}
+            record["turns"].append(step)
+            record["messages"].append(message)
             record["generated_tokens"] += len(choice["token_ids"])
-            save_json(path, record)
+            if save:
+                save(record)
             if choice["finish_reason"] == "length":
                 record["status"] = "response_length_limit"
                 break
-            if not calls:
-                content = assistant["content"].strip()
-                if any(tag in content for tag in ("<tool_call>", "</tool_call>", "<tool_response>")):
-                    record["status"] = "unparsed_tool_call"
-                elif content:
-                    record["final_answer"], record["status"] = content, "answered"
-                else:
-                    record["status"] = "empty_final_answer"
+            if not message.get("tool_calls"):
+                record["status"], record["final_answer"] = final_answer(message["content"])
                 break
             if final_turn:
                 record["status"] = "tool_call_after_budget"
                 break
-            for call in calls:
-                if stop.is_set():
-                    record["status"] = "interrupted"
-                    break
-                function = call["function"]
-                tool_started = time.monotonic()
-                if record["tool_calls"] >= settings["max_tool_calls"]:
-                    output = {"observation": {"error": "tool_budget_exhausted"}, "cache": []}
-                else:
-                    record["tool_calls"] += 1
-                    try:
-                        arguments = json.loads(function["arguments"]) if isinstance(function["arguments"], str) else function["arguments"]
-                    except (ValueError, TypeError):
-                        output = {"observation": {"error": "invalid_arguments", "message": "Arguments must be valid JSON"}, "cache": []}
-                    else:
-                        output = web.execute(function["name"], arguments)
-                record["search_queries"] += output.get("search_queries", 0)
-                step["tool_results"].append({"tool_call_id": call["id"], "name": function["name"],
-                                             "seconds": time.monotonic() - tool_started, **output})
-                record["messages"].append({"role": "tool", "tool_call_id": call["id"],
-                                           "content": json.dumps(output["observation"], ensure_ascii=False)})
-                save_json(path, record)
-            if record["status"] == "interrupted":
+            if not run_tools(record, step, message["tool_calls"], web, settings["max_tool_calls"], stop):
+                record["status"] = "interrupted"
                 break
+            if save:
+                save(record)
         else:
             record["status"] = "assistant_turn_budget_exhausted"
     except InfrastructureError as error:
-        record["search_queries"] += error.details.get("search_queries_attempted", 0)
         record["status"], record["error"] = "infrastructure_error", error.details
-    except Exception as error:
-        # Keep a recoverable checkpoint on unexpected failures without logging provider credentials.
-        record["status"] = "infrastructure_error"
-        record["error"] = {"service": "runner", "error_type": type(error).__name__,
-                           "message": "Unexpected runner error; inspect the last saved turn and cluster logs"}
-        raise
     finally:
         record["finished_at_utc"] = utc_now()
         record["seconds"] = time.monotonic() - started
-        save_json(path, record)
+        if save:
+            save(record)
     return record
+
+
+def run_episode(config, task, attempt, retry, directory, student, web, stop):
+    settings = config["inference"]
+    path = Path(directory) / "episodes" / f"{attempt_key(task['id'], attempt)}-r{retry}.json.gz"
+    system = (settings["system_prompt"] + f"\nYou have at most {settings['max_tool_calls']} tool calls. "
+              f"A search call may contain up to {config['tools']['max_queries']} queries. "
+              "When tools are exhausted, answer using the information already available.")
+    # Reference answers stay in the artifact; only the question enters the prompt.
+    record = {"question_id": task["id"], "attempt": attempt, "retry": retry, "task": task,
+              "created_at_utc": utc_now(), "final_answer": None, "turns": [],
+              "messages": [{"role": "system", "content": system}, {"role": "user", "content": task["question"]}],
+              "tool_calls": 0, "generated_tokens": 0, "search_queries": 0}
+    return rollout(config, record, student, web, stop, task["id"], save=lambda r: save_json(path, r))
+
+
+# ---------------------------------------------------------------------------
+# Baseline collection
+# ---------------------------------------------------------------------------
+
+def latest_episode(directory, question_id, attempt):
+    paths = list((Path(directory) / "episodes").glob(attempt_key(question_id, attempt) + "-r*.json.gz"))
+    if not paths:
+        return None, None
+    path = max(paths, key=lambda item: int(item.name.split("-r")[-1].split(".")[0]))
+    return path, load_json(path)
+
+
+def selected_records(config):
+    data = config["data"]
+    if data["name"] not in ("frames", "deepforge"):
+        raise ValueError("Collection supports FRAMES and DeepForge; BrowseComp and GAIA are download/inspect only")
+    records, manifest = load_dataset(data, ROOT / data["directory"], data.get("split"))
+    start, count = config["baseline"]["offset"], config["baseline"]["limit"]
+    if start + count > len(records):
+        raise ValueError(f"Requested subset exceeds the {len(records)} downloaded questions")
+    return records[start:start + count], manifest
+
+
+def plan(config):
+    validate_config(config)
+    records, _ = selected_records(config)
+    result = {"student": config["models"]["student"], "dataset": config["data"]["name"],
+              "questions": len(records), "first_question": records[0]["id"] if records else None,
+              "attempts_per_question": config["baseline"]["attempts"], "workers": config["baseline"]["workers"],
+              "endpoint": config["inference"]["base_url"],
+              "required_environment": {name: bool(os.environ.get(name)) for name in REQUIRED_ENV}}
+    if records and "depth" in records[0]:
+        result["depth_counts"] = dict(sorted(Counter(str(record["depth"]) for record in records).items()))
+    return result
 
 
 def summarize(directory):
     directory = Path(directory)
     run = load_json(directory / "run.json")
     statuses, latest = Counter(), []
-    for task in run["question_ids"]:
+    for question_id in run["question_ids"]:
         for attempt in range(run["attempts"]):
-            _, record = latest_episode(directory, task, attempt)
+            _, record = latest_episode(directory, question_id, attempt)
             statuses[record["status"] if record else "pending"] += 1
             if record:
                 latest.append(record)
-    summary = {
-        "planned_attempts": len(run["question_ids"]) * run["attempts"], "statuses": dict(statuses),
-        "answered": statuses["answered"], "graded": False,
-        "generated_tokens_latest_attempts": sum(item["generated_tokens"] for item in latest),
-        "tool_calls_latest_attempts": sum(item["tool_calls"] for item in latest),
-        "search_queries_latest_attempts": sum(item["search_queries"] for item in latest),
-        "episode_files_including_retries": len(list((directory / "episodes").glob("*.json.gz"))),
-        "updated_at_utc": utc_now(),
-    }
+    summary = {"planned_attempts": len(run["question_ids"]) * run["attempts"], "statuses": dict(statuses),
+               "answered": statuses["answered"],
+               "generated_tokens": sum(item["generated_tokens"] for item in latest),
+               "tool_calls": sum(item["tool_calls"] for item in latest),
+               "search_queries": sum(item["search_queries"] for item in latest),
+               "updated_at_utc": utc_now()}
     save_json(directory / "summary.json", summary)
     return summary
 
 
-def run_baseline(config, directory, resume, environment):
+def run_baseline(config, directory, resume):
+    """Collect (or resume) student episodes; unfinished attempts get a new retry file."""
     from filelock import FileLock
 
     validate_config(config)
-    identity = tool_environment()
     directory = Path(directory)
-    if resume:
-        if not (directory / "run.json").is_file():
-            raise ValueError("Resume requires an existing baseline run")
-    else:
+    if not resume:
         tasks, manifest = selected_records(config)
         directory.mkdir(parents=True, exist_ok=False)
-    source_hashes = {path.name: file_sha256(path) for path in sorted((ROOT / "src").glob("*.py"))}
+        (directory / "episodes").mkdir()
+        save_json(directory / "config.json", config)
+        save_json(directory / "data_manifest.json", manifest)
+        save_bytes(directory / "inputs.jsonl", "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in tasks).encode())
+        save_json(directory / "run.json", {"stage": "baseline", "created_at_utc": utc_now(),
+                                           "question_ids": [t["id"] for t in tasks], "attempts": config["baseline"]["attempts"]})
+    elif not (directory / "run.json").is_file():
+        raise ValueError("Resume requires an existing baseline run")
     with FileLock(str(directory / ".run.lock"), timeout=0):
-        if resume:
-            run = load_json(directory / "run.json")
-            if run["config_sha256"] != json_sha256(config) or run["reader"] != identity:
-                raise ValueError("Configuration or reader changed; start a new run")
-            if run["source_sha256"] != source_hashes:
-                for name in source_hashes:
-                    shutil.copyfile(ROOT / "src" / name, directory / "source" / name)
-                run["source_sha256"] = source_hashes
-                save_json(directory / "run.json", run)
-                save_provenance(directory, environment)
-            inputs = directory / "inputs.jsonl"
-            if file_sha256(inputs) != run["inputs_sha256"]:
-                raise ValueError("Saved baseline input records changed")
-            tasks = [json.loads(line) for line in inputs.read_text(encoding="utf-8").splitlines()]
-        else:
-            (directory / "episodes").mkdir()
-            (directory / "source").mkdir()
-            for name in source_hashes:
-                shutil.copyfile(ROOT / "src" / name, directory / "source" / name)
-            save_json(directory / "config.json", config)
-            save_json(directory / "environment.json", environment)
-            save_provenance(directory, environment)
-            save_json(directory / "data_manifest.json", manifest)
-            save_json(directory / "tool_schemas.json", TOOL_SCHEMAS)
-            save_bytes(directory / "inputs.jsonl", "".join(json.dumps(task, ensure_ascii=False) + "\n" for task in tasks).encode("utf-8"))
-            run = {"schema_version": 1, "stage": "baseline", "created_at_utc": utc_now(),
-                   "question_ids": [task["id"] for task in tasks], "attempts": config["baseline"]["attempts"],
-                   "config_sha256": json_sha256(config), "source_sha256": source_hashes,
-                   "inputs_sha256": file_sha256(directory / "inputs.jsonl"), "reader": identity,
-                   "server": None, "status": "initializing"}
-            save_json(directory / "run.json", run)
-        student, web = None, None
-        stop = threading.Event()
+        run = load_json(directory / "run.json")
+        tasks = [json.loads(line) for line in (directory / "inputs.jsonl").read_text(encoding="utf-8").splitlines()]
+        student, web, stop = None, None, threading.Event()
         try:
             student = Student(config, directory)
-            if run["server"] is not None and run["server"] != student.server:
-                raise ValueError("Student server identity or tokenizer changed; start a new run")
-            run["server"], run["status"] = student.server, "running"
-            save_json(directory / "run.json", run)
             web = WebTools(config["tools"], directory / "tool_cache")
+            save_provenance(directory, "baseline", {"student_server": student.identity, "reader": web.identity})
             jobs = []
             for task in tasks:
                 for attempt in range(run["attempts"]):
                     _, previous = latest_episode(directory, task["id"], attempt)
-                    if previous is None or previous["status"] in RETRY_STATUSES:
+                    if previous is None or previous["status"] in UNFINISHED:
                         jobs.append((task, attempt, 0 if previous is None else previous["retry"] + 1))
-            pool = ThreadPoolExecutor(max_workers=config["baseline"]["workers"])
-            futures = []
-            try:
-                futures = [pool.submit(run_episode, config, task, attempt, retry, directory, student, web, stop)
-                           for task, attempt, retry in jobs]
-                for future in as_completed(futures):
-                    record = future.result()
-                    print(f"{record['question_id']} attempt {record['attempt']}: {record['status']}", flush=True)
-            finally:
-                stop.set()
-                pool.shutdown(wait=True, cancel_futures=True)
-            run["status"] = "finished"
-        except BaseException:
-            run["status"] = "interrupted_or_error"
-            raise
+            with ThreadPoolExecutor(max_workers=config["baseline"]["workers"]) as pool:
+                try:
+                    futures = [pool.submit(run_episode, config, task, attempt, retry, directory, student, web, stop)
+                               for task, attempt, retry in jobs]
+                    for future in as_completed(futures):
+                        record = future.result()
+                        print(f"{record['question_id']} attempt {record['attempt']}: {record['status']}", flush=True)
+                finally:
+                    stop.set()
         finally:
             if web is not None:
                 web.close()
             if student is not None:
                 student.close()
-            # Exact prompts make episodes large; read them once at shutdown, not after every question.
             summary = summarize(directory)
-            if run["status"] == "finished" and any(summary["statuses"].get(status, 0) for status in RETRY_STATUSES | {"pending"}):
-                run["status"] = "needs_resume"
-            run["updated_at_utc"] = utc_now()
-            save_json(directory / "run.json", run)
         return summary
 
 
@@ -547,8 +512,6 @@ def show_trajectory(directory, question_id, attempt=0, chatml=False, turn=-1):
     if record is None:
         raise ValueError("No saved trajectory for that question and attempt")
     if chatml:
-        if not record["turns"] or not -len(record["turns"]) <= turn < len(record["turns"]):
-            raise ValueError("No such saved assistant turn")
         step = record["turns"][turn]
         print(step["response"]["prompt_text"] + step["raw_assistant_text"], end="")
     else:

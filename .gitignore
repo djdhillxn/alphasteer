@@ -10,3 +10,8 @@ __pycache__/
 
 # Keep working documentation local until it is ready to publish.
 *.md
+
+home/
+runs-old/
+runs.zip
+*.pdf

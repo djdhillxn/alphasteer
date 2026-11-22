@@ -16,6 +16,7 @@ separate processes: rollout (policy vLLM server) -> grade (judge vLLM server)
 completion in round.json, so rerunning `main.py rl` resumes where it stopped.
 """
 
+import copy
 import json
 import math
 import os
@@ -31,13 +32,13 @@ from pathlib import Path
 
 from agent import ROOT, Student, attempt_key, model_api_key, server_command, server_environment, utc_now
 from data import file_sha256, json_sha256, load_json, read_jsonl, save_bytes, save_json, save_provenance
-from main import environment_info, load_config
+from main import load_config
 
 
 # Sections of the collection configuration that define the student loop,
 # tools, judge, and reward. RL inherits them unchanged so rewards stay
 # comparable with the steering runs that produced the SFT data.
-INHERITED_SECTIONS = ("models", "training", "inference", "baseline", "teacher", "steering", "judge", "grading", "tools")
+INHERITED_SECTIONS = ("models", "inference", "baseline", "teacher", "steering", "judge", "grading", "tools")
 UNFINISHED = {"pending", "running", "interrupted", "infrastructure_error"}
 
 # The configured mixed group deliberately applies the same sequence-level RLOO
@@ -116,83 +117,44 @@ def owned_checkpoint(runtime, path, folder):
             and path.name.startswith("round-") and path.name[6:].replace("-update-", "").isdigit())
 
 
-def relocate(path):
-    """Saved artifacts record absolute paths from the collecting machine."""
-    path = Path(path)
-    if path.is_file():
-        return path
-    parts = path.parts
-    if "runs" in parts:
-        index = len(parts) - 1 - parts[::-1].index("runs")
-        moved = ROOT.joinpath(*parts[index:])
-        if moved.is_file():
-            return moved
-    raise ValueError(f"Missing source artifact: {path}")
-
-
 # ---------------------------------------------------------------------------
 # Prompts: one per accepted teacher intervention in the SFT export
 # ---------------------------------------------------------------------------
 
 def build_prompts(runtime):
-    """Index the drift points of every SFT teacher record, with integrity checks."""
+    """Index the intervention turn of every SFT teacher record."""
     data_dir, _ = sft_paths(runtime)
     manifest = load_json(data_dir / "manifest.json")
-    if manifest.get("stage") != "training_data" or file_sha256(data_dir / "turns.jsonl") != manifest.get("turns_sha256"):
-        raise ValueError("SFT data changed after preparation")
-    sft = load_json(ROOT / runtime["rl"]["sft_config"])
-    if manifest.get("collection_config", {}).get("sources") != sft.get("sources"):
-        raise ValueError("SFT sources differ from the prepared export")
-    if "models" in runtime and any(runtime["models"].get(key) != manifest["student"].get(key)
-                                    for key in ("student", "student_revision", "teacher", "teacher_revision")):
-        raise ValueError("RL base models differ from the SFT collection models")
     prompts, seen = [], set()
     for record in read_jsonl(data_dir / "turns.jsonl"):
-        if record["kind"] != "teacher":
-            continue
-        source = record["source"]["files"]["candidate"]
-        path = relocate(source["path"])
-        if file_sha256(path) != source["sha256"]:
-            raise ValueError(f"Candidate artifact changed: {path}")
+        source = record["source"]
+        path = ROOT / source["run"] / source["candidate_file"]
         candidate = load_json(path)
-        if candidate.get("status") != "completed" or not (candidate.get("validation") or {}).get("accepted"):
-            raise ValueError(f"SFT candidate is not an accepted intervention: {path}")
         if runtime["rl"].get("include_teacher_trajectory") and guided_member(candidate) is None:
             raise ValueError(f"No successful steered trajectory is available: {path}")
-        selection = candidate["selection"]
-        if (selection["prompt_token_ids"] != record["prompt_token_ids"]
-                or candidate["teacher_intervention"]["response"]["choices"][0]["token_ids"] != record["response_token_ids"]):
-            raise ValueError(f"SFT record does not match its candidate: {path}")
-        if len(candidate["spliced_state"]["spliced_turns"]) != selection["selected_turn"] + 1:
-            raise ValueError(f"Unexpected spliced state in {path}")
-        key = f"{attempt_key(candidate['question_id'], candidate['attempt'])}-{source['sha256'][:8]}"
-        if key in seen:
-            continue
-        seen.add(key)
-        prompts.append({"key": key, "question_id": candidate["question_id"], "attempt": candidate["attempt"],
-                        "selected_turn": selection["selected_turn"],
-                        "candidate": str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path),
-                        "candidate_sha256": source["sha256"]})
+        key = f"{source['alias']}-{attempt_key(candidate['question_id'], candidate['attempt'])}"
+        if key not in seen:
+            seen.add(key)
+            prompts.append({"key": key, "question_id": candidate["question_id"], "attempt": candidate["attempt"],
+                            "selected_turn": candidate["selection"]["selected_turn"],
+                            "candidate": str(path.relative_to(ROOT))})
     if not prompts:
         raise ValueError("The SFT export contains no teacher interventions")
     return prompts, manifest
 
 
 def load_candidate(prompt):
-    path = Path(prompt["candidate"])
-    return load_json(path if path.is_absolute() else ROOT / path)
+    return load_json(ROOT / prompt["candidate"])
 
 
 def guided_member(candidate):
     """Teacher turn + first judged-correct continuation, as exact per-turn tokens."""
-    selection, spliced = candidate["selection"], candidate["spliced_state"]
-    boundary = len(spliced["spliced_turns"])
     for continuation in candidate.get("continuations") or []:
         grade = continuation.get("grade") or {}
         if grade.get("status") == "graded" and grade["verdict"]["correct"]:
             teacher = candidate["teacher_intervention"]["response"]["choices"][0]["token_ids"]
-            turns = [{"prompt_token_ids": selection["prompt_token_ids"], "response_token_ids": teacher}]
-            for step in continuation["turns"][boundary:]:
+            turns = [{"prompt_token_ids": candidate["prefix"]["prompt_token_ids"], "response_token_ids": teacher}]
+            for step in continuation["turns"]:
                 turns.append({"prompt_token_ids": step["response"]["prompt_token_ids"],
                               "response_token_ids": step["response"]["choices"][0]["token_ids"]})
             return {"kind": "teacher", "reward": float(grade["task_reward"]), "correct": True,
@@ -267,9 +229,7 @@ def init_run(runtime, config_path):
     save_json(output / "config.json", rl)
     save_json(output / "runtime.json", runtime)
     save_json(output / "prompts.json", prompts)
-    environment = environment_info("rl")
-    save_json(output / "environment.json", environment)
-    save_provenance(output, environment)
+    save_provenance(output, "rl")
     run = {"schema_version": 1, "stage": "rl", "created_at_utc": utc_now(), "config_path": str(config_path),
            "config_sha256": json_sha256(rl), "runtime_sha256": json_sha256(runtime),
            "sft_data_sha256": manifest["turns_sha256"], "sft_final": str(sft_final),
@@ -321,24 +281,21 @@ def rollout_path(runtime, round_index, key, k):
 # ---------------------------------------------------------------------------
 
 def rollout_one(runtime, round_index, prompt, candidate, k, student, web, stop):
-    from steering import run_student_continuation
+    """One fresh student trajectory from the clean prefix h_{s*}, before the teacher's turn."""
+    from agent import rollout
 
-    selection = candidate["selection"]
-    prefix_turns = candidate["spliced_state"]["spliced_turns"][:-1]
+    prefix = candidate["prefix"]
     seed_key = f"{prompt['key']}:rl:{runtime['experiment']}:r{round_index}:k{k}"
     record = None
     for retry in range(runtime["rl"].get("rollout_retries", 2) + 1):
-        record = run_student_continuation(
-            config=runtime, task=candidate["task"], question_id=prompt["question_id"], attempt=prompt["attempt"],
-            continuation_idx=k, initial_messages=selection["steering_messages"], initial_turns=prefix_turns,
-            initial_tool_calls=selection["prefix_tool_calls"],
-            initial_generated_tokens=selection["prefix_generated_tokens"],
-            initial_search_queries=selection["prefix_search_queries"],
-            student=student, web=web, stop=stop, seed_key=seed_key)
+        record = {"question_id": prompt["question_id"], "attempt": prompt["attempt"], "task": candidate["task"],
+                  "final_answer": None, "turns": [],
+                  **copy.deepcopy({key: prefix[key] for key in ("messages", "tool_calls", "search_queries", "generated_tokens")})}
+        record = rollout(runtime, record, student, web, stop, seed_key, prompt["selected_turn"])
         if record["status"] not in UNFINISHED or stop.is_set():
             break
     record["rl"] = {"round": round_index, "prompt_key": prompt["key"], "sample": k, "retries": retry,
-                    "prefix_turns": len(prefix_turns), "policy": runtime["models"].get("student_served_root")}
+                    "prefix_turns": 0, "policy": runtime["models"].get("student_served_root")}
     record["grade"] = None
     save_json(rollout_path(runtime, round_index, prompt["key"], k), record)
     return record["status"]
@@ -388,20 +345,9 @@ def rollout_round(runtime, prompts, state):
 # ---------------------------------------------------------------------------
 
 def grade_record(judge, runtime, record):
-    from grading import format_assessment
+    from grading import grade
 
-    weight = runtime["grading"]["format_reward_weight"]
-    fmt = format_assessment(record)
-    if record["status"] != "answered":
-        return {"status": "graded", "method": "no_final_answer", "request": None, "response": None,
-                "verdict": {"correct": False, "extracted_answer": None,
-                            "reason": "No completed final answer: " + record["status"]},
-                "format": fmt, "task_reward": weight * int(fmt["valid"])}
-    grade = judge.evaluate(record)
-    grade["format"] = fmt
-    if grade["status"] == "graded":
-        grade["task_reward"] = int(grade["verdict"]["correct"]) + weight * int(fmt["valid"])
-    return grade
+    return grade(runtime, judge, record)
 
 
 def grade_round(runtime, state):
@@ -575,13 +521,10 @@ def policy_server_command(runtime, model_path):
 
 
 def judge_command(runtime):
-    from grading import judge_server_command, judge_shares_teacher_server
+    """The judge shares the teacher's Qwen3-32B server."""
+    from teacher import teacher_command
 
-    if judge_shares_teacher_server(runtime):
-        from steering import teacher_server_command
-
-        return teacher_server_command(runtime), runtime["teacher"]
-    return judge_server_command(runtime), runtime["judge"]
+    return teacher_command(runtime), runtime["teacher"]
 
 
 class ManagedServer:

@@ -12,8 +12,8 @@ from pathlib import Path
 
 import torch
 
-from data import file_sha256, json_sha256, load_json, read_jsonl, save_json, save_provenance
-from main import ROOT, environment_info, load_config
+from data import json_sha256, load_json, read_jsonl, save_json, save_provenance
+from main import ROOT, load_config
 
 
 def validate_sft_config(config):
@@ -42,23 +42,12 @@ def validate_sft_config(config):
 
 
 def load_sft_data(config):
-    """Load the prepared buffer once; verify integrity and training compatibility.
-
-    Source checksums, acceptance, and deduplication belong to data
-    preparation. Here we verify the saved export has not changed and still fits
-    this run, without re-exporting or consulting the original collection runs.
-    """
+    """Load the prepared buffer; refuse sequences that would need truncation."""
     directory = ROOT / Path(config["data_output"]).expanduser()
     manifest = load_json(directory / "manifest.json")
-    if manifest.get("stage") != "training_data" or file_sha256(directory / "turns.jsonl") != manifest.get("turns_sha256"):
-        raise ValueError("Invalid or modified prepared SFT data")
-    collection = manifest.get("collection_config", {})
-    if config.get("sources") != collection.get("sources"):
-        raise ValueError("SFT sources changed; run prepare-sft with a new data_output")
     records = read_jsonl(directory / "turns.jsonl")
-    if not records or any(record["kind"] != "teacher" or not record["prompt_token_ids"]
-                          or not record["response_token_ids"] for record in records):
-        raise ValueError("SFT requires a nonempty buffer of full teacher interventions")
+    if not records or any(record["kind"] != "teacher" for record in records):
+        raise ValueError("SFT requires a nonempty buffer of teacher interventions")
     if any(len(record["prompt_token_ids"]) + len(record["response_token_ids"]) > config["max_sequence_tokens"]
            for record in records):
         raise ValueError("A saved sequence exceeds max_sequence_tokens; truncation would change its context")
@@ -183,13 +172,9 @@ def run_training(config, resume_from=None):
             output.mkdir(parents=True, exist_ok=False)
             save_json(output / "config.json", config)
             save_json(output / "data_manifest.json", manifest)
-            environment = environment_info("sft")
-            save_json(output / "environment.json", environment)
-            save_provenance(output, environment)
+        save_provenance(output, "sft")
         models = manifest["student"]
         local_model = snapshot_download(repo_id=models["student"], revision=models["student_revision"])
-        if file_sha256(Path(local_model) / "tokenizer.json") != manifest["tokenizer_sha256"]:
-            raise ValueError("Training tokenizer differs from the one that produced these exact saved token IDs")
         batch_size = config["batch_size"]
         steps_per_epoch = math.ceil(len(records) / batch_size)
         total_steps = steps_per_epoch * config["epochs"]

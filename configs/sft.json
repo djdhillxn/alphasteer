@@ -1,18 +1,14 @@
 {
-  "experiment": "deepforge_8b_sft_v1",
+  "experiment": "deepforge_8b_sft",
   "seed": 42,
   "sources": [
     {
-      "alias": "newmix_action50",
-      "run": "runs/deepforge-qwen3-8b-100-32b-newmix-steering-action50"
-    },
-    {
-      "alias": "newmix_action75",
-      "run": "runs/deepforge-qwen3-8b-100-32b-newmix-steering-action75"
+      "alias": "deepforge",
+      "run": "runs/deepforge-8b-steering"
     }
   ],
-  "data_output": "runs/deepforge-8b-sft-v1",
-  "checkpoint_output": "checkpoints/deepforge-8b-sft-v1",
+  "data_output": "runs/deepforge-8b-sft",
+  "checkpoint_output": "checkpoints/deepforge-8b-sft",
   "batch_size": 5,
   "epochs": 3,
   "learning_rate": 1e-05,

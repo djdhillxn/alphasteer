@@ -388,17 +388,25 @@ def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None,
     return record
 
 
-def run_episode(config, task, attempt, retry, directory, student, web, stop):
+def new_episode(config, task, attempt, retry=0):
+    """A fresh episode record: the student's system prompt (with its budgets) and the question.
+
+    Baseline collection and RL start every trajectory from this same state.
+    """
     settings = config["inference"]
-    path = Path(directory) / "episodes" / f"{attempt_key(task['id'], attempt)}-r{retry}.json.gz"
     system = (settings["system_prompt"] + f"\nYou have at most {settings['max_tool_calls']} tool calls. "
               f"A search call may contain up to {config['tools']['max_queries']} queries. "
               "When tools are exhausted, answer using the information already available.")
     # Reference answers stay in the artifact; only the question enters the prompt.
-    record = {"question_id": task["id"], "attempt": attempt, "retry": retry, "task": task,
-              "created_at_utc": utc_now(), "final_answer": None, "turns": [],
-              "messages": [{"role": "system", "content": system}, {"role": "user", "content": task["question"]}],
-              "tool_calls": 0, "generated_tokens": 0, "search_queries": 0}
+    return {"question_id": task["id"], "attempt": attempt, "retry": retry, "task": task,
+            "created_at_utc": utc_now(), "final_answer": None, "turns": [],
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": task["question"]}],
+            "tool_calls": 0, "generated_tokens": 0, "search_queries": 0}
+
+
+def run_episode(config, task, attempt, retry, directory, student, web, stop):
+    path = Path(directory) / "episodes" / f"{attempt_key(task['id'], attempt)}-r{retry}.json.gz"
+    record = new_episode(config, task, attempt, retry)
     return rollout(config, record, student, web, stop, task["id"], save=lambda r: save_json(path, r))
 
 

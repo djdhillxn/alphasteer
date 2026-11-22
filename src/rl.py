@@ -1,22 +1,30 @@
-"""On-policy RLOO post-training from teacher-identified drift points.
+"""On-policy group RL (RLOO) for the search agent on fresh DeepForge questions.
 
-Every SFT record marks the drift turn s* of a failed student episode. RL restarts
-the current policy at the clean prefix h_{s*} -- before the teacher's turn -- so
-the student makes the critical decision itself, samples K complete trajectories
-with the live tools, and the judge scores them with the collection reward
-(correct + format_reward_weight * format_valid). Optionally, the accepted
-teacher trajectory (teacher turn plus its judged-correct continuation) joins
-each group as one extra, off-policy member. Advantages are leave-one-out:
+A round takes `prompts_per_round` questions from the RL pool and samples G =
+`rollouts_per_prompt` complete trajectories for each one from the current policy,
+with the live tools, starting from the question exactly as baseline collection
+does. The judge marks each final answer, and the reward is that verdict alone:
+r = 1 if correct, else 0. Advantages are leave-one-out within a question's group:
 
     A_i = r_i - mean_{j != i} r_j          (no std normalization)
 
-One GPU holds one large model at a time, so each round runs as phases in
-separate processes: rollout (policy vLLM server) -> grade (judge vLLM server)
--> build batch -> train (torchrun src/rl_trainer.py). Each phase records its
+A group whose rewards are all equal (every rollout right, or every rollout wrong)
+has A = 0 for every member, so it carries no learning signal and is skipped.
+Prompt and tool-observation tokens are context; only the policy's own tokens
+(reasoning, tool calls, answer) are trained.
+
+The pool is a slice of the DeepForge training split (never an evaluation
+benchmark), minus the questions of an SFT buffer, so RL does not revisit states
+SFT already fit. Rollouts sample at temperature 1 with no top-k/top-p, so the raw
+log-probabilities vLLM returns are the sampling policy's; the trainer uses them
+for its importance correction (see rl_trainer.py).
+
+One GPU holds one large model at a time, so each round still runs as phases in
+separate processes: rollout (policy vLLM server) -> grade (judge vLLM server) ->
+build batch -> train (torchrun src/rl_trainer.py). Each phase records its
 completion in round.json, so rerunning `main.py rl` resumes where it stopped.
 """
 
-import copy
 import json
 import math
 import os
@@ -27,60 +35,63 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from agent import ROOT, Student, attempt_key, model_api_key, server_command, server_environment, utc_now
-from data import file_sha256, json_sha256, load_json, read_jsonl, save_bytes, save_json, save_provenance
+from agent import (ROOT, UNFINISHED, Student, attempt_key, model_api_key, new_episode, rollout, server_command,
+                   server_environment, utc_now)
+from data import load_json, read_jsonl, save_bytes, save_json, save_provenance
 from main import load_config
 
 
-# Sections of the collection configuration that define the student loop,
-# tools, judge, and reward. RL inherits them unchanged so rewards stay
-# comparable with the steering runs that produced the SFT data.
-INHERITED_SECTIONS = ("models", "inference", "baseline", "teacher", "steering", "judge", "grading", "tools")
-UNFINISHED = {"pending", "running", "interrupted", "infrastructure_error"}
+# Sections of the collection configuration that define the student loop, the
+# training pool, tools, judge, and grading. RL inherits them unchanged so its
+# rewards mean the same as in collection. The teacher section is only there
+# because the judge shares the teacher's Qwen3-32B server.
+INHERITED_SECTIONS = ("models", "data", "inference", "teacher", "judge", "grading", "tools")
 
-# The configured mixed group deliberately applies the same sequence-level RLOO
-# surrogate to fresh student suffixes and the saved successful steered suffix.
-# The latter is a demonstration, not a fresh sample from the current policy;
-# there is no separate imitation term or teacher-specific importance correction.
+# Rollouts sample from the raw policy: temperature 1, no top-k/top-p truncation.
+# The log-probabilities vLLM returns (--logprobs-mode raw_logprobs) are then the
+# probabilities the tokens were actually sampled with, which the trainer's
+# importance weights rely on. Qwen3's recommended 0.6/0.95/20 stays for evaluation.
+ROLLOUT_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": -1}
 
 
 def validate_rl_config(rl):
-    for key in ("base_config", "sft_config", "output", "checkpoint_output"):
+    for key in ("base_config", "output", "checkpoint_output"):
         if not isinstance(rl.get(key), str) or not rl[key].strip():
             raise ValueError(f"RL requires a nonempty {key}")
-    for key in ("rollouts_per_prompt", "prompts_per_round", "epochs", "updates_per_round",
-                "max_sequence_tokens", "rollout_workers", "server_start_timeout_seconds"):
+    for key in ("initial_policy", "exclude_sft_data"):
+        if rl.get(key) is not None and (not isinstance(rl[key], str) or not rl[key].strip()):
+            raise ValueError(f"{key} must be null or a path")
+    questions = rl.get("questions") or {}
+    if (type(questions.get("offset")) is not int or questions["offset"] < 0
+            or type(questions.get("limit")) is not int or questions["limit"] < 1):
+        raise ValueError("questions needs an integer offset >= 0 and limit >= 1")
+    for key in ("rollouts_per_prompt", "prompts_per_round", "epochs", "max_sequence_tokens", "rollout_workers",
+                "server_start_timeout_seconds"):
         if type(rl.get(key)) is not int or rl[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
+    # RLOO needs at least two members per group to form a leave-one-out baseline.
+    if rl["rollouts_per_prompt"] < 2:
+        raise ValueError("rollouts_per_prompt must be at least 2")
     for key in ("rollout_retries", "lr_warmup_steps"):
-        if type(rl.get(key, 0)) is not int or rl.get(key, 0) < 0:
+        if type(rl.get(key)) is not int or rl[key] < 0:
             raise ValueError(f"{key} must be a nonnegative integer")
-    for key in ("include_teacher_trajectory", "skip_zero_variance_groups", "carry_optimizer_state",
-                "keep_round_policies", "keep_resume_checkpoints"):
+    for key in ("carry_optimizer_state", "optimizer_offload", "keep_round_policies", "keep_resume_checkpoints"):
         if type(rl.get(key)) is not bool:
             raise ValueError(f"{key} must be true or false")
-    for key, positive in (("learning_rate", True), ("clip_ratio", True), ("clip_grad", True),
-                          ("kl_coef", False), ("weight_decay", False)):
+    for key, positive in (("learning_rate", True), ("clip_grad", True), ("weight_decay", False)):
         value = rl.get(key)
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or (positive and value == 0):
             raise ValueError(f"Invalid {key}")
-    if not 0 <= rl.get("max_failed_fraction", 0.2) < 1:
+    if type(rl.get("tis_cap")) not in (int, float) or not math.isfinite(rl["tis_cap"]) or rl["tis_cap"] < 1:
+        raise ValueError("tis_cap must be a finite number >= 1")
+    if type(rl.get("max_failed_fraction")) not in (int, float) or not 0 <= rl["max_failed_fraction"] < 1:
         raise ValueError("max_failed_fraction must be in [0, 1)")
-    if rl["clip_ratio"] >= 1:
-        raise ValueError("clip_ratio must be smaller than 1")
-    if type(rl.get("optimizer_offload", True)) is not bool:
-        raise ValueError("optimizer_offload must be true or false")
-    if rl.get("lr_scheduler_type", "constant") not in ("constant", "cosine"):
+    if rl.get("lr_scheduler_type") not in ("constant", "cosine"):
         raise ValueError("lr_scheduler_type must be constant or cosine")
-    temperature = rl.get("rollout_temperature")
-    if temperature is not None and (type(temperature) not in (int, float) or not 0 < temperature <= 2):
-        raise ValueError("rollout_temperature must be null or in (0, 2]")
-    # RLOO needs at least two members per group to form a leave-one-out baseline.
-    if rl["rollouts_per_prompt"] + int(rl["include_teacher_trajectory"]) < 2:
-        raise ValueError("Use at least 2 rollouts per prompt, or 1 plus the teacher trajectory")
 
 
 def load_rl_config(path, experiment=None, seed=None):
@@ -89,15 +100,11 @@ def load_rl_config(path, experiment=None, seed=None):
     validate_rl_config(rl)
     base = load_json(ROOT / rl["base_config"])
     runtime = {key: json.loads(json.dumps(base[key])) for key in INHERITED_SECTIONS}
+    if runtime["data"]["name"] != "deepforge":
+        raise ValueError("RL trains on DeepForge; evaluation benchmarks stay out of training")
     runtime.update(experiment=rl["experiment"], seed=rl["seed"], rl=rl)
-    if rl.get("rollout_temperature") is not None:
-        runtime["inference"]["temperature"] = rl["rollout_temperature"]
+    runtime["inference"].update(ROLLOUT_SAMPLING)
     return runtime
-
-
-def sft_paths(runtime):
-    sft = load_json(ROOT / runtime["rl"]["sft_config"])
-    return (ROOT / sft["data_output"]).resolve(), (ROOT / sft["checkpoint_output"] / "final").resolve()
 
 
 def output_paths(runtime):
@@ -108,136 +115,106 @@ def output_paths(runtime):
 def owned_checkpoint(runtime, path, folder):
     """Recognize only direct round exports/states owned by this RL run.
 
-    A skipped round can carry the SFT directory forward as its policy. Never
-    infer ownership from its presence in round.json: that would delete SFT.
+    A skipped round carries the previous policy forward, which for early rounds is
+    the initial policy (the base model or an SFT export). Never infer ownership from
+    a path's presence in round.json: that would delete the initial policy.
     """
     path = Path(path)
     parent = output_paths(runtime)[1] / folder
     return (not path.is_symlink() and path.resolve().parent == parent.resolve()
-            and path.name.startswith("round-") and path.name[6:].replace("-update-", "").isdigit())
+            and path.name.startswith("round-") and path.name[6:].isdigit())
 
 
 # ---------------------------------------------------------------------------
-# Prompts: one per accepted teacher intervention in the SFT export
+# The question pool and the starting policy
 # ---------------------------------------------------------------------------
 
-def build_prompts(runtime):
-    """Index the intervention turn of every SFT teacher record."""
-    data_dir, _ = sft_paths(runtime)
-    manifest = load_json(data_dir / "manifest.json")
-    prompts, seen = [], set()
-    for record in read_jsonl(data_dir / "turns.jsonl"):
-        source = record["source"]
-        path = ROOT / source["run"] / source["candidate_file"]
-        candidate = load_json(path)
-        if runtime["rl"].get("include_teacher_trajectory") and guided_member(candidate) is None:
-            raise ValueError(f"No successful steered trajectory is available: {path}")
-        key = f"{source['alias']}-{attempt_key(candidate['question_id'], candidate['attempt'])}"
-        if key not in seen:
-            seen.add(key)
-            prompts.append({"key": key, "question_id": candidate["question_id"], "attempt": candidate["attempt"],
-                            "selected_turn": candidate["selection"]["selected_turn"],
-                            "candidate": str(path.relative_to(ROOT))})
-    if not prompts:
-        raise ValueError("The SFT export contains no teacher interventions")
-    return prompts, manifest
+def rl_questions(runtime):
+    """The RL pool: a slice of the DeepForge training split, minus the questions in the SFT buffer.
+
+    Returns (tasks, number excluded). The slice is explicit in the config, so RL questions can
+    be kept apart from the questions used for steering collection.
+    """
+    from data import load_dataset
+
+    data, rl = runtime["data"], runtime["rl"]
+    records, _ = load_dataset(data, ROOT / data["directory"], data.get("split"))
+    start, count = rl["questions"]["offset"], rl["questions"]["limit"]
+    if start + count > len(records):
+        raise ValueError(f"The RL slice exceeds the {len(records)} questions of the DeepForge split")
+    pool = records[start:start + count]
+    excluded = set()
+    if rl.get("exclude_sft_data"):
+        turns = ROOT / Path(rl["exclude_sft_data"]).expanduser() / "turns.jsonl"
+        excluded = {record["source"]["question_id"] for record in read_jsonl(turns)}
+    tasks = [task for task in pool if task["id"] not in excluded]
+    if not tasks:
+        raise ValueError("The RL pool is empty after excluding SFT questions")
+    return tasks, len(pool) - len(tasks)
 
 
-def load_candidate(prompt):
-    return load_json(ROOT / prompt["candidate"])
+def initial_policy(runtime):
+    """Local weights the run starts from: an exported model directory, or the pinned base student."""
+    path = runtime["rl"].get("initial_policy")
+    if path:
+        path = (ROOT / Path(path).expanduser()).resolve()
+        if not (path / "config.json").is_file():
+            raise ValueError(f"{path} is not an exported model directory")
+        return path
+    from huggingface_hub import snapshot_download
 
-
-def guided_member(candidate):
-    """Teacher turn + first judged-correct continuation, as exact per-turn tokens."""
-    for continuation in candidate.get("continuations") or []:
-        grade = continuation.get("grade") or {}
-        if grade.get("status") == "graded" and grade["verdict"]["correct"]:
-            teacher = candidate["teacher_intervention"]["response"]["choices"][0]["token_ids"]
-            turns = [{"prompt_token_ids": candidate["prefix"]["prompt_token_ids"], "response_token_ids": teacher}]
-            for step in continuation["turns"]:
-                turns.append({"prompt_token_ids": step["response"]["prompt_token_ids"],
-                              "response_token_ids": step["response"]["choices"][0]["token_ids"]})
-            return {"kind": "teacher", "reward": float(grade["task_reward"]), "correct": True,
-                    "continuation": continuation["continuation"], "turns": turns}
-    return None
+    models = runtime["models"]
+    return Path(snapshot_download(repo_id=models["student"], revision=models["student_revision"]))
 
 
 # ---------------------------------------------------------------------------
 # Run directory, schedule, and round state
 # ---------------------------------------------------------------------------
 
-def schedule(runtime, prompt_count):
+def schedule(runtime, question_count):
     rl = runtime["rl"]
-    per_epoch = math.ceil(prompt_count / rl["prompts_per_round"])
+    per_epoch = math.ceil(question_count / rl["prompts_per_round"])
     return per_epoch, per_epoch * rl["epochs"]
 
 
-def round_prompts(runtime, prompts, round_index):
+def round_prompts(runtime, questions, round_index):
+    """The question IDs of one round: each epoch visits the pool once, in a seeded order."""
     rl = runtime["rl"]
-    per_epoch, _ = schedule(runtime, len(prompts))
+    per_epoch, _ = schedule(runtime, len(questions))
     epoch, position = divmod(round_index, per_epoch)
-    order = random.Random(rl["seed"] + epoch).sample(range(len(prompts)), len(prompts))
+    order = random.Random(rl["seed"] + epoch).sample(range(len(questions)), len(questions))
     size = rl["prompts_per_round"]
-    return epoch, [prompts[i]["key"] for i in order[position * size:(position + 1) * size]]
+    return epoch, [questions[i]["id"] for i in order[position * size:(position + 1) * size]]
 
 
 def init_run(runtime, config_path):
-    """Create or resume the RL directory; settings must not change on resume."""
+    """Create the RL directories on the first start; a rerun continues the saved run.
+
+    Provenance is a record: every start appends the Git state and the current RL settings
+    to provenance.json, and nothing refuses to resume because code or settings changed.
+    The question pool and the starting policy are fixed when the run is created.
+    """
     output, checkpoints = output_paths(runtime)
-    rl = runtime["rl"]
-    prompts, manifest = build_prompts(runtime)
-    _, sft_final = sft_paths(runtime)
-    if not (sft_final / "config.json").is_file():
-        raise ValueError(f"Missing SFT export {sft_final}; finish SFT first")
-    if file_sha256(sft_final / "tokenizer.json") != manifest["tokenizer_sha256"]:
-        raise ValueError("SFT export tokenizer differs from the tokenizer of the saved token IDs")
-    sft = load_json(ROOT / rl["sft_config"])
-    training = load_json(sft_final.parent / "training_state.json")
-    if training["config_sha256"] != json_sha256(sft) or training["data_sha256"] != manifest["turns_sha256"]:
-        raise ValueError("SFT checkpoint metadata does not match the configured SFT recipe and data")
-    # Hash the actual export, not just its path or tokenizer: replacing weights
-    # in place must not silently change the starting policy of a resumed run.
-    identity = {p.name: file_sha256(p) for p in sorted(sft_final.iterdir()) if p.is_file()}
-    protected = (sft_final.parent, sft_paths(runtime)[0])
     if output == checkpoints or output in checkpoints.parents or checkpoints in output.parents:
         raise ValueError("RL output and checkpoint_output must be separate directories")
-    if any(p == other or p in other.parents or other in p.parents
-           for p in (output, checkpoints) for other in protected):
-        raise ValueError("RL directories must be separate from the SFT data and checkpoints")
     if (output / "run.json").is_file():
-        run = load_json(output / "run.json")
-        if run["config_sha256"] != json_sha256(rl) or run["runtime_sha256"] != json_sha256(runtime):
-            raise ValueError("RL settings changed; use a new output and checkpoint_output")
-        if load_json(output / "prompts.json") != prompts:
-            raise ValueError("RL prompts changed; use a new output directory")
-        if run["sft_data_sha256"] != manifest["turns_sha256"] or run["sft_export_sha256"] != identity:
-            raise ValueError("SFT data or checkpoint changed since RL initialization")
-        if load_json(checkpoints / "run.json") != run:
-            raise ValueError("RL checkpoint directory belongs to a different run")
-        from tools import tool_environment
-
-        if run["tool_identity"] != tool_environment():
-            raise ValueError("The reader endpoint/model changed; restore it before resuming RL")
-        return run, prompts
+        save_provenance(output, "rl", {"rl_config": runtime["rl"]})
+        return load_json(output / "run.json"), load_json(output / "questions.json")
+    # Cleanup deletes round-* directories under checkpoint_output, so never share it with another run.
     if checkpoints.exists() and any(checkpoints.iterdir()):
         raise ValueError("checkpoint_output is not empty; choose a new RL directory")
-    from tools import tool_environment
-
-    tool_identity = tool_environment()
+    questions, excluded = rl_questions(runtime)
+    policy = initial_policy(runtime)
     output.mkdir(parents=True, exist_ok=False)
     checkpoints.mkdir(parents=True, exist_ok=True)
-    save_json(output / "config.json", rl)
+    save_json(output / "config.json", runtime["rl"])
     save_json(output / "runtime.json", runtime)
-    save_json(output / "prompts.json", prompts)
-    save_provenance(output, "rl")
-    run = {"schema_version": 1, "stage": "rl", "created_at_utc": utc_now(), "config_path": str(config_path),
-           "config_sha256": json_sha256(rl), "runtime_sha256": json_sha256(runtime),
-           "sft_data_sha256": manifest["turns_sha256"], "sft_final": str(sft_final),
-           "sft_export_sha256": identity, "tool_identity": tool_identity,
-           "prompt_count": len(prompts)}
-    save_json(checkpoints / "run.json", run)
+    save_json(output / "questions.json", questions)
+    save_provenance(output, "rl", {"rl_config": runtime["rl"]})
+    run = {"stage": "rl", "created_at_utc": utc_now(), "config_path": str(config_path),
+           "initial_policy": str(policy), "question_count": len(questions), "excluded_sft_questions": excluded}
     save_json(output / "run.json", run)
-    return run, prompts
+    return run, questions
 
 
 def round_dir(runtime, round_index):
@@ -245,21 +222,20 @@ def round_dir(runtime, round_index):
 
 
 def latest_policy(runtime, round_index):
-    """Weights to serve and state to resume for `round_index` (previous finished round)."""
-    _, sft_final = sft_paths(runtime)
+    """Weights to serve and optimizer state to resume for `round_index` (the previous finished round)."""
     for previous in range(round_index - 1, -1, -1):
         state = load_json(round_dir(runtime, previous) / "round.json")
         if state.get("policy_path"):
             return Path(state["policy_path"]), state.get("state_path")
-    return sft_final, None
+    return Path(load_json(output_paths(runtime)[0] / "run.json")["initial_policy"]), None
 
 
-def round_state(runtime, prompts, round_index):
+def round_state(runtime, questions, round_index):
     directory = round_dir(runtime, round_index)
     path = directory / "round.json"
     if path.is_file():
         return load_json(path)
-    epoch, keys = round_prompts(runtime, prompts, round_index)
+    epoch, keys = round_prompts(runtime, questions, round_index)
     policy, state_path = latest_policy(runtime, round_index)
     directory.mkdir(parents=True, exist_ok=True)
     state = {"round": round_index, "epoch": epoch, "prompt_keys": keys, "phase": "rollout",
@@ -272,63 +248,60 @@ def save_round(runtime, state):
     save_json(round_dir(runtime, state["round"]) / "round.json", state)
 
 
-def rollout_path(runtime, round_index, key, k):
-    return round_dir(runtime, round_index) / "rollouts" / f"{key}-k{k}.json.gz"
+def rollout_path(runtime, round_index, question_id, k):
+    """Sample k of a question is attempt k, so its file name matches baseline episode names."""
+    return round_dir(runtime, round_index) / "rollouts" / f"{attempt_key(question_id, k)}.json.gz"
 
 
 # ---------------------------------------------------------------------------
-# Phase 1: policy rollouts from the drift prefix h_{s*}
+# Phase 1: policy rollouts from the question
 # ---------------------------------------------------------------------------
 
-def rollout_one(runtime, round_index, prompt, candidate, k, student, web, stop):
-    """One fresh student trajectory from the clean prefix h_{s*}, before the teacher's turn."""
-    from agent import rollout
+def rollout_one(runtime, round_index, task, k, student, web, stop):
+    """Sample k: one complete trajectory of the current policy, started from the question.
 
-    prefix = candidate["prefix"]
-    seed_key = f"{prompt['key']}:rl:{runtime['experiment']}:r{round_index}:k{k}"
+    The seed key names the round, and `attempt` = k separates the G samples of a group. A retry
+    after an infrastructure error restarts the trajectory with the same seeds.
+    """
     record = None
-    for retry in range(runtime["rl"].get("rollout_retries", 2) + 1):
-        record = {"question_id": prompt["question_id"], "attempt": prompt["attempt"], "task": candidate["task"],
-                  "final_answer": None, "turns": [],
-                  **copy.deepcopy({key: prefix[key] for key in ("messages", "tool_calls", "search_queries", "generated_tokens")})}
-        record = rollout(runtime, record, student, web, stop, seed_key, prompt["selected_turn"])
+    for retry in range(runtime["rl"]["rollout_retries"] + 1):
+        record = rollout(runtime, new_episode(runtime, task, k, retry), student, web, stop,
+                         f"{task['id']}:rl:r{round_index}")
         if record["status"] not in UNFINISHED or stop.is_set():
             break
-    record["rl"] = {"round": round_index, "prompt_key": prompt["key"], "sample": k, "retries": retry,
-                    "prefix_turns": 0, "policy": runtime["models"].get("student_served_root")}
+    record["rl"] = {"round": round_index, "sample": k, "policy": runtime["models"]["student_served_root"]}
     record["grade"] = None
-    save_json(rollout_path(runtime, round_index, prompt["key"], k), record)
+    save_json(rollout_path(runtime, round_index, task["id"], k), record)
     return record["status"]
 
 
-def rollout_round(runtime, prompts, state):
+def rollout_round(runtime, questions, state):
     from tools import WebTools
 
     rl = runtime["rl"]
-    by_key = {prompt["key"]: prompt for prompt in prompts}
+    tasks = {task["id"]: task for task in questions}
     jobs = []
-    for key in state["prompt_keys"]:
+    for question_id in state["prompt_keys"]:
         for k in range(rl["rollouts_per_prompt"]):
-            path = rollout_path(runtime, state["round"], key, k)
+            path = rollout_path(runtime, state["round"], question_id, k)
             if path.is_file() and load_json(path)["status"] not in UNFINISHED:
                 continue
-            jobs.append((key, k))
+            jobs.append((question_id, k))
     if not jobs:
         return {"rollouts": 0}
     (round_dir(runtime, state["round"]) / "rollouts").mkdir(parents=True, exist_ok=True)
-    candidates = {key: load_candidate(by_key[key]) for key in {key for key, _ in jobs}}
     student = Student(runtime, round_dir(runtime, state["round"]))
     web = WebTools(runtime["tools"], output_paths(runtime)[0] / "tool_cache")
     stop = threading.Event()
-    statuses = {}
+    statuses = Counter()
     try:
         with ThreadPoolExecutor(max_workers=rl["rollout_workers"]) as pool:
-            futures = {pool.submit(rollout_one, runtime, state["round"], by_key[key], candidates[key], k,
-                                   student, web, stop): (key, k) for key, k in jobs}
+            futures = [pool.submit(rollout_one, runtime, state["round"], tasks[question_id], k, student, web, stop)
+                       for question_id, k in jobs]
             try:
                 for done, future in enumerate(as_completed(futures), 1):
                     status = future.result()
-                    statuses[status] = statuses.get(status, 0) + 1
+                    statuses[status] += 1
                     print(json.dumps({"round": state["round"], "rollouts_done": done, "of": len(jobs),
                                       "status": status}), flush=True)
             except BaseException:
@@ -337,26 +310,20 @@ def rollout_round(runtime, prompts, state):
     finally:
         student.close()
         web.close()
-    return statuses
+    return dict(statuses)
 
 
 # ---------------------------------------------------------------------------
 # Phase 2: judge every finished rollout
 # ---------------------------------------------------------------------------
 
-def grade_record(judge, runtime, record):
-    from grading import grade
-
-    return grade(runtime, judge, record)
-
-
 def grade_round(runtime, state):
-    from grading import Judge
+    from grading import Judge, grade
 
     paths = []
-    for key in state["prompt_keys"]:
+    for question_id in state["prompt_keys"]:
         for k in range(runtime["rl"]["rollouts_per_prompt"]):
-            path = rollout_path(runtime, state["round"], key, k)
+            path = rollout_path(runtime, state["round"], question_id, k)
             if not path.is_file():
                 continue
             record = load_json(path)
@@ -368,19 +335,18 @@ def grade_round(runtime, state):
 
     def grade_path(path):
         record = load_json(path)
-        record["grade"] = grade_record(judge, runtime, record)
+        record["grade"] = grade(runtime, judge, record)
         save_json(path, record)
         return record["grade"]["status"]
 
-    statuses = {}
+    statuses = Counter()
     try:
         with ThreadPoolExecutor(max_workers=runtime["grading"]["workers"]) as pool:
             for future in as_completed([pool.submit(grade_path, path) for path in paths]):
-                status = future.result()
-                statuses[status] = statuses.get(status, 0) + 1
+                statuses[future.result()] += 1
     finally:
         judge.close()
-    return statuses
+    return dict(statuses)
 
 
 # ---------------------------------------------------------------------------
@@ -392,6 +358,19 @@ def rloo_advantages(rewards):
     return [reward - (total - reward) / (n - 1) for reward in rewards]
 
 
+def trajectory_turns(record):
+    """Exact prompt/generated token IDs and vLLM's raw log-probabilities for every policy turn."""
+    turns = []
+    for step in record["turns"]:
+        choice = step["response"]["choices"][0]
+        logprobs = [entry["logprob"] for entry in choice["logprobs"]["content"]]
+        if len(logprobs) != len(choice["token_ids"]) or not all(math.isfinite(value) for value in logprobs):
+            raise ValueError(f"{record['question_id']}: turn {step['turn']} lacks one finite log-probability per token")
+        turns.append({"prompt_token_ids": step["response"]["prompt_token_ids"],
+                      "response_token_ids": choice["token_ids"], "response_logprobs": logprobs})
+    return turns
+
+
 def pack_turns(turns):
     """Merge consecutive turns whose next prompt extends the previous sequence.
 
@@ -401,103 +380,83 @@ def pack_turns(turns):
     re-encoding the growing history per turn. Whenever re-rendering differs
     (e.g. after the final-step user message strips earlier reasoning), a new
     sequence starts, so the trained tokens are always the exact sampled ones.
+
+    Each sequence carries, position by position, the loss mask (1 on generated
+    tokens) and vLLM's sampling log-probability of that token (0 elsewhere).
     """
     sequences = []
     for turn in turns:
-        prompt, response = turn["prompt_token_ids"], turn["response_token_ids"]
+        prompt, response, logprobs = turn["prompt_token_ids"], turn["response_token_ids"], turn["response_logprobs"]
         if not prompt or not response:
             continue
         if sequences:
             current = sequences[-1]
             n = len(current["input_ids"])
             if len(prompt) >= n and prompt[:n] == current["input_ids"]:
+                gap = len(prompt) - n
                 current["input_ids"] += prompt[n:] + response
-                current["loss_mask"] += [0] * (len(prompt) - n) + [1] * len(response)
+                current["loss_mask"] += [0] * gap + [1] * len(response)
+                current["rollout_logprobs"] += [0.0] * gap + logprobs
                 continue
-        sequences.append({"input_ids": list(prompt) + list(response), "loss_mask": [0] * len(prompt) + [1] * len(response)})
+        sequences.append({"input_ids": list(prompt) + list(response),
+                          "loss_mask": [0] * len(prompt) + [1] * len(response),
+                          "rollout_logprobs": [0.0] * len(prompt) + list(logprobs)})
     return sequences
 
 
-def student_member(record):
-    start = record["rl"]["prefix_turns"]
-    turns = [{"prompt_token_ids": step["response"]["prompt_token_ids"],
-              "response_token_ids": step["response"]["choices"][0]["token_ids"]}
-             for step in record["turns"][start:]]
-    grade = record["grade"]
-    return {"kind": "student", "sample": record["rl"]["sample"], "reward": float(grade["task_reward"]),
-            "correct": bool(grade["verdict"]["correct"]), "status": record["status"], "turns": turns}
-
-
-def build_batch(runtime, prompts, state):
+def build_batch(runtime, state):
+    """Group each question's G rollouts, keep the groups with reward variance, and pack them."""
     rl = runtime["rl"]
-    by_key = {prompt["key"]: prompt for prompt in prompts}
-    sequences, groups = [], []
-    failed = total = 0
-    for key in state["prompt_keys"]:
+    sequences, groups, statuses = [], [], Counter()
+    failed = total = format_valid = 0
+    for question_id in state["prompt_keys"]:
         members = []
         for k in range(rl["rollouts_per_prompt"]):
             total += 1
-            path = rollout_path(runtime, state["round"], key, k)
+            path = rollout_path(runtime, state["round"], question_id, k)
             record = load_json(path) if path.is_file() else None
             # Infrastructure and judge failures are missing labels, never wrong answers.
             if record is None or record["status"] in UNFINISHED or (record.get("grade") or {}).get("status") != "graded":
                 failed += 1
                 continue
-            members.append(student_member(record))
-        if rl["include_teacher_trajectory"]:
-            guided = guided_member(load_candidate(by_key[key]))
-            if guided is None:
-                raise ValueError(f"{key}: the requested successful steered trajectory is missing")
-            members.append(guided)
+            statuses[record["status"]] += 1
+            format_valid += record["grade"]["format"]["valid"]
+            members.append({"sample": k, "reward": float(record["grade"]["verdict"]["correct"]),
+                            "turns": trajectory_turns(record)})
         rewards = [member["reward"] for member in members]
-        group = {"key": key, "rewards": rewards, "kinds": [member["kind"] for member in members],
-                 "correct": [member["correct"] for member in members]}
+        group = {"question_id": question_id, "samples": [member["sample"] for member in members], "rewards": rewards}
         if len(members) < 2:
             group["skipped"] = "fewer_than_two_members"
-        elif rl["skip_zero_variance_groups"] and not rl["kl_coef"] and max(rewards) == min(rewards):
-            group["skipped"] = "zero_variance"
+        elif max(rewards) == min(rewards):
+            group["skipped"] = "all_correct" if rewards[0] else "all_wrong"
         else:
-            advantages = rloo_advantages(rewards)
-            group["advantages"] = advantages
-            for index, (member, advantage) in enumerate(zip(members, advantages)):
+            group["advantages"] = rloo_advantages(rewards)
+            for member, advantage in zip(members, group["advantages"]):
                 for sequence in pack_turns(member["turns"]):
                     if len(sequence["input_ids"]) > rl["max_sequence_tokens"]:
-                        raise ValueError(f"{key}: packed sequence exceeds max_sequence_tokens")
-                    sequences.append({**sequence, "advantage": advantage, "group": key,
-                                      "member": index, "kind": member["kind"]})
+                        raise ValueError(f"{question_id}: packed sequence exceeds max_sequence_tokens")
+                    sequences.append({**sequence, "advantage": advantage, "group": question_id,
+                                      "sample": member["sample"]})
         groups.append(group)
-    if total and failed / total > rl.get("max_failed_fraction", 0.2):
+    if total and failed / total > rl["max_failed_fraction"]:
         raise ValueError(f"{failed}/{total} rollouts lack a reward (infrastructure/judge errors); "
                          "fix the services and rerun to retry them")
-    student = [r for g in groups for r, kind in zip(g["rewards"], g["kinds"]) if kind == "student"]
-    correct = [c for g in groups for c, kind in zip(g["correct"], g["kinds"]) if kind == "student"]
-    weight = runtime["grading"]["format_reward_weight"]
+    rewards = [reward for group in groups for reward in group["rewards"]]
+    skipped = Counter(group.get("skipped") for group in groups if "skipped" in group)
     summary = {
-        "groups": len(groups), "groups_used": sum("advantages" in g for g in groups),
-        "zero_variance_groups": sum(g.get("skipped") == "zero_variance" for g in groups),
-        "missing_rewards": failed, "student_samples": len(student),
-        "student_mean_reward": sum(student) / len(student) if student else None,
-        # A reward of at least 1 means the judge marked the answer correct.
-        # Use the explicit verdict even when format_reward_weight is set to 1.
-        "student_accuracy": sum(correct) / len(correct) if correct else None,
-        "student_pass_at_k": (sum(any(c for c, kind in zip(g["correct"], g["kinds"]) if kind == "student")
-                                  for g in groups) / len(groups)) if groups else None,
-        "teacher_mean_advantage": _mean([a for g in groups for a, kind in zip(g.get("advantages", []), g["kinds"])
-                                         if kind == "teacher"]),
-        "sequences": len(sequences), "response_tokens": sum(sum(s["loss_mask"]) for s in sequences),
-        "total_tokens": sum(len(s["input_ids"]) for s in sequences), "format_reward_weight": weight,
+        "groups": len(groups), "groups_used": sum("advantages" in group for group in groups),
+        "all_correct_groups": skipped["all_correct"], "all_wrong_groups": skipped["all_wrong"],
+        "missing_rewards": failed, "samples": len(rewards),
+        "accuracy": sum(rewards) / len(rewards) if rewards else None,
+        "pass_at_group": sum(any(group["rewards"]) for group in groups) / len(groups) if groups else None,
+        "format_valid": format_valid / len(rewards) if rewards else None, "statuses": dict(statuses),
+        "sequences": len(sequences), "policy_tokens": sum(sum(s["loss_mask"]) for s in sequences),
+        "total_tokens": sum(len(s["input_ids"]) for s in sequences),
     }
     directory = round_dir(runtime, state["round"])
-    payload = "".join(json.dumps(s, separators=(",", ":")) + "\n" for s in sequences).encode()
-    save_bytes(directory / "batch.jsonl", payload)
+    save_bytes(directory / "batch.jsonl", "".join(json.dumps(s, separators=(",", ":")) + "\n" for s in sequences).encode())
     save_json(directory / "groups.json", groups)
-    summary["batch_sha256"] = file_sha256(directory / "batch.jsonl")
-    summary["groups_sha256"] = file_sha256(directory / "groups.json")
     return summary
-
-
-def _mean(values):
-    return sum(values) / len(values) if values else None
 
 
 # ---------------------------------------------------------------------------
@@ -505,7 +464,7 @@ def _mean(values):
 # ---------------------------------------------------------------------------
 
 def policy_server_command(runtime, model_path):
-    """The student launcher, serving a local fine-tuned export instead of the Hub revision."""
+    """The student launcher, serving a local model directory instead of the Hub revision."""
     command, result, index = server_command(runtime), [], 0
     while index < len(command):
         if command[index] in ("--revision", "--tokenizer-revision"):
@@ -602,26 +561,23 @@ def require_gpu_environment():
 
 
 def rl_plan(runtime, config_path):
-    prompts, manifest = build_prompts(runtime)
-    per_epoch, total = schedule(runtime, len(prompts))
-    _, sft_final = sft_paths(runtime)
-    rl = runtime["rl"]
+    """What `rl` would run, without loading a model or contacting a server."""
+    questions, excluded = rl_questions(runtime)
+    per_epoch, total = schedule(runtime, len(questions))
+    rl, models = runtime["rl"], runtime["models"]
     return {
-        "prompts": len(prompts), "rollouts_per_prompt": rl["rollouts_per_prompt"],
-        "include_teacher_trajectory": rl["include_teacher_trajectory"],
+        "questions": len(questions), "excluded_sft_questions": excluded,
+        "depth_counts": dict(sorted(Counter(str(task.get("depth")) for task in questions).items())),
+        "rollouts_per_prompt": rl["rollouts_per_prompt"], "prompts_per_round": rl["prompts_per_round"],
+        "rollouts_per_round": rl["rollouts_per_prompt"] * rl["prompts_per_round"],
         "rounds_per_epoch": per_epoch, "total_rounds": total,
-        "group_size": rl["rollouts_per_prompt"] + int(rl["include_teacher_trajectory"]),
-        "teacher_trajectories_available": sum(guided_member(load_candidate(p)) is not None for p in prompts),
-        "sft_final": str(sft_final), "sft_final_exists": (sft_final / "config.json").is_file(),
-        "policy_server": policy_server_command(runtime, sft_final),
+        "initial_policy": rl["initial_policy"] or f"{models['student']}@{models['student_revision']}",
+        "rollout_sampling": {key: runtime["inference"][key] for key in ROLLOUT_SAMPLING},
+        "reward": "judge verdict: 1 if the final answer is correct, else 0",
+        "objective": f"token-mean policy gradient, RLOO advantages, truncated importance weights (cap {rl['tis_cap']})",
+        "policy_server": policy_server_command(runtime, "<policy directory>"),
         "judge_server": judge_command(runtime)[0],
         "trainer": trainer_command(config_path, 0),
-        "rollout_temperature": runtime["inference"]["temperature"],
-        "updates_per_round": rl["updates_per_round"], "learning_rate": rl["learning_rate"],
-        "kl_coef": rl["kl_coef"], "reference_policy": str(sft_final) if rl["kl_coef"] else None,
-        "objective": "sequence-level clipped RLOO; mean across groups and members; sum suffix token logprobs",
-        "teacher_treatment": "same surrogate as student trajectories; no separate imitation or behavior correction",
-        "training_started": False,
     }
 
 
@@ -633,9 +589,9 @@ def trainer_command(config_path, round_index):
 def retry_phase(runtime, state):
     """Find the earliest missing result without replacing completed rollouts."""
     needs_grade = False
-    for key in state["prompt_keys"]:
+    for question_id in state["prompt_keys"]:
         for k in range(runtime["rl"]["rollouts_per_prompt"]):
-            path = rollout_path(runtime, state["round"], key, k)
+            path = rollout_path(runtime, state["round"], question_id, k)
             record = load_json(path) if path.is_file() else None
             if record is None or record["status"] in UNFINISHED:
                 return "rollout"
@@ -650,12 +606,11 @@ def run_rl(config_path, experiment=None, seed=None):
     runtime = load_rl_config(config_path)
     require_gpu_environment()
     rl = runtime["rl"]
-    run, prompts = init_run(runtime, config_path)
-    output, checkpoints = output_paths(runtime)
-    _, total = schedule(runtime, len(prompts))
+    _, questions = init_run(runtime, config_path)
+    _, total = schedule(runtime, len(questions))
     timeout = rl["server_start_timeout_seconds"]
     for round_index in range(total):
-        state = round_state(runtime, prompts, round_index)
+        state = round_state(runtime, questions, round_index)
         if state["phase"] == "done":
             continue
         if state["phase"] == "build":
@@ -669,7 +624,7 @@ def run_rl(config_path, experiment=None, seed=None):
             command = policy_server_command(served, state["init_policy"])
             with ManagedServer("policy", command, served["inference"], model_api_key(served, "student"),
                                directory / "logs" / "policy_server.log", timeout):
-                state["rollout_statuses"] = rollout_round(served, prompts, state)
+                state["rollout_statuses"] = rollout_round(served, questions, state)
             state["phase"] = "grade"
             save_round(runtime, state)
         if state["phase"] == "grade":
@@ -681,7 +636,7 @@ def run_rl(config_path, experiment=None, seed=None):
             save_round(runtime, state)
         if state["phase"] == "build":
             try:
-                state["batch"] = build_batch(runtime, prompts, state)
+                state["batch"] = build_batch(runtime, state)
             except ValueError:
                 state["phase"] = retry_phase(runtime, state)
                 save_round(runtime, state)
@@ -690,7 +645,7 @@ def run_rl(config_path, experiment=None, seed=None):
             if state["batch"]["sequences"]:
                 state["phase"] = "train"
             else:
-                # No learning signal (e.g. every group agreed); keep the current policy.
+                # No learning signal (every group agreed); keep the current policy.
                 state.update(phase="done", trained=False, policy_path=state["init_policy"],
                              state_path=state["init_state"], finished_at_utc=utc_now())
             save_round(runtime, state)
@@ -736,7 +691,7 @@ def finalize(runtime, total):
     if policy.resolve() == final.resolve() and (final / "config.json").is_file():
         summary = {"final_model": str(final)}
     elif not owned_checkpoint(runtime, policy, "policies"):
-        summary = {"final_model": None, "note": "No round produced an update; the SFT export is unchanged"}
+        summary = {"final_model": None, "note": "No round produced an update; the initial policy is unchanged"}
     else:
         # Keep the last round export until promotion and all state writes have
         # succeeded. A crash during copying can then safely repeat this step.
@@ -746,8 +701,6 @@ def finalize(runtime, total):
                 shutil.rmtree(partial)
             shutil.copytree(policy, partial)
             partial.rename(final)
-        if load_json(final / "rl_export.json") != load_json(policy / "rl_export.json"):
-            raise ValueError("Existing final export differs from the last RL round")
         for index in range(total):
             state = load_json(round_dir(runtime, index) / "round.json")
             if state.get("policy_path") == str(policy):
@@ -757,7 +710,7 @@ def finalize(runtime, total):
             shutil.rmtree(policy)
         summary = {"final_model": str(final)}
     # Perform retention on repeated finalization too, including a restart just
-    # after promotion. Never remove a source SFT directory or an arbitrary path.
+    # after promotion. Never remove the initial policy or an arbitrary path.
     if not runtime["rl"]["keep_resume_checkpoints"]:
         for index in range(total):
             state = load_json(round_dir(runtime, index) / "round.json")

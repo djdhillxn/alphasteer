@@ -1,0 +1,126 @@
+# alphasteer
+
+Training deep search agents through teacher steering (CS 769, UW–Madison). A Qwen3-8B student
+answers multi-hop questions with two web tools: `search` (Serper) and `browse` (Jina page
+reader + an LLM reader model). On a failed trajectory, a Qwen3-32B teacher rewrites one turn,
+the student finishes from there, and teacher turns that lead to a correct answer become SFT
+data. Training questions come from DeepForge; FRAMES, BrowseComp, and GAIA are for evaluation.
+
+## Setup
+
+```bash
+conda create -n wax python=3.12 pip -y
+conda activate wax
+python -m pip install -r requirements.txt        # laptop: data, explorer, dry runs
+python -m pip install -r requirements-gpu.txt    # Linux GPU VM: vLLM, PyTorch, verl
+```
+
+Tool credentials come from the environment (never from configs):
+
+```bash
+export SERPER_API_KEY=... JINA_API_KEY=...
+export READER_BASE_URL='https://generativelanguage.googleapis.com/v1beta/openai/' READER_API_KEY=... READER_MODEL=...
+python src/main.py check-tools --output runs/tools-check   # one live search + browse
+```
+
+GPU VM provisioning is in [GCP.md](GCP.md).
+
+## Data
+
+```bash
+python src/main.py download --dataset deepforge           # training pool (strict-English, depth-stratified)
+python src/main.py download --dataset frames              # evaluation; also browsecomp, gaia (needs HF_TOKEN)
+python src/main.py inspect --dataset deepforge --index 0 --count 2
+```
+
+Pinned releases live in `configs/datasets.json`. [DATASETS.md](DATASETS.md) covers splits and protocols.
+
+## Collect: baseline → grade → steer
+
+`configs/deepforge.json` describes every collection role: student, teacher, judge, tools, and
+steering. On one 96 GB GPU only one model is served at a time, so run the server in one
+terminal and the commands in another. `serve` starts the student (port 8000). `serve-teacher`
+starts Qwen3-32B (port 8002), which handles both teacher and judge requests. Stop a server with
+Ctrl+C and wait for `nvidia-smi` to show free memory before starting the other.
+
+```bash
+# student server up
+python src/main.py baseline --output runs/deepforge-8b --limit 100      # --offset/--attempts also work
+# teacher server up
+python src/main.py grade --run runs/deepforge-8b --output runs/deepforge-8b-grades
+python src/main.py steer --run runs/deepforge-8b-grades --output runs/deepforge-8b-steering
+# student server up: continuations
+python src/main.py steer --output runs/deepforge-8b-steering --resume
+# teacher server up: judge the continuations
+python src/main.py steer --output runs/deepforge-8b-steering --resume
+python src/main.py summary --run runs/deepforge-8b-steering
+```
+
+Each steering candidate (one per failed trajectory, in `candidates/`) moves through three
+phases. In the teacher phase, the teacher scores every turn and a turn s* is selected; the
+teacher writes s* and its tool calls run. In the student phase, the student continues `M` times
+from there. In the judge phase, each continuation is graded. `steer` advances every candidate
+as far as the online servers allow. Exit code 2 means phases remain: switch servers and rerun
+with `--resume`. With both servers online, one command finishes everything. Interrupted or
+failed steps are redone on resume, and `--resume` always reuses the run's saved `config.json`.
+
+### Steering settings (`steering` in the config)
+
+| Key | Meaning |
+| --- | --- |
+| `estimator` | Per-token divergence. `sampled`: log π_student − log π_teacher on the token the student sampled (k1). `topk`: KL over the student's top-k tokens; the baseline must be collected with `inference.top_logprobs: 20`. |
+| `selection_method` | `drift_onset` (the first upward jump in divergence, discounted by earlier drift) or `max` (most divergent turn). |
+| `action_weight` | η in d = (1 − η)·reasoning + η·action. The `<think>` tags themselves are never scored. |
+| `trim` | Fraction trimmed from each end of a turn segment before averaging (0 = plain mean). |
+| `exclude_final_answer_turn` | If true, the student's final answer turn cannot be selected. |
+| `continuations`, `acceptance_threshold` | M student continuations per teacher turn; accept when the correct fraction reaches the threshold. |
+
+The math is in `src/selection.py`.
+
+## Supervised fine-tuning
+
+`configs/sft.json` lists the steering runs to combine (`sources`) and the training settings.
+
+```bash
+python src/main.py prepare-sft --config configs/sft.json
+torchrun --standalone --nproc-per-node=1 src/trainer.py --config configs/sft.json
+```
+
+Each record is the student's exact prompt at s* (its own history) followed by the teacher's turn.
+The loss is the length-normalized NLL of the teacher tokens only. The final bf16 model is written
+to `checkpoint_output/final`. Resume with `--resume-from checkpoint_output/step-N` (needs `save_every`).
+
+## Explorer
+
+```bash
+python src/main.py explore            # http://127.0.0.1:8765, reads runs/
+```
+
+It shows each trajectory with the teacher's branch and every continuation, per-turn selection
+scores, and a per-token divergence heatmap. It also shows configs, provenance, and raw JSON
+downloads. Standard library only, no GPU or keys.
+
+## RL (in progress)
+
+`src/rl.py` and `src/rl_trainer.py` run plain group RL (RLOO) on fresh DeepForge questions:
+G rollouts per question from the current policy, reward 1 if the judge marks the answer correct,
+leave-one-out advantages, and one token-mean policy-gradient update per round with truncated
+importance weights. Settings are in [configs/rl.json](configs/rl.json): `initial_policy` (null for
+the base student, or an exported model directory such as an SFT `final`), the question slice, and
+`exclude_sft_data` (an SFT buffer whose questions are left out of the pool).
+
+```bash
+python src/main.py rl --dry-run    # pool size, depth mix, schedule, server and trainer commands
+python src/main.py rl              # rerun the same command to resume
+```
+
+Each round still restarts the policy and judge servers and passes optimizer state through disk;
+replacing that is the next step, so do not start long runs yet.
+
+## Runs and provenance
+
+Every stage folder has `config.json`, `run.json` (links to its input run), the data, and
+`provenance.json`. `provenance.json` gets one entry per start or resume: the Git commit, any
+uncommitted diff, packages, GPUs, and server/reader identities. It is a record and never blocks a
+resume. Runs made before the November 2026 refactor use the old format: read them with
+`git checkout 016b072`.

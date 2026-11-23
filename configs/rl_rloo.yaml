@@ -1,0 +1,117 @@
+# Plain group RL (RLOO) for the search agent, run by verl's own trainer. From the repository root:
+#
+#   PYTHONPATH=src python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_rloo
+#
+# Anything not set here is verl's default (verl/trainer/config/ppo_trainer.yaml); override any key
+# on the command line (key=value). Repository paths use $PWD because verl's Ray workers resolve
+# paths from their own working directory, so launch from the repository root.
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+defaults:
+  - ppo_trainer
+  - _self_
+
+# Read by src/rl.py inside verl's workers (paths relative to the repository root).
+alphasteer:
+  base_config: configs/deepforge.json   # student prompt and budgets, web tools, judge prompt
+  tool_cache: runs/deepforge-8b-rloo/tool_cache
+  rollout_retries: 2                    # restarts of a trajectory after a tool-provider failure
+
+data:
+  train_files: ${oc.env:PWD}/runs/rl-data/deepforge-train3000-val7960/train.parquet
+  val_files: ${oc.env:PWD}/runs/rl-data/deepforge-train3000-val7960/val.parquet
+  train_batch_size: 32                  # questions per step; each gets rollout.n trajectories
+  max_prompt_length: 2048
+  max_response_length: 16384            # generated + tool-observation tokens per trajectory
+  return_raw_chat: true                 # required by agent loops
+  filter_overlong_prompts: true
+  apply_chat_template_kwargs:
+    enable_thinking: true
+
+actor_rollout_ref:
+  model:
+    # Qwen3-8B at the pinned revision (the snapshot vLLM downloaded); override with an SFT export.
+    path: ${oc.env:HOME}/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+    enable_gradient_checkpointing: true
+    # FlashAttention-2 does not support the RTX PRO 6000 (sm_120): PyTorch SDPA, no sequence packing.
+    use_remove_padding: false
+    override_config:
+      attn_implementation: sdpa
+  actor:
+    ppo_mini_batch_size: 16             # questions per optimizer step: 2 updates per 32-question batch
+    use_dynamic_bsz: true
+    ppo_max_token_len_per_gpu: 20480
+    loss_agg_mode: token-mean           # every generated token in the batch weighs the same
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    entropy_coeff: 0
+    use_kl_loss: false
+    optim:
+      lr: 1.0e-6
+      weight_decay: 0.0
+  rollout:
+    name: vllm
+    mode: async
+    n: 8                                # trajectories per question (the RLOO group)
+    temperature: 1.0                    # raw policy: the importance weights compare like with like
+    top_p: 1.0
+    top_k: -1
+    calculate_log_probs: true
+    tensor_model_parallel_size: 1
+    gpu_memory_utilization: 0.6         # vLLM's share while awake; it sleeps during training
+    multi_turn:
+      enable: true
+      format: hermes
+    agent:
+      default_agent_loop: alphasteer
+      agent_loop_config_path: ${oc.env:PWD}/configs/rl_agent_loops.yaml
+    val_kwargs:                         # validation samples like collection (Qwen3 thinking settings)
+      temperature: 0.6
+      top_p: 0.95
+      top_k: 20
+      n: 1
+      do_sample: true
+
+algorithm:
+  adv_estimator: rloo                   # A_i = r_i - mean of the other rewards in its group
+  use_kl_in_reward: false
+  rollout_correction:
+    rollout_is: token                   # truncated importance weights min(pi_train / pi_vllm, 2)
+    rollout_is_threshold: 2.0
+
+reward:
+  custom_reward_function:
+    path: ${oc.env:PWD}/src/rl.py
+    name: compute_score
+    reward_kwargs:
+      base_config: configs/deepforge.json
+  reward_model:
+    # The Qwen3-32B judge, served by verl on its own GPU; each trajectory is judged as it finishes.
+    enable: true
+    enable_resource_pool: true
+    n_gpus_per_node: 1
+    nnodes: 1
+    model_path: ${oc.env:HOME}/.cache/huggingface/hub/models--Qwen--Qwen3-32B/snapshots/9216db5781bf21249d130ec9da846c4624c16137
+    rollout:
+      name: vllm
+      tensor_model_parallel_size: 1
+      gpu_memory_utilization: 0.9
+      prompt_length: 4096
+      response_length: 1024
+
+trainer:
+  project_name: alphasteer
+  experiment_name: deepforge-8b-rloo
+  logger: [console, tensorboard]
+  nnodes: 1
+  n_gpus_per_node: 3                    # actor + rollout GPUs; the judge has its own GPU above
+  total_epochs: 1
+  save_freq: 10
+  test_freq: 10
+  val_before_train: true
+  default_local_dir: ${oc.env:PWD}/checkpoints/deepforge-8b-rloo
+  rollout_data_dir: ${oc.env:PWD}/runs/deepforge-8b-rloo/rollouts
+  validation_data_dir: ${oc.env:PWD}/runs/deepforge-8b-rloo/validation

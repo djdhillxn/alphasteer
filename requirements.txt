@@ -6,5 +6,9 @@ tokenizers==0.22.2
 tiktoken==0.14.0
 pyarrow==24.0.0
 
-# Base training framework; GPU engine dependencies follow the cluster setup.
-verl==0.9.1; sys_platform == "linux"
+# Training framework. On a laptop this installs CPU PyTorch, which is enough to check our
+# verl extensions (agent loop, reward, data, configs); requirements-gpu.txt pins the CUDA
+# 12.9 builds. The verl-core extra brings TransferQueue, which verl's default trainer needs.
+torch==2.11.0
+transformers==5.9.0
+verl[verl-core]==0.9.1

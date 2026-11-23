@@ -5,5 +5,4 @@
 torch==2.11.0+cu129; sys_platform == "linux"
 torchvision==0.26.0+cu129; sys_platform == "linux"
 torchaudio==2.11.0+cu129; sys_platform == "linux"
-transformers==5.9.0; sys_platform == "linux"
 vllm @ https://github.com/vllm-project/vllm/releases/download/v0.24.0/vllm-0.24.0+cu129-cp38-abi3-manylinux_2_28_x86_64.whl#sha256=597949743f2a00c0539d9e2ff0f67b32c608a378e973f99e7529fd6fa9445f70 ; sys_platform == "linux"

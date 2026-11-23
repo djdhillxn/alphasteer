@@ -23,6 +23,7 @@ JUDGE_SCHEMA = {
                    "reason": {"type": "string"}, "correct": {"type": "boolean"}},
     "required": ["extracted_answer", "reason", "correct"],
 }
+JUDGE_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "answer_grade", "strict": True, "schema": JUDGE_SCHEMA}}
 
 
 def reference_answers(task):
@@ -30,6 +31,30 @@ def reference_answers(task):
     if not answers or any(not isinstance(answer, str) or not answer.strip() for answer in answers):
         raise ValueError(f"Missing usable reference answer for {task['id']}")
     return answers
+
+
+def judge_messages(config, question, answers, candidate):
+    """The judge's chat: the grading prompt, then the question, references and candidate as JSON data.
+
+    Collection grading and the RL reward both build the judge request here, so a reward during RL
+    means exactly what `correct` means in a grading run.
+    """
+    payload = {"question": question, "reference_answers": answers, "candidate_answer": candidate}
+    return [{"role": "system", "content": config["grading"]["system_prompt"]},
+            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+
+
+def parse_verdict(choice):
+    """The verdict in one chat-completion choice (a dict); ValueError if it is unusable."""
+    message = choice["message"]
+    if choice["finish_reason"] != "stop" or message.get("refusal") or message.get("tool_calls"):
+        raise ValueError("Judge refused or did not finish")
+    verdict = json.loads(message.get("content") or "")
+    if (not isinstance(verdict, dict) or set(verdict) != set(JUDGE_SCHEMA["required"])
+            or type(verdict["correct"]) is not bool or not str(verdict["reason"]).strip()
+            or (verdict["correct"] and not (verdict["extracted_answer"] or "").strip())):
+        raise ValueError("Judge output does not match the grading schema")
+    return verdict
 
 
 def format_assessment(episode):
@@ -82,15 +107,13 @@ class Judge(Endpoint):
     def evaluate(self, episode):
         """Compare only the final answer with the references; reasoning and evidence are not the rubric."""
         settings = self.settings
-        payload = {"question": episode["task"]["question"], "reference_answers": reference_answers(episode["task"]),
-                   "candidate_answer": episode["final_answer"]}
-        messages = [{"role": "system", "content": self.config["grading"]["system_prompt"]},
-                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+        messages = judge_messages(self.config, episode["task"]["question"], reference_answers(episode["task"]),
+                                  episode["final_answer"])
         thinking = {"enable_thinking": False}
         options = {"model": settings["served_model"], "messages": messages, "temperature": settings["temperature"],
                    "top_p": settings["top_p"], "max_tokens": settings["max_tokens"],
                    "seed": episode_seed(self.config["seed"], episode["question_id"], episode["attempt"], 0),
-                   "response_format": {"type": "json_schema", "json_schema": {"name": "answer_grade", "strict": True, "schema": JUDGE_SCHEMA}},
+                   "response_format": JUDGE_RESPONSE_FORMAT,
                    "extra_body": {"top_k": settings["top_k"], "chat_template_kwargs": thinking}}
         result = {"status": "judge_error", "method": "semantic_judge", "request": options, "response": None}
         try:
@@ -102,15 +125,7 @@ class Judge(Endpoint):
                 return result
             raw = request_with_retries("judge", lambda: self.client.chat.completions.create(**options), self.retries)[0].model_dump(mode="json")
             result["response"] = raw
-            choice = raw["choices"][0]
-            if choice["finish_reason"] != "stop" or choice["message"].get("refusal") or choice["message"].get("tool_calls"):
-                raise ValueError("Judge refused or did not finish")
-            verdict = json.loads(choice["message"].get("content") or "")
-            if (not isinstance(verdict, dict) or set(verdict) != set(JUDGE_SCHEMA["required"])
-                    or type(verdict["correct"]) is not bool or not str(verdict["reason"]).strip()
-                    or (verdict["correct"] and not (verdict["extracted_answer"] or "").strip())):
-                raise ValueError("Judge output does not match the grading schema")
-            result.update(status="graded", verdict=verdict)
+            result.update(status="graded", verdict=parse_verdict(raw["choices"][0]))
         except InfrastructureError as error:
             result["error"] = error.details
         except (ValueError, KeyError, TypeError, IndexError) as error:

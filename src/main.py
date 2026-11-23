@@ -1,4 +1,7 @@
-"""Command line for collection (baseline → grade → steer), SFT data, and the explorer."""
+"""Command line for collection (baseline → grade → steer), SFT and RL data, and the explorer.
+
+RL training itself runs through verl's trainer; see configs/rl_rloo.yaml.
+"""
 
 import argparse
 import json
@@ -9,7 +12,7 @@ from data import dataset_settings, download_dataset, load_dataset, load_json
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = ("download", "inspect", "serve", "serve-teacher", "check-tools", "baseline", "grade", "steer",
-           "summary", "trajectory", "explore", "prepare-sft", "rl")
+           "summary", "trajectory", "explore", "prepare-sft", "prepare-rl")
 
 
 def load_config(path, experiment=None, seed=None):
@@ -54,12 +57,10 @@ def main():
             from explorer import serve_explorer
 
             return serve_explorer(args.runs_dir, args.port)
-        if args.action == "rl":
-            from rl import load_rl_config, rl_plan, run_rl
+        if args.action == "prepare-rl":
+            from rl import prepare_rl_data
 
-            path = (args.config or ROOT / "configs/rl.json").resolve()
-            runtime = load_rl_config(path)
-            return show(runtime if args.show_config else rl_plan(runtime, path) if args.dry_run else run_rl(path))
+            return show(prepare_rl_data(load_config(args.config or ROOT / "configs/rl_data.json"), output))
         if args.action == "prepare-sft":
             from training import prepare_sft_data
 

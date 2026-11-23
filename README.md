@@ -9,9 +9,9 @@ data. Training questions come from DeepForge; FRAMES, BrowseComp, and GAIA are f
 ## Setup
 
 ```bash
-conda create -n wax python=3.12 pip -y
-conda activate wax
-python -m pip install -r requirements.txt        # laptop: data, explorer, dry runs
+conda create -n alphasteer python=3.12 pip -y
+conda activate alphasteer
+python -m pip install -r requirements.txt        # laptop: data, explorer, dry runs, verl checks (CPU)
 python -m pip install -r requirements-gpu.txt    # Linux GPU VM: vLLM, PyTorch, verl
 ```
 
@@ -23,7 +23,8 @@ export READER_BASE_URL='https://generativelanguage.googleapis.com/v1beta/openai/
 python src/main.py check-tools --output runs/tools-check   # one live search + browse
 ```
 
-GPU VM provisioning is in [GCP.md](GCP.md).
+GPU work needs a Linux machine with NVIDIA GPUs and CUDA 12.9 (`requirements-gpu.txt` pins the
+CUDA 12.9 builds of PyTorch and vLLM).
 
 ## Data
 
@@ -100,22 +101,39 @@ It shows each trajectory with the teacher's branch and every continuation, per-t
 scores, and a per-token divergence heatmap. It also shows configs, provenance, and raw JSON
 downloads. Standard library only, no GPU or keys.
 
-## RL (in progress)
+## RL
 
-`src/rl.py` and `src/rl_trainer.py` run plain group RL (RLOO) on fresh DeepForge questions:
-G rollouts per question from the current policy, reward 1 if the judge marks the answer correct,
-leave-one-out advantages, and one token-mean policy-gradient update per round with truncated
-importance weights. Settings are in [configs/rl.json](configs/rl.json): `initial_policy` (null for
-the base student, or an exported model directory such as an SFT `final`), the question slice, and
-`exclude_sft_data` (an SFT buffer whose questions are left out of the pool).
+RL runs on verl's own trainer. `src/rl.py` supplies three pieces:
+- the training data (`prepare-rl`);
+- the search agent as a verl agent loop, with the same prompt, tools, budgets and final-step rule
+  as collection;
+- the reward: 1 if the Qwen3-32B judge marks the final answer correct, with the same request as
+  `grade`.
+
+[configs/rl_rloo.yaml](configs/rl_rloo.yaml) configures the run:
+- 8 rollouts per question;
+- RLOO advantages;
+- token-mean loss with truncated importance weights;
+- the judge on its own GPU.
 
 ```bash
-python src/main.py rl --dry-run    # pool size, depth mix, schedule, server and trainer commands
-python src/main.py rl              # rerun the same command to resume
+python src/main.py prepare-rl          # configs/rl_data.json -> runs/rl-data/<name>/{train,val}.parquet
+PYTHONPATH=src python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_rloo
 ```
 
-Each round still restarts the policy and judge servers and passes optimizer state through disk;
-replacing that is the next step, so do not start long runs yet.
+Before launching:
+- Launch from the repository root; the config resolves repository paths with `$PWD`.
+- Export the tool credentials as for collection; rollouts search and browse live.
+- `trainer.n_gpus_per_node` GPUs train and serve the 8B policy, and
+  `reward.reward_model.n_gpus_per_node` more serve the judge (3 + 1 on a 4-GPU machine).
+
+Any key can be overridden as `key=value`, e.g. `actor_rollout_ref.model.path=/abs/path/to/sft/final`
+to start from an SFT export. Checkpoints are written every `trainer.save_freq` steps under
+`checkpoints/<experiment>`, and a rerun resumes from the newest. Training rollouts and validation
+generations are dumped under `runs/<experiment>/`.
+
+`requirements.txt` installs CPU PyTorch and verl on a laptop. That is enough to compose the config
+and run the agent loop and reward without a GPU; vLLM and training need the GPU machine.
 
 ## Runs and provenance
 

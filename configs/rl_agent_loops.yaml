@@ -1,0 +1,3 @@
+# Agent loops verl can run, chosen per dataset row by its `agent_name` column.
+- name: alphasteer
+  _target_: rl.AlphaSteerAgentLoop

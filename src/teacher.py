@@ -11,6 +11,12 @@ def teacher_command(config):
     return vllm_command(teacher["model"], teacher["revision"], teacher)
 
 
+def logprob_tables(entries):
+    """vLLM `prompt_logprobs` entries -> one {token id: log-probability} table per position."""
+    return [{int(token): value["logprob"] if isinstance(value, dict) else value for token, value in (entry or {}).items()}
+            for entry in entries]
+
+
 def serve_teacher(config, dry_run=False):
     """One Qwen3-32B server handles both teacher and judge requests (their configs must match)."""
     launch(teacher_command(config), config["teacher"], model_api_key(config, "teacher"), dry_run)
@@ -44,9 +50,7 @@ class Teacher(Endpoint):
             response, _ = request_with_retries("teacher_score", lambda: self.http.post(
                 self.settings["base_url"].rstrip("/") + "/completions", json=body), self.retries)
             payload = response.json()
-            entries = payload["choices"][0]["prompt_logprobs"][len(prompt):len(prompt) + len(ids)]
-            tables = [{int(token): value["logprob"] if isinstance(value, dict) else value
-                       for token, value in (entry or {}).items()} for entry in entries]
+            tables = logprob_tables(payload["choices"][0]["prompt_logprobs"][len(prompt):len(prompt) + len(ids)])
             if len(tables) != len(ids) or any(token not in table for token, table in zip(ids, tables)):
                 raise InfrastructureError("teacher_score", f"Teacher log-probabilities are missing for turn {index}")
             teacher_logprobs.append([table[token] for token, table in zip(ids, tables)])

@@ -39,23 +39,21 @@ Pinned releases live in `configs/datasets.json`. [DATASETS.md](DATASETS.md) cove
 ## Collect: baseline → grade → steer
 
 `configs/deepforge.json` describes every collection role: student, teacher, judge, tools, and
-steering. On one 96 GB GPU only one model is served at a time, so run the server in one
-terminal and the commands in another. `serve` starts the student (port 8000). `serve-teacher`
-starts Qwen3-32B (port 8002), which handles both teacher and judge requests. Stop a server with
-Ctrl+C and wait for `nvidia-smi` to show free memory before starting the other.
+steering. `serve` starts the student (port 8000, GPU 0). `serve-teacher` starts Qwen3-32B (port
+8002, GPU 1), which handles both teacher and judge requests. Each role's GPU is its
+`cuda_visible_devices`. With both servers up (one terminal each), every command runs to the end:
 
 ```bash
-# student server up
 python src/main.py baseline --output runs/deepforge-8b --limit 100      # --offset/--attempts also work
-# teacher server up
 python src/main.py grade --run runs/deepforge-8b --output runs/deepforge-8b-grades
 python src/main.py steer --run runs/deepforge-8b-grades --output runs/deepforge-8b-steering
-# student server up: continuations
-python src/main.py steer --output runs/deepforge-8b-steering --resume
-# teacher server up: judge the continuations
-python src/main.py steer --output runs/deepforge-8b-steering --resume
 python src/main.py summary --run runs/deepforge-8b-steering
 ```
+
+On a single 96 GB GPU, set all three `cuda_visible_devices` to `"0"` and serve one model at a
+time: baseline with the student up, grade with the teacher up, then `steer` (rerun with `--resume`
+after each server switch; see below). Stop a server with Ctrl+C and wait for `nvidia-smi` to show
+free memory before starting the other.
 
 Each steering candidate (one per failed trajectory, in `candidates/`) moves through three
 phases. In the teacher phase, the teacher scores every turn and a turn s* is selected; the
@@ -110,30 +108,49 @@ RL runs on verl's own trainer. `src/rl.py` supplies three pieces:
 - the reward: 1 if the Qwen3-32B judge marks the final answer correct, with the same request as
   `grade`.
 
-[configs/rl_rloo.yaml](configs/rl_rloo.yaml) configures the run:
-- 8 rollouts per question;
-- RLOO advantages;
-- token-mean loss with truncated importance weights;
-- the judge on its own GPU.
+`src/guided.py` adds teacher-guided groups, the method of this project. When all 8 rollouts of
+a question fail, the teacher scores one of them and the steering rule selects a turn s*. The
+group is then rebuilt from the state before s*: student branches, and teacher turns followed by
+student continuations. Student tokens get leave-one-out advantages within their branch set, and
+a teacher turn's tokens get weight λ·max(0, Q_teacher − V_student). The module docstring has the
+full method.
+
+Two run configs share [configs/rl_common.yaml](configs/rl_common.yaml), which sets 8 rollouts per
+question, token-mean loss with truncated importance weights, and the 2-GPU layout:
+- [configs/rl_rloo.yaml](configs/rl_rloo.yaml): plain RLOO (the baseline);
+- [configs/rl_guided.yaml](configs/rl_guided.yaml): RLOO plus guided groups.
 
 ```bash
 python src/main.py prepare-rl          # configs/rl_data.json -> runs/rl-data/<name>/{train,val}.parquet
-PYTHONPATH=src python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_rloo
+PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_rloo
+PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_guided
 ```
 
+Guided variants are overrides of `rl_guided` (give each its own `trainer.experiment_name`):
+
+| Variant | Overrides |
+| --- | --- |
+| Teacher tokens trained (default) | `alphasteer.guided.teacher_weight=1.0` |
+| Teacher turns as context only | `alphasteer.guided.teacher_weight=0` |
+| No-teacher restart control | `alphasteer.guided.teacher_turns=0 alphasteer.guided.student_branches=8` |
+
 Before launching:
-- Launch from the repository root; the config resolves repository paths with `$PWD`.
+- Launch from the repository root with `PYTHONPATH="$PWD/src"`; the configs resolve repository
+  paths with `$PWD`, and verl's processes import our modules from there.
 - Export the tool credentials as for collection; rollouts search and browse live.
-- `trainer.n_gpus_per_node` GPUs train and serve the 8B policy, and
-  `reward.reward_model.n_gpus_per_node` more serve the judge (3 + 1 on a 4-GPU machine).
+- Two GPUs: the 8B policy trains and generates on one (FSDP2 keeps its training state in CPU
+  memory), and the Qwen3-32B judge and teacher has the other.
 
 Any key can be overridden as `key=value`, e.g. `actor_rollout_ref.model.path=/abs/path/to/sft/final`
 to start from an SFT export. Checkpoints are written every `trainer.save_freq` steps under
-`checkpoints/<experiment>`, and a rerun resumes from the newest. Training rollouts and validation
-generations are dumped under `runs/<experiment>/`.
+`checkpoints/<experiment>` (the newest two are kept), and a rerun resumes from the newest. Training
+rollouts and validation generations are dumped under `runs/<experiment>/`. Guided runs also write
+one JSON per all-fail question and step to `runs/<experiment>/guided/` (the selection, the teacher
+turns, every member's outcome), and log `guided/*` metrics.
 
-`requirements.txt` installs CPU PyTorch and verl on a laptop. That is enough to compose the config
-and run the agent loop and reward without a GPU; vLLM and training need the GPU machine.
+`requirements.txt` installs CPU PyTorch and verl on a laptop. That is enough to compose the configs
+and run the agent loop, the guided worker and the reward without a GPU; vLLM and training need
+the GPU machine.
 
 ## Runs and provenance
 

@@ -1,0 +1,131 @@
+# Settings shared by the RL runs (rl_rloo.yaml, rl_guided.yaml), merged over verl's ppo_trainer
+# defaults. Not a run config itself: launch one of those two.
+#
+# Two GPUs (2 x RTX PRO 6000, 96 GB each): the Qwen3-32B judge and teacher has one to itself; the
+# 8B policy trains and generates on the other, taking turns (vLLM sleeps during the update, and the
+# FSDP2 parameters, gradients and Adam states stay in CPU memory).
+
+# Read by src/rl.py and src/guided.py inside verl's workers (paths relative to the repository root).
+alphasteer:
+  base_config: configs/deepforge.json   # student prompt and budgets, web tools, judge and teacher, steering rule
+  tool_cache: runs/rl-tool-cache        # shared by RL runs: the same query gets the same observation
+  rollout_retries: 2                    # restarts of a trajectory after a tool-provider failure
+  teacher_router: null                  # set at start-up: verl's router to the Qwen3-32B server
+  guided:                               # teacher-guided groups (src/guided.py); off for plain RLOO
+    enable: false
+    student_branches: 4                 # n_s
+    teacher_turns: 2                    # m; 0 is the no-teacher restart control
+    continuations: 2                    # K per teacher turn; n_s + m * K = rollout.n
+    teacher_weight: 1.0                 # lambda on w_j = lambda * max(0, Q_j - V_S); 0 = teacher turn as context only
+    teacher_timeout_seconds: 900        # teacher requests queue behind the judge on the shared server
+    record_dir: null                    # one JSON per all-fail question and step
+
+data:
+  train_files: ${oc.env:PWD}/runs/rl-data/deepforge-train3000-val7960/train.parquet
+  val_files: ${oc.env:PWD}/runs/rl-data/deepforge-train3000-val7960/val.parquet
+  train_batch_size: 32                  # questions per step; each gets rollout.n trajectories
+  max_prompt_length: 2048
+  max_response_length: 16384            # generated + tool-observation tokens per trajectory
+  return_raw_chat: true                 # required by agent loops
+  filter_overlong_prompts: true
+  apply_chat_template_kwargs:
+    enable_thinking: true
+
+actor_rollout_ref:
+  model:
+    # Qwen3-8B at the pinned revision (the snapshot vLLM downloaded); override with an SFT export.
+    path: ${oc.env:HOME}/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+    enable_gradient_checkpointing: true
+    # FlashAttention-2 does not support the RTX PRO 6000 (sm_120): PyTorch SDPA, no sequence packing.
+    use_remove_padding: false
+    override_config:
+      attn_implementation: sdpa
+  actor:
+    strategy: fsdp2
+    fsdp_config:
+      offload_policy: true              # FSDP2 CPU offload: the ~131 GB of fp32 training state lives in CPU memory
+    ppo_mini_batch_size: 16             # questions per optimizer step: 2 updates per 32-question batch
+    use_dynamic_bsz: true
+    ppo_max_token_len_per_gpu: 20480
+    loss_agg_mode: token-mean           # every generated token in the batch weighs the same
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    entropy_coeff: 0
+    use_kl_loss: false
+    optim:
+      lr: 1.0e-6
+      weight_decay: 0.0
+  rollout:
+    name: vllm
+    mode: async
+    n: 8                                # trajectories per question (the RLOO group)
+    temperature: 1.0                    # raw policy: the importance weights compare like with like
+    top_p: 1.0
+    top_k: -1
+    calculate_log_probs: true
+    tensor_model_parallel_size: 1
+    gpu_memory_utilization: 0.85        # vLLM's share while awake; the actor's state is in CPU memory then
+    multi_turn:
+      enable: true
+      format: hermes
+    agent:
+      default_agent_loop: alphasteer
+      agent_loop_config_path: ${oc.env:PWD}/configs/rl_agent_loops.yaml
+      # Holds each question's rollouts until all are judged; guides all-fail groups when enabled.
+      agent_loop_manager_class: guided.GuidedAgentLoopManager
+    val_kwargs:                         # validation samples like collection (Qwen3 thinking settings)
+      temperature: 0.6
+      top_p: 0.95
+      top_k: 20
+      n: 1
+      do_sample: true
+
+algorithm:
+  adv_estimator: rloo                   # A_i = r_i - mean of the other rewards in its group
+  use_kl_in_reward: false
+  rollout_correction:
+    rollout_is: token                   # truncated importance weights min(pi_train / pi_vllm, 2)
+    rollout_is_threshold: 2.0
+
+reward:
+  custom_reward_function:
+    path: pkg://rl                      # rl.compute_score (imported as a module, like the agent loop)
+    name: compute_score
+    reward_kwargs:
+      base_config: configs/deepforge.json
+  reward_model:
+    # The Qwen3-32B judge, served by verl on its own GPU; each trajectory is judged as it finishes.
+    # Guided groups also send it teacher scoring and teacher turns (prompts up to ~18K tokens).
+    enable: true
+    enable_resource_pool: true
+    n_gpus_per_node: 1
+    nnodes: 1
+    model_path: ${oc.env:HOME}/.cache/huggingface/hub/models--Qwen--Qwen3-32B/snapshots/9216db5781bf21249d130ec9da846c4624c16137
+    rollout:
+      name: vllm
+      tensor_model_parallel_size: 1
+      gpu_memory_utilization: 0.9
+      enforce_eager: false              # CUDA graphs: teacher turns are long generations
+      max_model_len: 36864              # as the collection teacher/judge server
+      prompt_length: 32768
+      response_length: 4096
+
+trainer:
+  project_name: alphasteer
+  logger: [console, tensorboard]
+  nnodes: 1
+  n_gpus_per_node: 1                    # the actor + rollout GPU; the judge has its own GPU above
+  total_epochs: 1
+  save_freq: 10
+  max_actor_ckpt_to_keep: 2            # a checkpoint (weights + Adam states) is ~98 GB; resuming uses the newest
+  test_freq: 10
+  val_before_train: true
+  default_local_dir: ${oc.env:PWD}/checkpoints/${trainer.experiment_name}
+  rollout_data_dir: ${oc.env:PWD}/runs/${trainer.experiment_name}/rollouts
+  validation_data_dir: ${oc.env:PWD}/runs/${trainer.experiment_name}/validation
+
+ray_kwargs:
+  ray_init:
+    runtime_env:
+      # Runs in every verl process: verl's "sync" trainer becomes guided.AlphaSteerTrainer.
+      worker_process_setup_hook: guided.setup_worker

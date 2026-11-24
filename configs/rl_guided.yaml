@@ -1,0 +1,27 @@
+# Teacher-guided groups (src/guided.py): the plain RLOO run (rl_rloo.yaml, settings in
+# rl_common.yaml) with every all-fail question's group replaced by a guided group. From the
+# repository root:
+#
+#   PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_guided
+#
+# Variants, as command-line overrides (give each its own trainer.experiment_name):
+#   teacher tokens trained (default)   alphasteer.guided.teacher_weight=1.0
+#   teacher turns as context only      alphasteer.guided.teacher_weight=0
+#   no-teacher restart control         alphasteer.guided.teacher_turns=0 alphasteer.guided.student_branches=8
+
+hydra:
+  searchpath:
+    - pkg://verl.trainer.config
+
+defaults:
+  - ppo_trainer
+  - rl_common
+  - _self_
+
+alphasteer:
+  guided:
+    enable: true
+    record_dir: ${oc.env:PWD}/runs/${trainer.experiment_name}/guided
+
+trainer:
+  experiment_name: deepforge-8b-guided

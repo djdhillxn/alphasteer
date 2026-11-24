@@ -1,18 +1,21 @@
 """Group RL for the search agent on verl: training data, the agent loop, and the judge reward.
 
 verl runs the RL itself: its V1 trainer (`python -m verl.trainer.main_ppo`), configured by
-`configs/rl_rloo.yaml`. This module supplies the three project-specific pieces verl loads.
+`configs/rl_rloo.yaml` and `configs/rl_guided.yaml`. This module supplies the project-specific
+pieces verl loads; `guided.py` adds the teacher-guided groups on top of them.
 
   prepare_rl_data       DeepForge questions -> train/val parquet files in verl's dataset format.
   AlphaSteerAgentLoop   The search agent as a verl agent loop. It has the same system prompt,
                         tools, budgets and final-step rule as baseline collection
                         (`agent.rollout`), but it works on token IDs. The trained tokens are
                         exactly the sampled ones, and their vLLM log-probabilities come with them.
+                        A trajectory can also start from a restart state (a prefix of another
+                        trajectory, optionally followed by a teacher turn).
   compute_score         The reward. It is 1 if the Qwen3-32B judge marks the final answer
                         correct, else 0. verl serves the judge as a generative reward model on
                         its own GPU, and this function sends it the same request as `grading.py`.
 
-Groups, advantages and the update are verl's (see the config): n rollouts per question, RLOO
+Groups, advantages and the update are verl's (see the configs): n rollouts per question, RLOO
 advantages, token-mean PPO loss, and truncated importance weights against the rollout
 log-probabilities. Prompt and tool-observation tokens have response_mask 0 and are never trained.
 """
@@ -21,18 +24,21 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 from agent import FINAL_STEP, final_answer, new_episode, utc_now
 from data import load_dataset, load_json, read_jsonl, save_json, save_provenance
 from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict
 from tools import TOOL_SCHEMAS, InfrastructureError, WebTools
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
-from verl.experimental.agent_loop.tool_agent_loop import AgentState, ToolAgentLoop
+from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
 from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
 
 
 ROOT = Path(__file__).resolve().parents[1]
 AGENT_NAME = "alphasteer"
+# The budget counters a restart state carries over (`AlphaSteerAgentLoop.state`).
+BUDGET_KEYS = ("tool_calls", "search_queries", "generated_tokens", "final_step")
 
 
 # ---------------------------------------------------------------------------
@@ -141,6 +147,13 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
     Difference from collection: verl keeps the exact generated tokens in the context, while
     collection re-renders the chat each turn. The tokens trained on are therefore exactly the
     tokens the model saw.
+
+    Restart states (for teacher-guided groups, `guided.py`). A restart state is a trajectory
+    prefix: its tokens (prompt plus response so far), its chat messages, its turn counters and
+    the budgets it used. `run(restart=...)` continues from one instead of from the question; the
+    restored response tokens are context (mask 0). Each trajectory reports where every assistant
+    turn started (`extra_fields["history"]`), so `restart_state` can rebuild the state before any
+    turn. `teacher_turn` appends a teacher's turn to a restart state.
     """
 
     def __init__(self, *args, tools=None, **kwargs):
@@ -162,15 +175,22 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
         self.max_assistant_turns, self.max_user_turns, self.max_parallel_calls = None, None, 1024
         self.eos_ids = {self.tokenizer.convert_tokens_to_ids(token) for token in ("<|im_end|>", "<|endoftext|>")}
 
-    async def run(self, sampling_params, **kwargs):
+    def new_state(self, retry=0):
+        """Outcome and budget counters of a fresh trajectory."""
+        return {"status": None, "final_answer": None, "tool_calls": 0, "search_queries": 0,
+                "generated_tokens": 0, "final_step": False, "retries": retry, "error": None}
+
+    async def run(self, sampling_params, restart=None, **kwargs):
         """Run one trajectory; restart it after a tool-provider failure, like collection's retries.
 
-        A trajectory that still fails is kept with an empty training mask (no tokens trained) and
-        status `infrastructure_error`; the reward function gives it 0 without calling the judge.
+        `restart` (a restart state) starts the trajectory from that prefix instead of the
+        question. A trajectory that still fails is kept with an empty training mask (no tokens
+        trained) and status `infrastructure_error`; the reward function gives it 0 without
+        calling the judge.
         """
+        self.restart = restart
         for retry in range(self.retries + 1):
-            self.state = {"status": None, "final_answer": None, "tool_calls": 0, "search_queries": 0,
-                          "generated_tokens": 0, "final_step": False, "retries": retry, "error": None}
+            self.state, self.turns = self.new_state(retry), []
             try:
                 output = await super().run(sampling_params, **kwargs)
             except InfrastructureError as error:
@@ -180,11 +200,81 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
                 # verl stopped the loop on its response-length cap (rollout.response_length).
                 self.state["status"] = "context_budget_exhausted"
             output.extra_fields.update(self.state)
+            # Restart points for guided groups. The guided worker removes them before the
+            # trajectory is stored (the chat holds every tool observation).
+            output.extra_fields["history"] = {"messages": self.agent_data.messages, "turns": self.turns}
             return output
         prompt_ids = await self.ct_build_initial_tokens(list(kwargs["raw_prompt"]), tools=self.tool_schemas)
         eos = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
         return AgentLoopOutput(prompt_ids=prompt_ids, response_ids=[eos], response_mask=[0], response_logprobs=[0.0],
                                num_turns=1, metrics={}, extra_fields=dict(self.state))
+
+    def restore(self, agent_data, restart):
+        """Load a restart state into `agent_data` and the budgets; its response tokens are context."""
+        length = restart["response_length"]
+        agent_data.prompt_ids = list(restart["token_ids"])
+        agent_data.response_mask = [0] * length
+        # verl aligns log-probabilities with the mask; context positions carry 0.0, as for tools.
+        agent_data.response_logprobs = [0.0] * length if self.rollout_config.calculate_log_probs else []
+        agent_data.messages = list(restart["messages"])
+        agent_data.user_turns, agent_data.assistant_turns = restart["user_turns"], restart["assistant_turns"]
+        self.state.update(restart["budget"])
+
+    def snapshot(self, agent_data):
+        """The restart state at the current point of the trajectory."""
+        return {"token_ids": list(agent_data.prompt_ids), "response_length": len(agent_data.response_mask),
+                "messages": list(agent_data.messages), "user_turns": agent_data.user_turns,
+                "assistant_turns": agent_data.assistant_turns,
+                "budget": {key: self.state[key] for key in BUDGET_KEYS}}
+
+    async def _handle_pending_state(self, agent_data, sampling_params):
+        self.agent_data = agent_data
+        if self.restart is None:
+            return await super()._handle_pending_state(agent_data, sampling_params)
+        self.restore(agent_data, self.restart)
+        if "finished" in self.restart:
+            # The teacher's turn ended this trajectory (see teacher_turn): nothing is generated.
+            self.state.update(self.restart["finished"])
+            return AgentState.TERMINATED
+        return AgentState.GENERATING
+
+    async def teacher_turn(self, restart, token_ids):
+        """Append a teacher's turn (its exact tokens) to a restart state; return the state after it.
+
+        If the turn calls tools while tools are still available, the calls run here, once, and the
+        returned state ends after their observations, so every student continuation of that
+        teacher turn sees the same observations. Otherwise the turn ends the trajectory: the
+        returned state carries `finished` (the status and final answer, judged as for a student
+        turn). Either way the teacher's tokens are context (mask 0), and `teacher_span` gives
+        their response positions so the trainer can find them. Returns None if the observations
+        do not fit in the response budget. Tool-provider failures raise InfrastructureError.
+        """
+        self.state = self.new_state()
+        agent_data = AgentData(messages=[], image_data=None, video_data=None, audio_data=None,
+                               mm_processor_kwargs=None, metrics={}, request_id=uuid4().hex, tools_kwargs={})
+        self.restore(agent_data, restart)
+        start = len(agent_data.response_mask)
+        merged, mask, logprobs = await self.ct_merge_assistant_token(
+            agent_data.prompt_ids, token_ids, agent_data.response_mask, agent_data.response_logprobs,
+            assistant_logprobs=[0.0] * len(token_ids))
+        agent_data.prompt_ids, agent_data.response_logprobs = merged.token_ids, logprobs
+        agent_data.response_mask = mask[:start] + [0] * (len(mask) - start)
+        agent_data.assistant_turns += 1
+        self.state["generated_tokens"] += len(token_ids)
+        span = [start, len(agent_data.response_mask)]
+        content, agent_data.tool_calls = await self.tool_parser.extract_tool_calls(
+            token_ids, [tool.tool_schema for tool in self.tools.values()])
+        agent_data.messages.append(self._build_assistant_message(content, agent_data))
+        if agent_data.tool_calls and not self.state["final_step"]:
+            if await self._handle_processing_tools_state(agent_data) == AgentState.TERMINATED:
+                return None
+            return {**self.snapshot(agent_data), "teacher_span": span}
+        if agent_data.tool_calls:
+            finished = {"status": "tool_call_after_budget", "final_answer": None}
+        else:
+            status, answer = final_answer(answer_text(self.tokenizer.decode(token_ids, skip_special_tokens=False)))
+            finished = {"status": status, "final_answer": answer}
+        return {**self.snapshot(agent_data), "teacher_span": span, "finished": finished}
 
     async def _handle_generating_state(self, agent_data, sampling_params, ignore_termination=False):
         state = self.state
@@ -207,8 +297,14 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
             agent_data.user_turns += 1
             state["final_step"] = True
         messages_before = len(agent_data.messages)
+        # Where this turn starts: enough to rebuild the restart state before it (restart_state).
+        turn = {"start": len(agent_data.response_mask), "messages": messages_before,
+                "user_turns": agent_data.user_turns, "assistant_turns": agent_data.assistant_turns,
+                "budget": {key: state[key] for key in BUDGET_KEYS}}
+        self.turns.append(turn)
         params = {**sampling_params, "max_tokens": min(self.turn_tokens, remaining)}
         next_state = await super()._handle_generating_state(agent_data, params, ignore_termination)
+        turn.update(end=len(agent_data.response_mask), tool_call=next_state == AgentState.PROCESSING_TOOLS)
         generated = agent_data.response_ids
         state["generated_tokens"] += len(generated)
         if not generated or generated[-1] not in self.eos_ids:
@@ -248,6 +344,19 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
                 state["search_queries"] += output.get("search_queries", 0)
                 observation = output["observation"]
         return ToolResponse(text=json.dumps(observation, ensure_ascii=False)), 0.0, {}
+
+
+def restart_state(output, history, index):
+    """The restart state just before assistant turn `index` of a finished trajectory.
+
+    The context is append-only, so the state is a prefix of the trajectory: the tokens up to the
+    turn's first generated token, the messages written before it, and the counters recorded when
+    it started.
+    """
+    turn = history["turns"][index]
+    return {"token_ids": list(output.prompt_ids) + list(output.response_ids[:turn["start"]]),
+            "response_length": turn["start"], "messages": history["messages"][:turn["messages"]],
+            "user_turns": turn["user_turns"], "assistant_turns": turn["assistant_turns"], "budget": dict(turn["budget"])}
 
 
 # ---------------------------------------------------------------------------

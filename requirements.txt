@@ -9,6 +9,8 @@ pyarrow==24.0.0
 # Training framework. On a laptop this installs CPU PyTorch, which is enough to check our
 # verl extensions (agent loop, reward, data, configs); requirements-gpu.txt pins the CUDA
 # 12.9 builds. The verl-core extra brings TransferQueue, which verl's default trainer needs.
+# torch and transformers are the versions verl 0.9.1's own vllm and fsdp extras pin (with
+# vllm 0.24.0): verl's tested stack, the same on the laptop and the VM.
 torch==2.11.0
 transformers==5.9.0
 verl[verl-core]==0.9.1

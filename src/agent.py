@@ -71,6 +71,8 @@ def validate_config(config):
     inference, tools = config["inference"], config["tools"]
     server(inference, "inference", config["models"]["student_revision"])
     counts(inference, "inference", ("max_tokens_per_turn", "max_generated_tokens", "max_tool_calls", "max_assistant_turns"))
+    require(0 < inference.get("context_budget", inference["max_model_len"]) <= inference["max_model_len"],
+            "inference.context_budget must be in (0, max_model_len]")
     require(0 <= inference.get("top_logprobs", 0) <= 20, "inference.top_logprobs must be 0–20 (vLLM's limit)")
     counts(tools, "tools", ("search_results", "max_queries", "reader_max_tokens", "reader_chunk_tokens",
                             "search_timeout_seconds", "browse_timeout_seconds"))
@@ -128,8 +130,12 @@ def server_environment(settings, api_key):
     return environment
 
 
-def vllm_command(model, revision, settings):
+def vllm_command(model, revision, settings, weights=None):
     """Serve one model with Qwen3's reasoning and tool-call parsers and raw log-probabilities.
+
+    `weights` is a fine-tuned checkpoint directory (an SFT `final` or RL `global_step_N/hf`
+    export). The tokenizer and chat template always come from the pinned base model, so every
+    evaluated checkpoint renders its prompts exactly as the base model does.
 
     Prefix caching reuses the unchanged conversation history of every agent turn. Requests that
     ask for prompt log-probabilities (teacher scoring) are recomputed by vLLM, so scoring still
@@ -140,7 +146,8 @@ def vllm_command(model, revision, settings):
         raise ValueError("Local serving expects an http://127.0.0.1:PORT/v1 base URL")
     return [
         sys.executable, "-m", "vllm.entrypoints.openai.api_server",
-        "--model", model, "--revision", revision, "--tokenizer-revision", revision,
+        "--model", weights or model, *([] if weights else ["--revision", revision]),
+        "--tokenizer", model, "--tokenizer-revision", revision,
         "--served-model-name", settings["served_model"], "--host", endpoint.hostname,
         "--port", str(endpoint.port or 80), "--dtype", settings["dtype"],
         "--tensor-parallel-size", str(settings["tensor_parallel_size"]),
@@ -153,9 +160,15 @@ def vllm_command(model, revision, settings):
     ]
 
 
+def checkpoint_path(models):
+    """The fine-tuned student's checkpoint directory, or None for the pinned base model."""
+    return str(ROOT / models["checkpoint"]) if models.get("checkpoint") else None
+
+
 def server_command(config):
     validate_config(config)
-    return vllm_command(config["models"]["student"], config["models"]["student_revision"], config["inference"])
+    models = config["models"]
+    return vllm_command(models["student"], models["student_revision"], config["inference"], checkpoint_path(models))
 
 
 def launch(command, settings, api_key, dry_run=False):
@@ -186,6 +199,14 @@ def load_tokenizer(directory):
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
+
+def connect(factory):
+    """A client for an online server, or None when nothing is listening there."""
+    try:
+        return factory()
+    except InfrastructureError:
+        return None
+
 
 class Endpoint:
     """An OpenAI-compatible vLLM server for one role; it refuses to talk to the wrong model."""
@@ -235,7 +256,9 @@ class Endpoint:
         # rendered prompt itself rather than the message dictionary.
         if required_reasoning and required_reasoning.strip() not in self.tokenizer.decode(prompt["tokens"], skip_special_tokens=False):
             raise InfrastructureError("tokenize", "Retained teacher reasoning is missing from the rendered prompt")
-        room = settings["max_model_len"] - prompt["count"]
+        # `context_budget` caps the agent below its server's limit: the Qwen3-32B agent row runs on
+        # the 36,864-token judge server with the student's 32,768-token budget.
+        room = settings.get("context_budget", settings["max_model_len"]) - prompt["count"]
         if room < 1:
             return {"context_exhausted": True, "prompt_token_count": prompt["count"],
                     "tokenization_attempts": tokenization_attempts}
@@ -268,9 +291,8 @@ class Student(Endpoint):
         from huggingface_hub import snapshot_download
 
         models = config["models"]
-        # RL serves a fine-tuned local export, whose server root is that directory.
-        super().__init__(config["inference"], models.get("student_served_root") or models["student"],
-                         model_api_key(config, "student"))
+        # vLLM reports what it loaded as the model's root: the checkpoint directory or the base model.
+        super().__init__(config["inference"], checkpoint_path(models) or models["student"], model_api_key(config, "student"))
         try:
             snapshot_download(repo_id=models["student"], revision=models["student_revision"],
                               allow_patterns=TOKENIZER_FILES, local_dir=Path(directory) / "tokenizer")
@@ -310,13 +332,13 @@ def run_tools(record, step, calls, web, max_tool_calls, stop):
             return False
         function, started = call["function"], time.monotonic()
         if record["tool_calls"] >= max_tool_calls:
-            output = {"observation": {"error": "tool_budget_exhausted"}, "cache": []}
+            output = {"observation": {"error": "tool_budget_exhausted"}, "cache": [], "blocked": 0}
         else:
             record["tool_calls"] += 1
             try:
                 arguments = json.loads(function["arguments"]) if isinstance(function["arguments"], str) else function["arguments"]
             except (ValueError, TypeError):
-                output = {"observation": {"error": "invalid_arguments", "message": "Arguments must be valid JSON"}, "cache": []}
+                output = {"observation": {"error": "invalid_arguments", "message": "Arguments must be valid JSON"}, "cache": [], "blocked": 0}
             else:
                 output = web.execute(function["name"], arguments)
         record["search_queries"] += output.get("search_queries", 0)
@@ -423,51 +445,69 @@ def latest_episode(directory, question_id, attempt):
 
 
 def selected_records(config):
+    """The run's questions: the dataset split (or a named subset of it), then the offset/limit slice."""
     data = config["data"]
-    if data["name"] not in ("frames", "deepforge"):
-        raise ValueError("Collection supports FRAMES and DeepForge; BrowseComp and GAIA are download/inspect only")
-    records, manifest = load_dataset(data, ROOT / data["directory"], data.get("split"))
+    records, manifest = load_dataset(data, ROOT / data["directory"], data.get("split"), data.get("subset"))
     start, count = config["baseline"]["offset"], config["baseline"]["limit"]
     if start + count > len(records):
-        raise ValueError(f"Requested subset exceeds the {len(records)} downloaded questions")
-    return records[start:start + count], manifest
+        raise ValueError(f"Requested subset exceeds the {len(records)} available questions")
+    records = records[start:start + count]
+    if any(record.get("attachment") or not record["answer_available"] for record in records):
+        raise ValueError("Every question needs a reference answer and no attachment (the agent only searches and browses)")
+    return records, manifest
 
 
 def plan(config):
     validate_config(config)
     records, _ = selected_records(config)
-    result = {"student": config["models"]["student"], "dataset": config["data"]["name"],
+    result = {"student": checkpoint_path(config["models"]) or config["models"]["student"],
+              "dataset": config["data"]["name"], "subset": config["data"].get("subset"),
               "questions": len(records), "first_question": records[0]["id"] if records else None,
               "attempts_per_question": config["baseline"]["attempts"], "workers": config["baseline"]["workers"],
               "endpoint": config["inference"]["base_url"],
               "required_environment": {name: bool(os.environ.get(name)) for name in REQUIRED_ENV}}
-    if records and "depth" in records[0]:
-        result["depth_counts"] = dict(sorted(Counter(str(record["depth"]) for record in records).items()))
+    for key in ("depth", "level", "topic"):
+        if records and key in records[0]:
+            result[key + "_counts"] = dict(sorted(Counter(str(record[key]) for record in records).items()))
     return result
 
 
+def episode_row(question_id, attempt, record):
+    """One row of a baseline's index.jsonl: an attempt's outcome and how it used its budgets."""
+    if record is None:
+        return {"question_id": question_id, "attempt": attempt, "retry": None, "status": "pending"}
+    results = [result for turn in record["turns"] for result in turn["tool_results"]]
+    last = record["turns"][-1]["response"] if record["turns"] else None
+    return {"question_id": question_id, "attempt": attempt, "retry": record["retry"], "status": record["status"],
+            "turns": len(record["turns"]), "tool_calls": record["tool_calls"], "search_queries": record["search_queries"],
+            "browses": sum(result["name"] == "browse" for result in results),
+            "blocked": sum(result["blocked"] for result in results),
+            "generated_tokens": record["generated_tokens"],
+            "context_tokens": len(last["prompt_token_ids"]) + len(last["choices"][0]["token_ids"]) if last else 0}
+
+
 def summarize(directory):
+    """Write index.jsonl (one row per planned attempt) and summary.json for a baseline run."""
     directory = Path(directory)
     run = load_json(directory / "run.json")
-    statuses, latest = Counter(), []
-    for question_id in run["question_ids"]:
-        for attempt in range(run["attempts"]):
-            _, record = latest_episode(directory, question_id, attempt)
-            statuses[record["status"] if record else "pending"] += 1
-            if record:
-                latest.append(record)
-    summary = {"planned_attempts": len(run["question_ids"]) * run["attempts"], "statuses": dict(statuses),
-               "answered": statuses["answered"],
-               "generated_tokens": sum(item["generated_tokens"] for item in latest),
-               "tool_calls": sum(item["tool_calls"] for item in latest),
-               "search_queries": sum(item["search_queries"] for item in latest),
+    rows = [episode_row(question_id, attempt, latest_episode(directory, question_id, attempt)[1])
+            for question_id in run["question_ids"] for attempt in range(run["attempts"])]
+    statuses = Counter(row["status"] for row in rows)
+    started = [row for row in rows if row["retry"] is not None]
+    summary = {"planned_attempts": len(rows), "statuses": dict(statuses), "answered": statuses["answered"],
+               **{key: sum(row[key] for row in started) for key in ("generated_tokens", "tool_calls", "search_queries", "browses", "blocked")},
                "updated_at_utc": utc_now()}
+    save_bytes(directory / "index.jsonl", "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode())
     save_json(directory / "summary.json", summary)
     return summary
 
 
-def run_baseline(config, directory, resume):
-    """Collect (or resume) student episodes; unfinished attempts get a new retry file."""
+def run_baseline(config, directory, resume, tool_cache=None):
+    """Collect (or resume) student episodes; unfinished attempts get a new retry file.
+
+    `tool_cache` replaces the run's own cache folder with a shared one (evaluation shares one
+    across all rows, so a repeated query gets the same observation).
+    """
     from filelock import FileLock
 
     validate_config(config)
@@ -489,8 +529,10 @@ def run_baseline(config, directory, resume):
         student, web, stop = None, None, threading.Event()
         try:
             student = Student(config, directory)
-            web = WebTools(config["tools"], directory / "tool_cache")
-            save_provenance(directory, "baseline", {"student_server": student.identity, "reader": web.identity})
+            cache = Path(tool_cache or directory / "tool_cache").resolve()
+            web = WebTools(config["tools"], cache)
+            save_provenance(directory, "baseline", {"student_server": student.identity, "reader": web.identity,
+                                                    "tool_cache": str(cache)})
             jobs = []
             for task in tasks:
                 for attempt in range(run["attempts"]):

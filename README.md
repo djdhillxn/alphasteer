@@ -34,7 +34,9 @@ python src/main.py download --dataset frames              # evaluation; also bro
 python src/main.py inspect --dataset deepforge --index 0 --count 2
 ```
 
-Pinned releases live in `configs/datasets.json`. [DATASETS.md](DATASETS.md) covers splits and protocols.
+Pinned releases and the evaluation subsets (GAIA `text103`, BrowseComp `sample200`) live in
+`configs/datasets.json`; `download --dataset gaia` also fetches the pinned GAIA list. [DATASETS.md](DATASETS.md)
+covers splits and protocols.
 
 ## Collect: baseline → grade → steer
 
@@ -78,16 +80,27 @@ The math is in `src/selection.py`.
 
 ## Supervised fine-tuning
 
-`configs/sft.json` lists the steering runs to combine (`sources`) and the training settings.
+`configs/sft.json` lists the runs to combine (`sources`) and the training settings; `base_config`
+names the student to train. Each source has a `kind`:
+
+| Kind | Run | Records |
+| --- | --- | --- |
+| `accepted` | steering | the accepted teacher turns (validated turns, ours) |
+| `interventions` | steering | every teacher turn that completed the rescue check (the no-gate ablation) |
+| `correct_episodes` | grading | every turn of every correct episode: the student's own (RFT), or the Qwen3-32B agent's (full teacher trajectories) |
+
+An optional `limit` keeps a fixed seeded subset (matched sizes, data-size sweeps). All sources
+must share one tokenizer (the 8B and 32B do).
 
 ```bash
 python src/main.py prepare-sft --config configs/sft.json
 torchrun --standalone --nproc-per-node=1 src/trainer.py --config configs/sft.json
 ```
 
-Each record is the student's exact prompt at s* (its own history) followed by the teacher's turn.
-The loss is the length-normalized NLL of the teacher tokens only. The final bf16 model is written
-to `checkpoint_output/final`. Resume with `--resume-from checkpoint_output/step-N` (needs `save_every`).
+Each record is a prompt exactly as the model saw it, followed by the tokens it generated for that
+turn. The loss is the length-normalized NLL of those generated tokens only. The final bf16 model is
+written to `checkpoint_output/final`. Resume with `--resume-from checkpoint_output/step-N` (needs
+`save_every`).
 
 ## Explorer
 
@@ -134,6 +147,11 @@ Guided variants are overrides of `rl_guided` (give each its own `trainer.experim
 | Teacher turns as context only | `alphasteer.guided.teacher_weight=0` |
 | No-teacher restart control | `alphasteer.guided.teacher_turns=0 alphasteer.guided.student_branches=8` |
 
+Dense on-policy distillation, the KD baseline, is `rl_rloo` with `alphasteer.opd.enable=true`
+(`trainer.experiment_name=deepforge-8b-rloo-opd`). The Qwen3-32B scores every finished rollout,
+and β·clip(log π_teacher − log π_old) joins each student token's advantage (`alphasteer.opd.coef`,
+`clip`); it logs `opd/*` metrics.
+
 Before launching:
 - Launch from the repository root with `PYTHONPATH="$PWD/src"`; the configs resolve repository
   paths with `$PWD`, and verl's processes import our modules from there.
@@ -151,6 +169,54 @@ turns, every member's outcome), and log `guided/*` metrics.
 `requirements.txt` installs CPU PyTorch and verl on a laptop. That is enough to compose the configs
 and run the agent loop, the guided worker and the reward without a GPU; vLLM and training need
 the GPU machine.
+
+## Evaluation
+
+[configs/eval.json](configs/eval.json) defines the benchmark sets and the rows of the results
+tables. Every row goes through the collection harness: the same prompt, tools, budgets, seeds and
+judge, and no teacher at test time.
+
+| Set | Questions | Attempts |
+| --- | --- | --- |
+| `frames` | all 824 | 2 |
+| `gaia` | the 103-task text-only validation list (`text103`) | 4 |
+| `browsecomp` | 200 of 1,266, a seeded topic-stratified sample (`sample200`) | 2 |
+| `deepforge` | held-out rows 7,460–7,959 of the training pool | 4 (8 for `sft`) |
+
+A row (`models`) is the untrained 8B, the Qwen3-32B as an agent, or an SFT or RL checkpoint
+(`config.models.checkpoint`, served with the base model's pinned tokenizer). `versus` names the
+row its paired Δ is against.
+
+```bash
+python src/main.py evaluate --model sft --dry-run     # questions per set, run folders, progress
+python src/main.py serve --model sft                  # the row's student server (port 8000)
+python src/main.py serve-teacher                      # the judge (port 8002)
+python src/main.py evaluate --model sft               # exit 2: switch servers, rerun with --resume
+python src/main.py eval-report                        # runs/eval/report.md and report.json
+python src/main.py explore --runs-dir runs/eval/sft
+```
+
+- With both servers up, one `evaluate` generates and grades every set. On one GPU (every
+  `cuda_visible_devices` "0"), serve the student, run `evaluate`, switch to `serve-teacher` and
+  rerun with `--resume`.
+- The `qwen3-32b` row runs on the judge's server (`serve-teacher`) with the student's 32,768-token
+  context (`inference.context_budget`), so it generates and grades in one pass.
+- `--limit`, `--attempts` and `--workers` apply to every set, e.g. a pilot:
+  `evaluate --model qwen3-8b --attempts 1 --output runs/eval-pilot`.
+- An RL checkpoint is first exported to Hugging Face format; then set the step in its row:
+
+  ```bash
+  python -m verl.model_merger merge --backend fsdp \
+      --local_dir checkpoints/<experiment>/global_step_N/actor --target_dir checkpoints/<experiment>/global_step_N/hf
+  ```
+
+Each (row, set) is a baseline run `runs/eval/<row>/<set>/` plus its grading run
+`<set>-grades/`; all rows share one tool cache (`runs/eval/tool_cache/`). The report gives Avg@k
+and Pass@k with 95% CIs from a bootstrap over questions, the paired Δ against `versus`, tool use,
+the early-wrong rate (wrong after at most two tool calls), breakdowns by depth, level, topic and
+reasoning type, and the DeepForge hard subset: the questions the `sft` row fails in attempts 0–3,
+on which `sft` is scored with attempts 4–7. Unfinished or ungraded attempts count as wrong and are
+listed. [DATASETS.md](DATASETS.md) describes the sets.
 
 ## Runs and provenance
 

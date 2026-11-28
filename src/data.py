@@ -49,6 +49,12 @@ def read_jsonl(path):
         return [json.loads(line) for line in handle if line.strip()]
 
 
+def write_question_records(path, records):
+    """Write normalized records atomically while retaining full original fields."""
+    payload = "".join(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n" for row in records)
+    save_bytes(path, payload.encode("utf-8"))
+
+
 def json_sha256(content):
     payload = json.dumps(content, sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
@@ -95,7 +101,7 @@ def save_provenance(directory, stage, extra=None):
     save_json(path, sessions)
 
 
-def read_frames(path):
+def read_frames(path, settings):
     """Preserve source IDs and reference fields; do not create new dataset splits."""
     records = []
     seen_ids = set()
@@ -121,13 +127,10 @@ def read_frames(path):
             if not isinstance(links, list) or not all(isinstance(link, str) for link in links):
                 raise ValueError(f"Invalid reference links for {question_id}")
 
-            records.append({
-                "id": question_id,
-                "question": question,
-                "answer": answer,
-                "wiki_links": links,
-                "reasoning_types": row["reasoning_types"].strip(),
-            })
+            records.append({"id": question_id, "dataset": "frames", "source_split": "test",
+                            "source_revision": settings["revision"], "question": question, "answer": answer,
+                            "answer_available": True, "wiki_links": links,
+                            "reasoning_types": row["reasoning_types"].strip()})
             seen_ids.add(question_id)
 
     if not records:
@@ -137,77 +140,29 @@ def read_frames(path):
 
 def download_frames(settings, directory):
     """Use the Hub's downloader and cache, pinned to one immutable source revision."""
-    if settings["name"] != "frames":
-        raise ValueError("Only the FRAMES adapter is implemented")
     if not re.fullmatch(r"[0-9a-f]{40}", settings["revision"]):
-        raise ValueError("data.revision must be a full Hugging Face commit hash")
+        raise ValueError("FRAMES revision must be a full Hugging Face commit hash")
 
     from huggingface_hub import hf_hub_download
 
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    for filename in (settings["filename"], "README.md"):
-        hf_hub_download(
-            repo_id=settings["repo_id"],
-            repo_type="dataset",
-            revision=settings["revision"],
-            filename=filename,
-            local_dir=directory,
-            token=False,
-        )
-
-    source = directory / settings["filename"]
-    records = read_frames(source)
+    files = (settings["filename"], "README.md")
+    for filename in files:
+        hf_hub_download(repo_id=settings["repo_id"], repo_type="dataset", revision=settings["revision"],
+                        filename=filename, local_dir=directory, token=False)
+    records = read_frames(directory / settings["filename"], settings)
     if len(records) != settings["expected_rows"]:
         raise ValueError(f"Expected {settings['expected_rows']} questions, received {len(records)}")
-
     prepared = directory / "questions.jsonl"
-    content = "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records)
-    save_bytes(prepared, content.encode("utf-8"))
-    manifest = {
-        "format_version": 1,
-        "name": settings["name"],
-        "repo_id": settings["repo_id"],
-        "revision": settings["revision"],
-        "split": settings["split"],
-        "source_file": settings["filename"],
-        "source_sha256": file_sha256(source),
-        "records_file": prepared.name,
-        "records_sha256": file_sha256(prepared),
-        "record_count": len(records),
-        "prepared_at_utc": datetime.now(timezone.utc).isoformat(),
-    }
-    # Write the manifest last: readers verify it against both completed data files.
+    write_question_records(prepared, records)
+    manifest = {"format_version": 2, "name": "frames", "repo_id": settings["repo_id"], "revision": settings["revision"],
+                "split": "test", "source_files": {name: file_sha256(directory / name) for name in files},
+                "records_file": prepared.name, "records_sha256": file_sha256(prepared), "record_count": len(records),
+                "official_training_split": False, "prepared_at_utc": datetime.now(timezone.utc).isoformat()}
+    # Write the manifest last: readers verify it against the completed data files.
     save_json(directory / "manifest.json", manifest)
     return manifest
-
-
-def load_frames(settings, directory):
-    """Load downloaded questions locally, checking their recorded source and contents."""
-    directory = Path(directory)
-    manifest_path = directory / "manifest.json"
-    if not manifest_path.is_file():
-        raise FileNotFoundError("FRAMES is not prepared; run: python src/main.py download")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    for key in ("name", "repo_id", "revision", "split"):
-        if manifest.get(key) != settings[key]:
-            raise ValueError(f"Downloaded {key} differs from configuration; download the configured source")
-    if manifest.get("format_version") != 1 or manifest.get("source_file") != settings["filename"]:
-        raise ValueError("Downloaded source or record format differs; download again")
-    if manifest.get("records_file") != "questions.jsonl":
-        raise ValueError("Unexpected records file in the FRAMES manifest")
-
-    source = directory / settings["filename"]
-    prepared = directory / "questions.jsonl"
-    if file_sha256(source) != manifest["source_sha256"]:
-        raise ValueError("FRAMES source checksum differs from its manifest; download again")
-    if file_sha256(prepared) != manifest["records_sha256"]:
-        raise ValueError("Prepared questions checksum differs from its manifest; download again")
-    with prepared.open(encoding="utf-8") as handle:
-        records = [json.loads(line) for line in handle if line.strip()]
-    if len(records) != manifest["record_count"] or len(records) != settings["expected_rows"]:
-        raise ValueError("FRAMES question count differs from the manifest or configuration")
-    return records, manifest
 
 
 def dataset_settings(name):
@@ -240,7 +195,7 @@ def read_browsecomp(path, settings):
     result = []
     with Path(path).open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
-        if not {"problem", "answer", "canary"}.issubset(reader.fieldnames or []):
+        if not {"problem", "answer", "problem_topic", "canary"}.issubset(reader.fieldnames or []):
             raise ValueError("BrowseComp CSV is missing required release fields")
         for index, row in enumerate(reader):
             if not row["canary"]:
@@ -250,18 +205,12 @@ def read_browsecomp(path, settings):
             if not question.strip() or not answer.strip():
                 raise ValueError(f"Empty decoded BrowseComp question/answer on row {index}")
             result.append({"id": f"browsecomp:{index}", "source_row": index,
-                           "dataset": "browsecomp", "source_split": "test",
+                           "dataset": "browsecomp", "source_split": "test", "topic": row["problem_topic"],
                            "question": question, "answer": answer, "answer_available": True,
                            "source_revision": settings["source_sha256"], "source_record": row})
     if len(result) != settings["expected_rows"]:
         raise ValueError(f"Expected {settings['expected_rows']} BrowseComp rows, found {len(result)}")
     return result
-
-
-def write_question_records(path, records):
-    """Write normalized records atomically while retaining full original fields."""
-    payload = "".join(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n" for row in records)
-    save_bytes(path, payload.encode("utf-8"))
 
 
 def download_browsecomp(settings, directory):
@@ -296,7 +245,7 @@ def read_gaia_metadata(path, settings, split, raw_directory):
     keep the original placeholder in source_record. Attachments stay on disk as
     inert assets; downloading a .py or archive never executes or extracts it.
     Attachment-free is a mechanical file filter, not the literature's curated
-    103-question text-only GAIA evaluation protocol.
+    text-only list; that list is the `text103` subset (`gaia_subset`).
     """
     import pyarrow.parquet as parquet
 
@@ -359,21 +308,64 @@ def download_gaia(settings, directory):
     except HfHubHTTPError as error:
         status = getattr(getattr(error, "response", None), "status_code", None)
         raise ValueError(f"Official GAIA download failed (HTTP {status}); check HF_TOKEN and accept the dataset gate. No mirror is used.") from None
-    splits = {}
+    splits, records = {}, {}
     for split in settings["split_counts"]:
-        records = read_gaia_metadata(raw / settings["release"] / split / "metadata.parquet", settings, split, raw)
+        records[split] = read_gaia_metadata(raw / settings["release"] / split / "metadata.parquet", settings, split, raw)
         prepared = directory / f"questions-{split}.jsonl"
-        write_question_records(prepared, records)
+        write_question_records(prepared, records[split])
         splits[split] = {"records_file": prepared.name, "records_sha256": file_sha256(prepared),
-                         "record_count": len(records), "answers_available": split == "validation",
-                         "attachment_free_count": sum(row["attachment_free"] for row in records)}
+                         "record_count": len(records[split]), "answers_available": split == "validation",
+                         "attachment_free_count": sum(row["attachment_free"] for row in records[split])}
+    source_files = {f"raw/{name}": file_sha256(raw / name) for name in sorted(files)}
+    for name, subset in settings["subsets"].items():
+        # A published task list, pinned by commit URL and checksum like the BrowseComp CSV.
+        path = directory / f"{name}.json"
+        if not path.is_file() or file_sha256(path) != subset["sha256"]:
+            with urlopen(subset["url"], timeout=60) as response:
+                payload = response.read()
+            if hashlib.sha256(payload).hexdigest() != subset["sha256"]:
+                raise ValueError(f"The GAIA {name} list changed at its source; review it before updating its pin")
+            save_bytes(path, payload)
+        gaia_subset(records[subset["split"]], path, subset)
+        source_files[path.name] = file_sha256(path)
     manifest = {"format_version": 2, "name": "gaia", "repo_id": settings["repo_id"],
                 "revision": settings["revision"], "release": settings["release"], "splits": splits,
-                "source_files": {f"raw/{name}": file_sha256(raw / name) for name in sorted(files)},
+                "subsets": sorted(settings["subsets"]), "source_files": source_files,
                 "official_training_split": False, "redistribution": "Private or gated storage only; see official dataset card",
                 "prepared_at_utc": datetime.now(timezone.utc).isoformat()}
     save_json(directory / "manifest.json", manifest)
     return manifest
+
+
+def gaia_subset(records, path, subset):
+    """The tasks of a published GAIA list (a JSON list of GAIA rows with `task_id`), in official order.
+
+    `text103` is the text-only validation list released with WebThinker, which most search-agent
+    papers report as "GAIA". Every listed task must be in the split and have no attachment.
+    """
+    listed = {row["task_id"] for row in json.loads(Path(path).read_text(encoding="utf-8"))}
+    chosen = [record for record in records if record["source_id"] in listed]
+    if len(listed) != subset["count"] or len(chosen) != subset["count"] or any(record["attachment"] for record in chosen):
+        raise ValueError(f"{Path(path).name} must list {subset['count']} attachment-free GAIA {subset['split']} tasks")
+    return chosen
+
+
+def stratified_sample(records, size, key, seed):
+    """A fixed random sample of `size` records with every value of `key` represented in proportion.
+
+    Each value gets the floor of its proportional quota; the remaining places go to the largest
+    remainders. Records are drawn per value with one seeded generator and returned in source order.
+    """
+    groups = {}
+    for record in records:
+        groups.setdefault(record[key], []).append(record)
+    quotas = {value: size * len(group) / len(records) for value, group in groups.items()}
+    counts = {value: int(quota) for value, quota in quotas.items()}
+    for value in sorted(quotas, key=lambda value: (counts[value] - quotas[value], value))[:size - sum(counts.values())]:
+        counts[value] += 1
+    rng = random.Random(seed)
+    chosen = {record["id"] for value in sorted(groups) for record in rng.sample(groups[value], counts[value])}
+    return [record for record in records if record["id"] in chosen]
 
 
 NON_ENGLISH_SCRIPT_RE = re.compile(
@@ -617,27 +609,33 @@ def download_dataset(settings, directory):
     }
     if settings["name"] not in adapters:
         raise ValueError(f"Unsupported dataset: {settings['name']}")
-    return adapters[settings["name"]](settings, directory)
+    return adapters[settings["name"]]({**dataset_settings(settings["name"]), **settings}, directory)
 
 
-def load_dataset(settings, directory, split=None):
-    """Verify local source and normalized checksums before returning a named split."""
-    if settings["name"] in ("browsecomp", "gaia", "deepforge"):
-        # Merge canonical registry pins so experiment configs do not need to duplicate every split constant.
-        settings = {**dataset_settings(settings["name"]), **settings}
+def load_dataset(settings, directory, split=None, subset=None):
+    """Verify local source and normalized checksums before returning a named split (or subset of it).
+
+    A subset is defined in the dataset registry: a published task list (GAIA `text103`) or a fixed
+    stratified sample (BrowseComp `sample200`).
+    """
+    # Merge canonical registry pins so experiment configs do not need to duplicate every split constant.
+    settings = {**dataset_settings(settings["name"]), **settings}
     split = split or settings["split"]
-    if settings["name"] == "frames":
-        if split != settings["split"]:
-            raise ValueError("FRAMES supplies only its official test split")
-        return load_frames(settings, directory)
+    spec = settings.get("subsets", {}).get(subset) if subset else None
+    if subset and (spec is None or spec.get("split", split) != split):
+        raise ValueError(f"{settings['name']} has no subset {subset!r} of its {split} split")
     directory = Path(directory)
     manifest_path = directory / "manifest.json"
     if not manifest_path.is_file():
         raise FileNotFoundError(f"{settings['name']} is not prepared; run: python src/main.py download --dataset {settings['name']}")
     manifest = load_json(manifest_path)
     if manifest.get("format_version") != 2 or manifest.get("name") != settings["name"]:
-        raise ValueError("Prepared dataset identity/format differs from settings")
-    if settings["name"] == "gaia":
+        raise ValueError(f"Prepared {settings['name']} identity/format differs from settings; download it again")
+    if settings["name"] == "frames":
+        if split != "test" or manifest.get("repo_id") != settings["repo_id"] or manifest.get("revision") != settings["revision"]:
+            raise ValueError("FRAMES supplies only the pinned official test split")
+        entry, expected_count = manifest, settings["expected_rows"]
+    elif settings["name"] == "gaia":
         if manifest.get("repo_id") != settings["repo_id"] or manifest.get("revision") != settings["revision"] or manifest.get("release") != settings["release"]:
             raise ValueError("Prepared GAIA release differs from configured source")
         if split not in settings["split_counts"] or split not in manifest["splits"]:
@@ -653,8 +651,11 @@ def load_dataset(settings, directory, split=None):
         if (manifest.get("repo_id") != settings["repo_id"]
                 or manifest.get("revision") != settings["revision"]
                 or manifest.get("source_files", {}).get(settings["filename"]) != settings["source_sha256"]
-                or manifest.get("depth_counts") != settings["depth_counts"]):
-            raise ValueError("Prepared DeepForge release differs from configured source")
+                or manifest.get("depth_counts") != settings["depth_counts"]
+                or manifest.get("stratification_seed") != settings["stratification_seed"]
+                or manifest.get("depth_schedule") != list(settings["depth_schedule"])
+                or manifest.get("stratified_prefix_rows") != settings["stratified_prefix_rows"]):
+            raise ValueError("Prepared DeepForge release or stratification differs from the configuration; download it again")
         if split not in ("train", "all") or split not in manifest.get("splits", {}):
             raise ValueError("DeepForge split must be train (strict-English stratified) or all (full release)")
         entry = manifest["splits"][split]
@@ -674,25 +675,11 @@ def load_dataset(settings, directory, split=None):
     if len({row["id"] for row in records}) != len(records) or any(row.get("source_split") != split for row in records):
         raise ValueError("Prepared questions have duplicate IDs or incorrect source splits")
     if settings["name"] == "deepforge" and split == "train":
-        if (manifest.get("stratification_seed") != settings["stratification_seed"]
-                or manifest.get("depth_schedule") != list(settings["depth_schedule"])
-                or manifest.get("stratified_prefix_rows") != settings["stratified_prefix_rows"]):
-            records, re_stats = stratify_deepforge_records(records, settings)
-            manifest = {
-                **manifest,
-                "stratification_seed": settings["stratification_seed"],
-                "depth_schedule": list(settings["depth_schedule"]),
-                "stratified_prefix_rows": re_stats["stratified_prefix_rows"],
-                "splits": {
-                    **manifest["splits"],
-                    "train": {
-                        **manifest["splits"]["train"],
-                        "stratified_prefix_rows": re_stats["stratified_prefix_rows"],
-                    },
-                },
-            }
         schedule = settings["depth_schedule"]
-        prefix = settings["stratified_prefix_rows"]
-        if any(records[index].get("depth") != schedule[index % len(schedule)] for index in range(prefix)):
+        if any(records[index].get("depth") != schedule[index % len(schedule)] for index in range(settings["stratified_prefix_rows"])):
             raise ValueError("Prepared DeepForge train split violates the configured depth schedule")
+    if spec and "sample" in spec:
+        records = stratified_sample(records, spec["sample"], spec["stratify"], spec["seed"])
+    elif spec:
+        records = gaia_subset(records, directory / f"{subset}.json", spec)
     return records, manifest

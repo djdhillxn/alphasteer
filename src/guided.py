@@ -34,14 +34,23 @@ Such a group is replaced by a guided group, built where the student went wrong.
      never pushed down. λ = 0 keeps teacher turns as context only; m = 0 is the no-teacher
      restart control.
 
+Dense on-policy distillation (`alphasteer.opd`, the KD baseline arm, with or without guided
+groups) uses the same hooks. Once a question's group is final, the teacher scores every stored
+rollout with the request step 1 sends for τ: its log-probability of each token, on the student's
+own context. Every student token then gets β·clip(log π_T − log π_old, ±c) added to its
+advantage: minus the k1 estimate of the reverse KL D_KL(π_old ‖ π_T), as a dense per-token reward
+(β = coef, c = clip). Tool observations, restored prefixes and teacher turns (mask 0) get no term.
+
 verl runs everything else. GuidedAgentLoopWorker holds a question's n rollouts until all are
-judged and replaces an all-fail group; AlphaSteerTrainer rewrites the advantages after verl's own
-pass. setup_worker (a Ray worker setup hook in the configs) makes verl use that trainer.
+judged, replaces an all-fail group and gets the OPD scores; AlphaSteerTrainer rewrites the
+advantages after verl's own pass. setup_worker (a Ray worker setup hook in the configs) makes
+verl use that trainer.
 """
 
 import asyncio
 import logging
 import random
+import time
 from pathlib import Path
 
 import httpx
@@ -66,19 +75,22 @@ TEACHER_ROLES = ("continuation", "teacher_answer")
 
 
 def check_settings(config):
-    """The guided-group settings (`alphasteer.guided`), checked against the rest of the config."""
-    settings = config.alphasteer.guided
-    if not settings.enable:
+    """The guided-group and dense-OPD settings (`alphasteer`), checked against the rest of the config."""
+    settings = config.alphasteer
+    guided, opd = settings.guided, settings.opd
+    reward_model = config.reward.reward_model
+    if (guided.enable or opd.enable) and not (reward_model.enable and reward_model.enable_resource_pool):
+        raise ValueError("The teacher is the judge's Qwen3-32B server: serve the reward model on its own GPU")
+    if opd.enable and not (opd.coef > 0 and opd.clip > 0):
+        raise ValueError("Dense OPD needs coef > 0 and clip > 0")
+    if not guided.enable:
         return settings
-    n_s, m, k = settings.student_branches, settings.teacher_turns, settings.continuations
-    if n_s < 2 or m < 0 or (m > 0 and k < 2) or settings.teacher_weight < 0:
+    n_s, m, k = guided.student_branches, guided.teacher_turns, guided.continuations
+    if n_s < 2 or m < 0 or (m > 0 and k < 2) or guided.teacher_weight < 0:
         raise ValueError("Guided groups need at least 2 student branches, at least 2 continuations per teacher turn, "
                          "and teacher_weight >= 0")
     if n_s + m * k != config.actor_rollout_ref.rollout.n:
         raise ValueError("student_branches + teacher_turns * continuations must equal rollout.n, the group size")
-    reward_model = config.reward.reward_model
-    if not (reward_model.enable and reward_model.enable_resource_pool):
-        raise ValueError("The teacher is the judge's Qwen3-32B server: serve the reward model on its own GPU")
     if not config.actor_rollout_ref.rollout.calculate_log_probs:
         raise ValueError("Steering needs the student's log-probabilities of its own tokens (rollout.calculate_log_probs)")
     if load_json(ROOT / config.alphasteer.base_config)["steering"]["estimator"] != "sampled":
@@ -117,14 +129,15 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
     verl's worker stores each trajectory as soon as it is judged. This one judges the n
     trajectories of a training question, then decides: a group with a correct answer is stored
     unchanged; an all-fail group is replaced by its guided group (stored under the same question
-    uid, so verl's replay buffer sees an ordinary group). Validation is verl's own path.
-    Every stored training trajectory carries `extra_fields["guided"]`, its role for the trainer.
+    uid, so verl's replay buffer sees an ordinary group). With dense OPD, the teacher then scores
+    the group's rollouts. Validation is verl's own path. Every stored training trajectory carries
+    `extra_fields["guided"]`, its role for the trainer, and with OPD `extra_fields["opd"]`.
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         settings = self.config.alphasteer
-        self.guided = settings.guided
+        self.guided, self.opd = settings.guided, settings.opd
         collection = load_json(ROOT / settings.base_config)
         self.steering, self.teacher = collection["steering"], collection["teacher"]
         self.generated_budget = collection["inference"]["max_generated_tokens"]
@@ -141,7 +154,8 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         return {"output": output, "kwargs": kwargs, "history": history}
 
     async def _run_prompt(self, prompt, sampling_params, trajectory, trace=False):
-        """Run the n rollouts of one question, guide the group if they all failed, then store it.
+        """Run the n rollouts of one question, guide the group if they all failed, score it for
+        dense OPD, then store it.
 
         As in verl's worker, the question's status turns "finished" only after every trajectory
         is stored, and any error marks the whole group "failure" (verl's replay buffer drops it).
@@ -160,6 +174,8 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                 session["output"].extra_fields["guided"] = {"role": "standard"}
             if self.guided.enable:
                 sessions = await self._guide(prompt, sessions, params, trajectory, trace)
+            if self.opd.enable:
+                await self._opd_scores([session["output"] for session in sessions])
             # verl tags each trajectory with the policy versions that generated it, and its step
             # metrics need them on every trajectory. A teacher's answer or a tool-provider failure
             # generated nothing, so it takes its group's version (this step's policy, as in sync mode).
@@ -283,7 +299,7 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         url = f"http://{self.config.alphasteer.teacher_router}/v1/completions"
         for attempt in range(self.teacher["retries"] + 1):
             try:
-                async with httpx.AsyncClient(timeout=self.guided.teacher_timeout_seconds) as client:
+                async with httpx.AsyncClient(timeout=self.config.alphasteer.teacher_timeout_seconds) as client:
                     response = await client.post(url, json={"model": self.config.reward.reward_model.model_path, **body})
                     response.raise_for_status()
                 return response.json()
@@ -292,29 +308,36 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                     raise
                 await asyncio.sleep(2 ** attempt)
 
+    async def _teacher_logprobs(self, output):
+        """The teacher's log-probability of every response token of a trajectory.
+
+        One request returns it for every token (`prompt_logprobs`), on exactly the student's own
+        context. Context positions (tool observations, restored prefixes) come back too; callers
+        keep the student's generated tokens.
+        """
+        payload = await self._teacher_request({"prompt": list(output.prompt_ids) + list(output.response_ids),
+                                               "max_tokens": 1, "temperature": 0.0, "prompt_logprobs": 1})
+        tables = logprob_tables(payload["choices"][0]["prompt_logprobs"][len(output.prompt_ids):])
+        if len(tables) != len(output.response_ids):
+            raise ValueError("The teacher returned log-probabilities for a different number of tokens")
+        return [table[token] for token, table in zip(output.response_ids, tables)]
+
     async def _select(self, source):
         """Score the source trajectory with the teacher and select s* by the steering rule.
 
-        One request returns the teacher's log-probability of every token of the trajectory
-        (`prompt_logprobs`) on the student's own context; only the student's generated tokens are
-        scored, turn by turn, against the student's rollout log-probabilities (k1).
+        Only the student's generated tokens are scored, turn by turn, against the student's
+        rollout log-probabilities (k1).
         """
         output, history, steering = source["output"], source["history"], self.steering
-        prompt_length = len(output.prompt_ids)
-        payload = await self._teacher_request({"prompt": list(output.prompt_ids) + list(output.response_ids),
-                                               "max_tokens": 1, "temperature": 0.0, "prompt_logprobs": 1})
-        entries = payload["choices"][0]["prompt_logprobs"]
+        teacher = await self._teacher_logprobs(output)
         turns = []
         for turn in history["turns"]:
             if "end" not in turn:
                 turns.append({"d": 0.0})
                 continue
             start, end = turn["start"], min(turn["end"], len(output.response_ids))
-            ids = output.response_ids[start:end]
-            tables = logprob_tables(entries[prompt_length + start:prompt_length + end])
-            teacher = [table[token] for token, table in zip(ids, tables)]
-            student = output.response_logprobs[start:end]
-            turns.append(turn_divergence(sampled_scores(student, teacher), ids, steering["action_weight"], steering["trim"]))
+            scores = sampled_scores(output.response_logprobs[start:end], teacher[start:end])
+            turns.append(turn_divergence(scores, output.response_ids[start:end], steering["action_weight"], steering["trim"]))
         candidates = candidate_turns(output, history, steering["exclude_final_answer_turn"])
         return {**select_turn([turn["d"] for turn in turns], candidates, steering["selection_method"]), "turns": turns}
 
@@ -340,6 +363,30 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
             "return_token_ids": True})
         choices = sorted(payload["choices"], key=lambda choice: choice["index"])
         return [(list(choice["token_ids"]), choice["finish_reason"]) for choice in choices]
+
+    async def _opd_scores(self, outputs):
+        """Dense OPD: the teacher's log-probabilities for every rollout of a final group.
+
+        The group is final, so the all-fail rollouts a guided group replaces are never scored. A
+        teacher's answer or a tool-provider failure has no student tokens and is not sent. Each
+        scored rollout gets `extra_fields["opd"]`: the teacher's log-probability of every response
+        token, and the group's scoring time. A request that still fails after its retries leaves
+        the rollout with its outcome advantage only (`error`, counted by the trainer).
+        """
+        async def score(output):
+            try:
+                return {"teacher_logprobs": await self._teacher_logprobs(output)}
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as error:
+                logger.warning(f"Teacher scoring for dense OPD failed: {error!r}")
+                return {"error": repr(error)}
+
+        scored = [output for output in outputs if any(output.response_mask)]
+        start = time.monotonic()
+        results = await asyncio.gather(*[score(output) for output in scored])
+        seconds = time.monotonic() - start
+        for output, result in zip(scored, results):
+            output.extra_fields["opd"] = {**result, "seconds": seconds,
+                                          "prefill_tokens": len(output.prompt_ids) + len(output.response_ids)}
 
 
 class GuidedAgentLoopManager(AgentLoopManagerTQ):
@@ -397,24 +444,28 @@ class AlphaSteerTrainer(PPOTrainerSync):
     verl computes everything up to the advantages as usual: rollout and actor log-probabilities,
     the rollout-correction weights (on the student's own sampled tokens), and RLOO by question.
     Then the advantages are replaced: every group gets the leave-one-out credit of
-    `assign_credit` (identical to RLOO for a plain group without failed rows), and teacher tokens
-    with w_j > 0 join the trained tokens.
+    `assign_credit` (identical to RLOO for a plain group without failed rows), dense OPD adds its
+    per-token term on the student's own tokens, and teacher tokens with w_j > 0 join the trained
+    tokens.
     """
 
     def _setup(self):
-        self.guided = check_settings(self.config)
+        self.settings = check_settings(self.config)
         super()._setup()
-        # Guided workers send teacher requests to the judge's server through verl's reward router.
-        # They are created after this, from this same config object.
+        # Guided groups and dense OPD send teacher requests to the judge's server through verl's
+        # reward router. The workers are created after this, from this same config object.
         self.config.alphasteer.teacher_router = self.reward_loop_manager.reward_router_address
 
     def _compute_advantage(self, batch, metrics):
         batch = super()._compute_advantage(batch, metrics)
+        guided, opd = self.settings.guided, self.settings.opd
         importance = bool((self.config.algorithm.get("rollout_correction") or {}).get("rollout_is"))
         fields = ["uid", "rm_scores", "response_mask", "extra_fields"] + (["rollout_is_weights"] if importance else [])
-        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
+        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id,
+                               select_fields=fields + (["old_log_probs"] if opd.enable else []))
         masks = data["response_mask"].unbind()
         weights = data["rollout_is_weights"].unbind() if importance else None
+        old = data["old_log_probs"].unbind() if opd.enable else None
         rows = []
         # Non-tensor fields come back as a list, a NonTensorStack or an array, depending on the
         # TransferQueue backend; list() reads all three (as verl's own reward step does).
@@ -424,13 +475,21 @@ class AlphaSteerTrainer(PPOTrainerSync):
             role = {"role": "padding"} if padding else (extra.get("guided") or {"role": "standard"})
             valid = not padding and extra.get("status") != "infrastructure_error" and not (
                 extra.get("reward_extra_info") or {}).get("judge_error")
-            rows.append({"uid": uid, "reward": float(scores.sum()), "valid": valid, **role})
-        credit = assign_credit(rows, self.guided.teacher_weight if self.guided.enable else 0.0)
+            # A padding row copies a real row's extra fields, OPD scores included: it has none.
+            rows.append({"uid": uid, "reward": float(scores.sum()), "valid": valid, **role,
+                         "opd": extra.get("opd") if opd.enable and not padding else None})
+        credit = assign_credit(rows, guided.teacher_weight if guided.enable else 0.0)
 
-        advantages, new_masks, new_weights, teacher_tokens = [], [], [], 0
+        advantages, new_masks, new_weights, teacher_tokens, gaps = [], [], [], 0, []
         for index, (row, (advantage, teacher)) in enumerate(zip(rows, credit)):
             mask = masks[index].clone() if row["valid"] else torch.zeros_like(masks[index])
             values = advantage * mask.to(torch.float32)
+            if row["valid"] and "teacher_logprobs" in (row["opd"] or {}):
+                # Dense OPD on the student's generated tokens: the mask before teacher spans join it.
+                student = mask.bool()
+                gap = torch.tensor(row["opd"]["teacher_logprobs"])[student] - old[index][student]
+                values[student] += opd.coef * gap.clamp(-opd.clip, opd.clip)
+                gaps.append(gap)
             weight = weights[index].clone() if importance else None
             if teacher > 0:
                 start, end = row["teacher_span"][0], min(row["teacher_span"][1], len(mask))
@@ -452,6 +511,8 @@ class AlphaSteerTrainer(PPOTrainerSync):
         tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id,
                         fields=TensorDict(output, batch_size=len(batch.keys)))
         metrics.update(guided_metrics(rows, credit, teacher_tokens))
+        if opd.enable:
+            metrics.update(opd_metrics(rows, gaps, opd.clip))
         return batch
 
 
@@ -474,6 +535,25 @@ def guided_metrics(rows, credit, teacher_tokens):
             "guided/teacher_value": mean([mean(entry["rewards"]) for entry in teachers.values()]),
             "guided/teacher_weight": mean([entry["weight"] for entry in teachers.values()]),
             "guided/teacher_tokens": teacher_tokens}
+
+
+def opd_metrics(rows, gaps, clip):
+    """Per-step dense-OPD counts, logged under opd/.
+
+    `gaps` hold log π_T − log π_old on every student token that got the term. Seconds are the
+    teacher's scoring time per question: the delay OPD adds before a group is stored.
+    """
+    gap = torch.cat(gaps) if gaps else torch.zeros(0)
+    tokens = max(gap.numel(), 1)
+    scored = [row for row in rows if row["opd"]]
+    seconds = list({row["uid"]: row["opd"]["seconds"] for row in scored}.values())
+    return {"opd/scored_tokens": gap.numel(),
+            "opd/prefill_tokens": sum(row["opd"]["prefill_tokens"] for row in scored),
+            "opd/reverse_kl": -gap.sum().item() / tokens,   # k1 estimate per token, before clipping
+            "opd/clipped_fraction": (gap.abs() > clip).sum().item() / tokens,
+            "opd/teacher_errors": sum("error" in row["opd"] for row in scored),
+            "opd/seconds_mean": sum(seconds) / max(len(seconds), 1),
+            "opd/seconds_max": max(seconds, default=0.0)}
 
 
 def setup_worker():

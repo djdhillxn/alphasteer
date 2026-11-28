@@ -1,9 +1,11 @@
 {
   "experiment": "deepforge_8b_sft",
   "seed": 42,
+  "base_config": "configs/deepforge.json",
   "sources": [
     {
       "alias": "deepforge",
+      "kind": "accepted",
       "run": "runs/deepforge-8b-steering"
     }
   ],

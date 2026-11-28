@@ -11,14 +11,18 @@ alphasteer:
   tool_cache: runs/rl-tool-cache        # shared by RL runs: the same query gets the same observation
   rollout_retries: 2                    # restarts of a trajectory after a tool-provider failure
   teacher_router: null                  # set at start-up: verl's router to the Qwen3-32B server
+  teacher_timeout_seconds: 900          # teacher requests queue behind the judge on the shared server
   guided:                               # teacher-guided groups (src/guided.py); off for plain RLOO
     enable: false
     student_branches: 4                 # n_s
     teacher_turns: 2                    # m; 0 is the no-teacher restart control
     continuations: 2                    # K per teacher turn; n_s + m * K = rollout.n
     teacher_weight: 1.0                 # lambda on w_j = lambda * max(0, Q_j - V_S); 0 = teacher turn as context only
-    teacher_timeout_seconds: 900        # teacher requests queue behind the judge on the shared server
     record_dir: null                    # one JSON per all-fail question and step
+  opd:                                  # dense on-policy distillation (src/guided.py), the KD baseline arm
+    enable: false
+    coef: 1.0                           # beta: advantage += beta * clip(log pi_T - log pi_old) on every student token
+    clip: 5.0                           # bound on |log pi_T - log pi_old|, in nats (starting value, not tuned)
 
 data:
   train_files: ${oc.env:PWD}/runs/rl-data/deepforge-train3000-val7960/train.parquet
@@ -71,7 +75,8 @@ actor_rollout_ref:
     agent:
       default_agent_loop: alphasteer
       agent_loop_config_path: ${oc.env:PWD}/configs/rl_agent_loops.yaml
-      # Holds each question's rollouts until all are judged; guides all-fail groups when enabled.
+      # Holds each question's rollouts until all are judged; guides all-fail groups and gets the
+      # dense-OPD teacher scores when enabled.
       agent_loop_manager_class: guided.GuidedAgentLoopManager
     val_kwargs:                         # validation samples like collection (Qwen3 thinking settings)
       temperature: 0.6
@@ -95,7 +100,8 @@ reward:
       base_config: configs/deepforge.json
   reward_model:
     # The Qwen3-32B judge, served by verl on its own GPU; each trajectory is judged as it finishes.
-    # Guided groups also send it teacher scoring and teacher turns (prompts up to ~18K tokens).
+    # Guided groups and dense OPD also send it teacher scoring (prompts up to ~18K tokens), and
+    # guided groups teacher turns.
     enable: true
     enable_resource_pool: true
     n_gpus_per_node: 1

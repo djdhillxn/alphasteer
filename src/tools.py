@@ -134,8 +134,22 @@ class WebTools:
         reference = {"file": f"tool_cache/{path.name}", "sha256": file_sha256(path), "cache_hit": hit}
         return entry["result"], reference
 
+    def is_blocked(self, url, text=""):
+        """Whether a source copies benchmark or training data (config `tools.blocked`).
+
+        Blocked: a listed domain or one of its subdomains, a URL containing a listed substring (in
+        any case), or text containing a listed page string. Results are filtered after the cache
+        lookup and a blocked URL is never fetched, so the cache holds unfiltered results only and
+        editing the list never invalidates it.
+        """
+        rules = self.settings["blocked"]
+        host = (urlparse(url).hostname or "").rstrip(".")
+        return (any(host == domain or host.endswith("." + domain) for domain in rules["domains"])
+                or any(part in url.casefold() for part in rules["url_substrings"])
+                or any(part in text for part in rules["page_strings"]))
+
     def search(self, queries):
-        results, references = [], []
+        results, references, blocked = [], [], 0
         for index, query in enumerate(queries):
             request = {"endpoint": self.settings["search_url"], "query": query,
                        "results": self.settings["search_results"]}
@@ -161,11 +175,15 @@ class WebTools:
             except InfrastructureError as error:
                 error.details.update(search_queries_attempted=index + 1, completed_cache=references)
                 raise
-            results.append({"query": query, "results": result["hits"]})
+            hits = [hit for hit in result["hits"] if not self.is_blocked(hit["url"], f"{hit['title']}\n{hit['snippet']}")]
+            blocked += len(result["hits"]) - len(hits)
+            results.append({"query": query, "results": hits})
             references.append(reference)
-        return {"observation": results, "cache": references, "search_queries": len(queries)}
+        return {"observation": results, "cache": references, "search_queries": len(queries), "blocked": blocked}
 
     def browse(self, url, query):
+        if self.is_blocked(url):
+            return {"observation": {"error": "blocked_source", "url": url}, "cache": [], "blocked": 1}
         request = {"endpoint": self.settings["jina_url"], "url": url}
 
         def read_page():
@@ -181,10 +199,13 @@ class WebTools:
         except InfrastructureError as error:
             statuses = [attempt.get("http_status") for attempt in error.details["attempts"]]
             if statuses and statuses[-1] in (404, 410, 422):
-                return {"observation": {"error": "page_unavailable", "url": url}, "cache": [], "provider_attempts": error.details}
+                return {"observation": {"error": "page_unavailable", "url": url}, "cache": [],
+                        "provider_attempts": error.details, "blocked": 0}
             raise
+        if self.is_blocked(url, page["text"]):
+            return {"observation": {"error": "blocked_source", "url": url}, "cache": [page_reference], "blocked": 1}
         if not page["text"].strip():
-            return {"observation": {"error": "empty_page", "url": url}, "cache": [page_reference]}
+            return {"observation": {"error": "empty_page", "url": url}, "cache": [page_reference], "blocked": 0}
 
         import tiktoken
 
@@ -240,25 +261,28 @@ class WebTools:
             answers.append(result["answer"])
             references.append(reference)
         observation = {"url": url, "query": query, "excerpts": answers}
-        return {"observation": observation, "cache": references, "reader_chunks": len(answers)}
+        return {"observation": observation, "cache": references, "reader_chunks": len(answers), "blocked": 0}
 
     def execute(self, name, arguments):
+        """Run one tool call. Every output counts the sources withheld by the blocklist (`blocked`)."""
         if not isinstance(arguments, dict):
-            return {"observation": {"error": "invalid_arguments", "message": "Arguments must be an object"}, "cache": []}
+            return {"observation": {"error": "invalid_arguments", "message": "Arguments must be an object"}, "cache": [], "blocked": 0}
         if name == "search":
             queries = arguments.get("queries")
             if (set(arguments) != {"queries"} or not isinstance(queries, list)
                     or not 1 <= len(queries) <= self.settings["max_queries"]
                     or not all(isinstance(query, str) and query.strip() for query in queries)):
-                return {"observation": {"error": "invalid_arguments", "message": f"Supply 1–{self.settings['max_queries']} nonempty queries"}, "cache": []}
+                return {"observation": {"error": "invalid_arguments", "message": f"Supply 1–{self.settings['max_queries']} nonempty queries"},
+                        "cache": [], "blocked": 0}
             return self.search(queries)
         if name == "browse":
             url, query = arguments.get("url"), arguments.get("query")
             if (set(arguments) != {"url", "query"} or not isinstance(url, str) or not public_url(url)
                     or not isinstance(query, str) or not query.strip()):
-                return {"observation": {"error": "invalid_arguments", "message": "Supply an HTTP(S) URL and a nonempty query"}, "cache": []}
+                return {"observation": {"error": "invalid_arguments", "message": "Supply an HTTP(S) URL and a nonempty query"},
+                        "cache": [], "blocked": 0}
             return self.browse(url, query)
-        return {"observation": {"error": "unknown_tool", "name": name}, "cache": []}
+        return {"observation": {"error": "unknown_tool", "name": name}, "cache": [], "blocked": 0}
 
 
 def check_tools(config, directory, dry_run=False):

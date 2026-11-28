@@ -20,8 +20,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from agent import (UNFINISHED, Student, assistant_message, attempt_key, episode_seed, final_answer, load_tokenizer,
-                   rollout, run_tools, utc_now, validate_config)
+from agent import (UNFINISHED, Student, assistant_message, attempt_key, connect, episode_seed, final_answer,
+                   load_tokenizer, rollout, run_tools, utc_now, validate_config)
 from data import load_json, read_jsonl, save_bytes, save_json, save_provenance
 from grading import Judge, grade
 from selection import candidate_turns, select_turn, turn_divergence
@@ -197,14 +197,6 @@ def steering_summary(directory):
     save_bytes(directory / "candidates.jsonl", "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in rows).encode())
     save_json(directory / "summary.json", summary)
     return summary
-
-
-def connect(factory):
-    """A client for an online server, or None when nothing is listening there."""
-    try:
-        return factory()
-    except InfrastructureError:
-        return None
 
 
 def steering_plan(config, grades_dir):

@@ -2,7 +2,7 @@
 
 verl runs the RL itself: its V1 trainer (`python -m verl.trainer.main_ppo`), configured by
 `configs/rl_rloo.yaml` and `configs/rl_guided.yaml`. This module supplies the project-specific
-pieces verl loads; `guided.py` adds the teacher-guided groups on top of them.
+pieces verl loads; `guided.py` adds the teacher-guided groups and dense OPD on top of them.
 
   prepare_rl_data       DeepForge questions -> train/val parquet files in verl's dataset format.
   AlphaSteerAgentLoop   The search agent as a verl agent loop. It has the same system prompt,
@@ -374,7 +374,8 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, rew
     The judge request is the one `grading.Judge` sends: the grading prompt, the question,
     references and candidate as JSON, a JSON-schema verdict, and thinking off. verl's reward loop
     supplies the router of the Qwen3-32B judge servers. A judge that keeps failing gives 0 and sets
-    `judge_error`, so such cases are visible in the logs.
+    `judge_error`, so such cases are visible in the logs. The result also carries `question_id`:
+    verl's validation uids are random each time, so its dumps join per question on this field.
     """
     import httpx
 
@@ -383,7 +384,8 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, rew
     config = _JUDGE_CONFIGS[base_config]
     status = extra_info.get("status")
     result = {"score": 0.0, "correct": False, "judged": False, "judge_error": False, "status": str(status),
-              "extracted_answer": "", "tool_calls": int(extra_info.get("tool_calls") or 0)}
+              "extracted_answer": "", "tool_calls": int(extra_info.get("tool_calls") or 0),
+              "question_id": extra_info["question_id"]}
     if status != "answered":
         return result
     judge = config["judge"]

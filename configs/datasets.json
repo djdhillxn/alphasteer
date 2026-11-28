@@ -17,7 +17,14 @@
       "expected_rows": 1266,
       "url": "https://openaipublic.blob.core.windows.net/simple-evals/browse_comp_test_set.csv",
       "source_sha256": "7b24471cd5b3eb2a46830a14802b5c029ea62f488ff75a0f88af7923d1454abf",
-      "decoder_reference": "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py"
+      "decoder_reference": "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py",
+      "subsets": {
+        "sample200": {
+          "sample": 200,
+          "stratify": "topic",
+          "seed": 769
+        }
+      }
     },
     "gaia": {
       "name": "gaia",
@@ -29,6 +36,14 @@
       "split_counts": {
         "validation": 165,
         "test": 301
+      },
+      "subsets": {
+        "text103": {
+          "split": "validation",
+          "url": "https://raw.githubusercontent.com/RUC-NLPIR/WebThinker/991ff7775231823b2059e2409e2d9ff70c144932/data/GAIA/dev.json",
+          "sha256": "f3b0d1ace4ae6c53ee204c4e18c034a744ac070611c316b10af6e95967b77b09",
+          "count": 103
+        }
       }
     },
     "deepforge": {

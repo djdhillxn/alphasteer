@@ -1,4 +1,4 @@
-"""Command line for collection (baseline → grade → steer), SFT and RL data, and the explorer.
+"""Command line for collection (baseline → grade → steer), SFT and RL data, evaluation, and the explorer.
 
 RL training itself runs through verl's trainer; see configs/rl_rloo.yaml.
 """
@@ -12,7 +12,7 @@ from data import dataset_settings, download_dataset, load_dataset, load_json
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = ("download", "inspect", "serve", "serve-teacher", "check-tools", "baseline", "grade", "steer",
-           "summary", "trajectory", "explore", "prepare-sft", "prepare-rl")
+           "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report")
 
 
 def load_config(path, experiment=None, seed=None):
@@ -27,12 +27,15 @@ def load_config(path, experiment=None, seed=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=ACTIONS)
-    parser.add_argument("--config", type=Path, help="JSON settings (default configs/deepforge.json); --resume reuses the run's saved config")
+    parser.add_argument("--config", type=Path, help="JSON settings (default configs/deepforge.json; configs/eval.json for "
+                                                    "evaluate, eval-report and serve --model); --resume reuses the run's saved config")
     parser.add_argument("--show-config", action="store_true", help="Print the resolved settings and stop")
     parser.add_argument("--experiment", help="Override the experiment name")
     parser.add_argument("--seed", type=int, help="Override the experiment seed")
+    parser.add_argument("--model", help="Row of configs/eval.json: the model `evaluate` runs and `serve` starts")
     parser.add_argument("--run", type=Path, help="Input run: baseline (for grade), grading (for steer), or any run (summary)")
-    parser.add_argument("--output", type=Path, help="New output directory for baseline, grade, steer, or check-tools")
+    parser.add_argument("--output", type=Path, help="New output directory for baseline, grade, steer, or check-tools; "
+                                                    "the runs folder for evaluate and eval-report")
     parser.add_argument("--resume", action="store_true", help="Continue an existing --output run with its saved config")
     parser.add_argument("--dry-run", action="store_true", help="Show the plan or server command without running it")
     for name in ("limit", "offset", "attempts", "workers"):
@@ -65,6 +68,36 @@ def main():
             from training import prepare_sft_data
 
             return show(prepare_sft_data(load_config(args.config or ROOT / "configs/sft.json", args.experiment, args.seed), output))
+        if args.action in ("evaluate", "eval-report") or (args.action == "serve" and args.model):
+            from evaluation import eval_report, evaluation_plan, row_config, run_eval
+
+            evaluation = load_config(args.config or ROOT / "configs/eval.json")
+            if output is not None:
+                evaluation["output"] = str(output)
+            if args.model is not None and args.model not in evaluation["models"]:
+                raise ValueError(f"--model must be one of: {', '.join(evaluation['models'])}")
+            if args.action == "eval-report":
+                return show(eval_report(evaluation))
+            if args.model is None:
+                raise ValueError("Supply --model ROW (a row of configs/eval.json)")
+            if args.action == "serve":
+                from agent import serve
+
+                return serve(row_config(evaluation, args.model), args.dry_run)
+            if args.offset is not None:
+                raise ValueError("evaluate takes each set's offset from configs/eval.json")
+            overrides = {name: getattr(args, name) for name in ("limit", "attempts", "workers") if getattr(args, name) is not None}
+            if args.dry_run:
+                return show(evaluation_plan(evaluation, args.model, overrides))
+            status = run_eval(evaluation, args.model, args.resume, overrides)
+            show(status)
+            generate = [name for name, state in status.items() if state["to_generate"] != 0]
+            grade = [name for name, state in status.items() if state["to_grade"]]
+            needs = [f"generate {', '.join(generate)} (`serve --model {args.model}`)"] if generate else []
+            needs += [f"grade {', '.join(grade)} (`serve-teacher`)"] if grade else []
+            if needs:
+                parser.exit(2, f"Still to {'; to '.join(needs)}. Rerun with --resume.\n")
+            return
         if args.action in ("summary", "trajectory"):
             if run is None:
                 raise ValueError("Supply --run DIRECTORY")

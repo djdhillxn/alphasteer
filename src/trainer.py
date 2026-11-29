@@ -1,4 +1,4 @@
-"""Fine-tune the student on prepared teacher interventions and save checkpoints."""
+"""Fine-tune the student on a prepared SFT buffer (training.py) and export the trained model."""
 
 import argparse
 import json
@@ -6,6 +6,7 @@ import math
 import os
 import platform
 import shutil
+import time
 from fnmatch import fnmatch
 from importlib.metadata import version
 from pathlib import Path
@@ -35,31 +36,34 @@ def validate_sft_config(config):
         value = config.get(key, default)
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or value == 0 and key != "weight_decay":
             raise ValueError(f"Invalid {key}: expected a finite {'nonnegative' if key == 'weight_decay' else 'positive'} number")
-    if type(config.get("lr_warmup_steps", 0)) is not int or config.get("lr_warmup_steps", 0) < 0:
-        raise ValueError("lr_warmup_steps must be a nonnegative integer")
+    ratio = config.get("lr_warmup_ratio", 0.0)
+    if type(ratio) not in (int, float) or not 0 <= ratio < 1:
+        raise ValueError("lr_warmup_ratio must be in [0, 1)")
     if config.get("lr_scheduler_type", "constant") not in ("constant", "cosine"):
         raise ValueError("lr_scheduler_type must be constant or cosine")
+    if type(config.get("cpu_offload")) is not bool:
+        raise ValueError("cpu_offload must be true or false")
 
 
 def load_sft_data(config):
-    """Load the prepared buffer; refuse sequences that would need truncation."""
+    """Load the prepared buffer and its held-out set; refuse sequences that would need truncation."""
     directory = ROOT / Path(config["data_output"]).expanduser()
     manifest = load_json(directory / "manifest.json")
     records = read_jsonl(directory / "turns.jsonl")
-    if not records or any(record["kind"] != "teacher" for record in records):
-        raise ValueError("SFT requires a nonempty buffer of teacher interventions")
-    if any(len(record["prompt_token_ids"]) + len(record["response_token_ids"]) > config["max_sequence_tokens"]
-           for record in records):
+    heldout = read_jsonl(directory / "heldout.jsonl") if manifest.get("heldout") else []
+    if not records:
+        raise ValueError("SFT requires a nonempty buffer")
+    if any(len(r["prompt_token_ids"]) + len(r["response_token_ids"]) > config["max_sequence_tokens"] for r in records + heldout):
         raise ValueError("A saved sequence exceeds max_sequence_tokens; truncation would change its context")
-    return manifest, records
+    return manifest, records, heldout
 
 
 def record_tensors(record):
-    """Keep the student prefix as context and label every teacher-turn token.
+    """Keep the prompt as context and label every token generated in the turn.
 
-    Each intervention contributes its mean token NLL, so longer reasoning traces
-    do not automatically outweigh shorter interventions. Tool observations in
-    the prefix receive no labels; teacher reasoning and tool calls both do.
+    Each turn contributes its mean token NLL, so longer reasoning traces do not automatically
+    outweigh shorter turns. Tool observations in the prompt receive no labels; reasoning and tool
+    calls both do.
     """
     prompt, response = record["prompt_token_ids"], record["response_token_ids"]
     size, prefix = len(response), len(prompt)
@@ -72,7 +76,7 @@ def record_tensors(record):
 
 
 def steering_nll(logprob, weights, denominator):
-    """Length-normalized teacher NLL; weights are zero on every prompt token."""
+    """Length-normalized NLL; weights are zero on every prompt token."""
     return -(logprob * weights).sum() / max(float(denominator), 1)
 
 
@@ -82,7 +86,7 @@ def verl_loss(model_output, data, dp_group=None):
     verl predicts token i+1 at position i, so shift the weights one place. Each
     sequence starts with a masked prompt token, making cross-sequence rolls zero.
     Keep the full batch denominator across gradient microbatches; summing their
-    gradients then equals averaging the length-normalized intervention losses.
+    gradients then equals averaging the length-normalized turn losses.
     """
     from verl.utils import tensordict_utils as tu
 
@@ -93,9 +97,66 @@ def verl_loss(model_output, data, dp_group=None):
     return loss, {"steering_nll": loss.detach().item()}
 
 
+def group_batches(records, batch_size, seed, epoch):
+    """One epoch's optimizer steps: `batch_size` groups per step, in a seeded order.
+
+    A group is a rescued branch, a candidate or an episode (training.py). The matched arms share
+    their groups, so the same seed gives them the same steps over the same branches: the dense arm
+    supervises more turns per step, not more steps.
+    """
+    groups = {}
+    for record in records:
+        groups.setdefault(record["group"], []).append(record)
+    keys = sorted(groups)
+    order = torch.randperm(len(keys), generator=torch.Generator().manual_seed(seed + epoch)).tolist()
+    return [[record for i in order[start:start + batch_size] for record in groups[keys[i]]]
+            for start in range(0, len(keys), batch_size)]
+
+
+def make_batch(records, **meta):
+    """A verl TensorDict of whole records; verl_loss divides by their count."""
+    from verl.utils import tensordict_utils as tu
+    from verl.utils.dataset.dataset_utils import DatasetPadMode, SFTTensorCollator
+
+    samples = [record_tensors(r) for r in records]
+    # get_tensordict wraps metadata in NonTensorData itself. Pass the plain list so verl's FLOP
+    # counter receives token counts, rather than a second nested NonTensorData wrapper.
+    return tu.get_tensordict(SFTTensorCollator(pad_mode=DatasetPadMode.NO_PADDING)(samples),
+                             {"temperature": 1.0, "pad_mode": "no_padding", "global_batch_size": len(samples),
+                              "global_token_num": [len(s["input_ids"]) for s in samples], **meta})
+
+
+def scalar(value):
+    """A verl metric as one JSON number: micro-batch lists are averaged; non-finite values become None."""
+    if isinstance(value, (list, tuple)):
+        value = sum(value) / len(value) if value else None
+    if isinstance(value, torch.Tensor):
+        value = value.item()
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+
+def log_row(path, row):
+    """Append one row to metrics.jsonl and echo it to the console."""
+    line = json.dumps(row)
+    with Path(path).open("a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+    print(line, flush=True)
+
+
+def heldout_nll(worker, heldout):
+    """Mean per-turn NLL of the held-out teacher turns under the current weights (no update)."""
+    from verl.utils import tensordict_utils as tu
+
+    started = time.monotonic()
+    result = worker.infer_batch(make_batch(heldout, compute_loss=True))
+    return {"heldout_nll": scalar(tu.get(result, "metrics")["loss"]), "heldout_turns": len(heldout),
+            "seconds": round(time.monotonic() - started, 1)}
+
+
 # Base-snapshot files that hold weights; everything else (config, generation
 # config, tokenizer, license) is copied unchanged into the exported model.
 WEIGHT_FILES = ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.index.json")
+MEMORY_METRICS = ("perf/max_memory_allocated_gb", "perf/max_memory_reserved_gb", "perf/cpu_memory_used_gb")
 
 
 def export_final_model(module, local_model, path, lineage):
@@ -133,7 +194,7 @@ def export_final_model(module, local_model, path, lineage):
 def run_training(config, resume_from=None):
     """Delegate model/optimizer, sharding, clipping, and checkpoints to verl."""
     validate_sft_config(config)
-    manifest, records = load_sft_data(config)
+    manifest, records, heldout = load_sft_data(config)
     if platform.system() != "Linux" or not torch.cuda.is_available():
         raise ValueError("Execution requires the Linux/CUDA environment in requirements-gpu.txt")
     if version("verl") != "0.9.1":
@@ -147,7 +208,6 @@ def run_training(config, resume_from=None):
     from huggingface_hub import snapshot_download
     from verl.trainer.config import CheckpointConfig
     from verl.utils import tensordict_utils as tu
-    from verl.utils.dataset.dataset_utils import DatasetPadMode, SFTTensorCollator
     from verl.utils.distributed import initialize_global_process_group, destroy_global_process_group
     from verl.workers.config import FSDPEngineConfig, FSDPOptimizerConfig, HFModelConfig, TrainingWorkerConfig
     from verl.workers.engine_workers import TrainingWorker
@@ -176,22 +236,24 @@ def run_training(config, resume_from=None):
         save_provenance(output, "sft")
         models = manifest["student"]
         local_model = snapshot_download(repo_id=models["student"], revision=models["student_revision"])
-        batch_size = config["batch_size"]
-        steps_per_epoch = math.ceil(len(records) / batch_size)
+        batch_size, groups = config["batch_size"], len({r["group"] for r in records})
+        steps_per_epoch = math.ceil(groups / batch_size)
         total_steps = steps_per_epoch * config["epochs"]
+        # Linear warmup over a share of the steps, at least one whenever the share is positive.
+        warmup = math.ceil(config.get("lr_warmup_ratio", 0.0) * total_steps)
         save_every = config.get("save_every", 0)
         model = HFModelConfig(path=local_model, use_remove_padding=False, enable_gradient_checkpointing=True,
                               override_config={"attn_implementation": "sdpa"})
         # Native FSDP2 CPU offload keeps parameters, gradients, and Adam updates
         # on the CPU between GPU computations. Merely moving optimizer state
         # between batches still allocates Adam's moments on the GPU at step().
+        # Held-out scoring runs through infer_batch, whose micro-batch size has no default.
         engine = FSDPEngineConfig(strategy="fsdp2", use_dynamic_bsz=False, micro_batch_size_per_gpu=1,
-                                  offload_policy=config.get("optimizer_offload", True), use_torch_compile=False,
-                                  seed=config["seed"])
+                                  infer_micro_batch_size_per_gpu=1, offload_policy=config["cpu_offload"],
+                                  use_torch_compile=False, seed=config["seed"])
         optimizer = FSDPOptimizerConfig(lr=config["learning_rate"], total_training_steps=total_steps,
                                         weight_decay=config.get("weight_decay", 0.0), clip_grad=config.get("clip_grad", 1.0),
-                                        lr_warmup_steps=config.get("lr_warmup_steps", 0),
-                                        lr_scheduler_type=config.get("lr_scheduler_type", "constant"))
+                                        lr_warmup_steps=warmup, lr_scheduler_type=config.get("lr_scheduler_type", "constant"))
         # Resumable checkpoints exist only for crash recovery: sharded fp32
         # weights + Adam moments + scheduler/RNG (~100 GB for 8B). The usable
         # model is the single bf16 export written after training.
@@ -210,22 +272,32 @@ def run_training(config, resume_from=None):
                          if path.name[5:].isdigit() and (path / "training_state.json").is_file()]
             worker.engine.checkpoint_manager.previous_saved_paths = [
                 str(path) for path in sorted(completed, key=lambda path: int(path.name[5:]))]
-        collate = SFTTensorCollator(pad_mode=DatasetPadMode.NO_PADDING)
+        # One row per optimizer step and per held-out evaluation. A resumed run repeats the
+        # steps after its checkpoint; the last row for a step is the one that counts.
+        metrics_path = output / "metrics.jsonl"
+        if heldout and state["global_step"] == 0:
+            log_row(metrics_path, {"step": 0, "epoch": 0, **heldout_nll(worker, heldout)})
         for epoch in range(state["epoch"], config["epochs"]):
-            order = torch.randperm(len(records), generator=torch.Generator().manual_seed(config["seed"] + epoch)).tolist()
+            batches = group_batches(records, batch_size, config["seed"], epoch)
             first_batch = state["batch"] if epoch == state["epoch"] else 0
             for batch_index in range(first_batch, steps_per_epoch):
-                selected = [records[i] for i in order[batch_index * batch_size:(batch_index + 1) * batch_size]]
-                samples = [record_tensors(r) for r in selected]
-                # get_tensordict wraps metadata in NonTensorData itself. Pass
-                # the plain list so verl's FLOP counter receives token counts,
-                # rather than a second nested NonTensorData wrapper.
-                batch = tu.get_tensordict(collate(samples), {"temperature": 1.0, "pad_mode": "no_padding",
-                    "global_batch_size": len(selected),
-                    "global_token_num": [len(s["input_ids"]) for s in samples], "update_lr_scheduler": True})
-                result = worker.train_batch(batch)
+                selected, started = batches[batch_index], time.monotonic()
+                lr = worker.engine.optimizer.param_groups[0]["lr"]  # the rate this step's update uses
+                result = worker.train_batch(make_batch(selected, update_lr_scheduler=True))
                 state.update(global_step=state["global_step"] + 1, epoch=epoch, batch=batch_index + 1)
-                print(json.dumps({"step": state["global_step"], "metrics": str(tu.get(result, "metrics"))}), flush=True)
+                metrics = tu.get(result, "metrics")
+                grad_norm = scalar(metrics.get("grad_norm"))
+                log_row(metrics_path, {
+                    "step": state["global_step"], "epoch": epoch, "batch": batch_index + 1,
+                    "loss": scalar(metrics.get("loss")), "grad_norm": grad_norm, "lr": lr,
+                    # verl skips the update when the gradient norm is not finite.
+                    "skipped": grad_norm is None, "groups": len({r["group"] for r in selected}), "turns": len(selected),
+                    "supervised_tokens": sum(len(r["response_token_ids"]) for r in selected),
+                    "tokens": sum(len(r["prompt_token_ids"]) + len(r["response_token_ids"]) for r in selected),
+                    "seconds": round(time.monotonic() - started, 1),
+                    **{key.split("/")[-1]: scalar(metrics.get(key)) for key in MEMORY_METRICS}})
+                if heldout and batch_index + 1 == steps_per_epoch:
+                    log_row(metrics_path, {"step": state["global_step"], "epoch": epoch + 1, **heldout_nll(worker, heldout)})
                 # The last step is covered by the final export, so never write
                 # a resumable checkpoint that would be deleted moments later.
                 if save_every and state["global_step"] % save_every == 0 and state["global_step"] < total_steps:
@@ -237,7 +309,13 @@ def run_training(config, resume_from=None):
         lineage = {"parent": manifest["student"], "optimizer_steps": state["global_step"],
                    "examples": len(records), "supervised_tokens": sum(len(r["response_token_ids"]) for r in records),
                    "turns_sha256": manifest["turns_sha256"], "source_kinds": sorted(manifest.get("per_kind", {})),
-                   "rescued_branches": manifest.get("rescued_branches"), "branches_sha256": manifest.get("branches_sha256")}
+                   "rescued_branches": manifest.get("rescued_branches"), "branches_sha256": manifest.get("branches_sha256"),
+                   # The matched arms must share this as well as their branches (eval-report checks both).
+                   "schedule": {"groups": groups, "batch_size": batch_size, "epochs": config["epochs"],
+                                "optimizer_steps": total_steps, "seed": config["seed"], "learning_rate": config["learning_rate"],
+                                "weight_decay": config.get("weight_decay", 0.0), "clip_grad": config.get("clip_grad", 1.0),
+                                "lr_warmup_steps": warmup, "lr_scheduler_type": config.get("lr_scheduler_type", "constant"),
+                                "heldout_sha256": (manifest.get("heldout") or {}).get("sha256")}}
         export_final_model(worker.engine.module, local_model, final, lineage)
         save_json(output / "training_state.json", state)
         print(json.dumps({"final_model": str(final)}), flush=True)

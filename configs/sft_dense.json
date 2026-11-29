@@ -9,18 +9,22 @@
       "run": "runs/deepforge-8b-steering"
     }
   ],
+  "heldout": {
+    "run": "runs/deepforge-8b-steering",
+    "size": 64
+  },
   "data_output": "runs/deepforge-8b-sft-dense",
   "checkpoint_output": "checkpoints/deepforge-8b-sft-dense",
-  "batch_size": 5,
+  "batch_size": 16,
   "epochs": 3,
   "learning_rate": 1e-05,
   "weight_decay": 0.0,
   "clip_grad": 1.0,
-  "lr_warmup_steps": 1,
+  "lr_warmup_ratio": 0.05,
   "lr_scheduler_type": "cosine",
   "max_sequence_tokens": 32768,
-  "optimizer_offload": true,
-  "save_every": 5,
+  "cpu_offload": true,
+  "save_every": 0,
   "max_checkpoints": 2,
   "keep_resume_checkpoints": false
 }

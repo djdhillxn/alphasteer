@@ -34,8 +34,8 @@ of d_s and d_0 = b:
 
 import math
 
-THINK_START, THINK_END, TOOL_CALL = 151667, 151668, 151657  # Qwen3 special tokens
-CONTROL = {THINK_START, THINK_END, 151658, 151645, 151643}   # also </tool_call>, <|im_end|>, <|endoftext|>
+THINK_START, THINK_END, TOOL_CALL, IM_END = 151667, 151668, 151657, 151645  # Qwen3 special tokens
+CONTROL = {THINK_START, THINK_END, 151658, IM_END, 151643}   # also </tool_call>, <|endoftext|>
 WHITESPACE = {198, 220, 271}                                  # "\n", " ", "\n\n"
 CONTESTED = math.log(0.99)                                    # either model below 0.99 on the generated token
 TOP_K = 20                                                    # vLLM's default limit on returned log-probabilities
@@ -54,9 +54,13 @@ def topk_score(student, teacher, k=TOP_K):
     Each table holds that model's top-k tokens plus the generated token. A student token missing
     from the teacher's table gets the largest probability it could have there: the teacher's k-th
     listed probability, and never more than the teacher's unlisted mass. The student's probability
-    outside its own table forms one tail bucket. Both choices can only lower the estimate, so it
-    is a lower bound on the true KL, and exact when the student's table holds its whole mass and
-    sits inside the teacher's.
+    outside its own table forms one tail bucket, scored against the teacher mass left over.
+    Raising a missing token's probability lowers its term, but that mass leaves the teacher's tail
+    bucket and raises the tail term. The estimate is exact when the student's table holds its whole
+    mass and sits inside the teacher's. It stays below the true KL unless the imputed mass nearly
+    exhausts the teacher's mass outside both tables, which takes a vocabulary barely larger than k:
+    on synthetic LLM-like distributions over Qwen's 151,936 tokens, no position exceeded the exact
+    KL beyond float32 rounding, while a 23-token vocabulary did.
     """
     listed = sum(math.exp(lp) for lp in teacher.values())
     cap = min(sorted(teacher.values(), reverse=True)[:k][-1], math.log(max(1e-12, 1.0 - listed)))

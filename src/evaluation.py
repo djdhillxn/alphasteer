@@ -390,7 +390,7 @@ def inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap):
         issues.append("missing or mixed checkpoint lineage")
     kinds = {"sft": ["accepted"], "sft-dense": ["rescued_trajectories"]}
     if row in kinds and (not all(parents) or not parents or parents[0].get("source_kinds") != kinds[row]
-                         or not parents[0].get("branches_sha256")):
+                         or not parents[0].get("branches_sha256") or not parents[0].get("schedule")):
         issues.append("missing matched SFT source lineage")
     if graders and any(s.get("scorer_sha256") != SCORER for s in graders):
         issues.append("grader implementation differs")
@@ -442,6 +442,9 @@ def compare(evaluation, cells, scores, bootstrap):
             if {row, other} == {"sft", "sft-dense"} and cell["parent"]["branches_sha256"] != reference["parent"]["branches_sha256"]:
                 cell.setdefault("unpaired", {})[other] = "different rescued branches"
                 continue
+            if {row, other} == {"sft", "sft-dense"} and cell["parent"]["schedule"] != reference["parent"]["schedule"]:
+                cell.setdefault("unpaired", {})[other] = "different training schedule"
+                continue
             left, right = scores[row, name], scores[other, name]
             if left.keys() == right.keys():
                 delta = [v - right[q] for q, v in left.items()]
@@ -476,9 +479,10 @@ def eval_report(evaluation):
             if (Path(lineage.get("parent_checkpoint", "")) != Path(expected_parent)
                     or not lineage.get("parent_sha256") or ref.get("complete") and lineage["parent_sha256"] != ref["weights"]):
                 cell.update(complete=False, issues=["RL initialization differs from the designated SFT checkpoint"])
-    # The two primary method contrasts require matched training data and RL initialization.
+    # The two primary method contrasts require matched training data, training schedule and RL
+    # initialization.
     for name in evaluation["sets"]:
-        for arm, control, field in (("sft-dense", "sft", "branches_sha256"),
+        for arm, control, field in (("sft-dense", "sft", "branches_sha256"), ("sft-dense", "sft", "schedule"),
                                     ("rl-guided", "rl-rloo", "parent_sha256")):
             left, right = cells.get((arm, name), {}), cells.get((control, name), {})
             if left.get("complete") and right.get("complete") and left["parent"][field] != right["parent"][field]:

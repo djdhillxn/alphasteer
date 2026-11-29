@@ -15,6 +15,9 @@ MODEL_FAILURES = {
     "response_length_limit", "unparsed_tool_call", "empty_final_answer", "tool_call_after_budget",
     "generated_token_budget_exhausted", "context_budget_exhausted", "assistant_turn_budget_exhausted",
 }
+# Tool observations that reject the call itself rather than report on the web: a format error by
+# the model. They fail the format check here and keep a turn out of the SFT buffer (training.py).
+TOOL_FORMAT_ERRORS = {"invalid_arguments", "unknown_tool", "tool_budget_exhausted"}
 # The official BrowseComp grader, verbatim: GRADER_TEMPLATE of browsecomp_eval.py in openai/simple-evals
 # (MIT License, Copyright (c) 2024 OpenAI), which is also the judge prompt of Humanity's Last Exam.
 # Every judge call uses it: collection grading, steering acceptance, the RL reward and evaluation.
@@ -122,7 +125,7 @@ def format_assessment(episode):
     for turn in episode.get("turns", []):
         for result in turn.get("tool_results", []):
             error = (result.get("observation") or {}).get("error") if isinstance(result.get("observation"), dict) else None
-            if error in {"invalid_arguments", "unknown_tool", "tool_budget_exhausted"}:
+            if error in TOOL_FORMAT_ERRORS:
                 errors.append(error)
     return {"valid": not errors, "errors": sorted(set(errors))}
 

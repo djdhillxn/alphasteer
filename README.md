@@ -91,20 +91,37 @@ must share one tokenizer (the 8B and 32B do).
 
 ```bash
 python src/main.py prepare-sft --config configs/sft.json
-torchrun --standalone --nproc-per-node=1 src/trainer.py --config configs/sft.json
+CUDA_VISIBLE_DEVICES=0 torchrun --standalone --nproc-per-node=1 src/trainer.py --config configs/sft.json
 ```
 
-For the matched dense control, use `configs/sft_dense.json` in both commands with the same
-steering sources, limits and seed. Both arms select the lowest-index successful continuation
-for each accepted intervention. Dense SFT includes each assistant turn on that branch once per
-branch occurrence. Each turn contributes its mean generated-token NLL under the student's
-context. Prompts and tool observations are masked. The final bf16 export records its training
-parent, branch digest, examples, supervised tokens and optimizer steps.
+Preparation checks every turn before it becomes a target. It stops if the teacher's prompt differs
+from the student's at s\* or if a saved turn was cut off: both mean a collection bug. It leaves out,
+and counts in `manifest.json`, turns with a malformed think block, turns whose tool call the tools
+rejected as malformed (grading's format errors), and sequences longer than `max_sequence_tokens`.
+A candidate whose teacher turn is left out is dropped whole.
 
-On Spot, keep `checkpoint_output` on retained storage. The initial cadence saves every five
-optimizer steps and retains two recovery checkpoints. Measure step and save times on the VM to
-choose the cadence before the run. To resume, add `--resume-from <checkpoint_output>/step-N`
-to the original training command and use the newest completed step with `training_state.json`.
+Each turn contributes its mean generated-token NLL under its exact context; prompts and tool
+observations are masked. The trainer batches groups, not turns: `batch_size` rescued branches
+(or candidates, or episodes) per optimizer step. For the matched dense control, use
+`configs/sft_dense.json` in both commands with the same steering sources, limits and seed. Both
+arms take the lowest-index successful continuation of each accepted intervention. They therefore
+share their groups and take the same optimizer steps over the same branches. Dense SFT supervises
+every assistant turn of a branch, the intervention-only arm only its teacher turn.
+
+`heldout` samples teacher turns that completed the rescue check without being accepted, the same
+set for both arms. Their questions are left out of every source. The trainer reports their mean
+NLL before the first step and after each epoch. `checkpoint_output/metrics.jsonl` holds one row
+per optimizer step and one per held-out evaluation. Step rows have the loss, gradient norm, LR,
+turns, tokens, seconds, and peak GPU and CPU memory. The final bf16 export records its parent, data
+and schedule (`training_lineage.json`), and `eval-report` pairs the matched arms only when both
+agree.
+
+`cpu_offload` keeps the fp32 weights, gradients and Adam states in CPU memory (FSDP2), so the 8B
+trains on one GPU; GPU 1 is free meanwhile for one-GPU work such as the Qwen3-32B agent evaluation
+row. Recovery checkpoints are off (`save_every: 0`): each is ~98 GB, about 11 minutes at the boot
+disk's baseline throughput, longer than a short run takes to repeat. A preempted run restarts with
+the same seed. For a long run, set `save_every` to the steps per epoch. To resume, add
+`--resume-from <checkpoint_output>/step-N` with the newest step that has `training_state.json`.
 
 ## Explorer
 

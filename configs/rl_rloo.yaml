@@ -3,8 +3,10 @@
 #   PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_rloo
 #
 # The settings are in rl_common.yaml; rl_guided.yaml is the same run with teacher-guided groups.
-# RLOO + dense on-policy distillation (the KD baseline arm) is this run with the overrides
-#   alphasteer.opd.enable=true trainer.experiment_name=deepforge-8b-rloo-opd
+# Variants, as command-line overrides (give each its own trainer.experiment_name):
+#   DAPO dynamic sampling     algorithm.filter_groups.enable=true trainer.experiment_name=deepforge-8b-dapo
+#   matched rollouts          rerun this config with trainer.total_training_steps=N: it resumes from
+#                             step 30 and continues on the same question order (README, RL)
 # Anything not set there is verl's default (verl/trainer/config/ppo_trainer.yaml); override any key
 # on the command line (key=value). Repository paths use $PWD because verl's Ray workers resolve
 # paths from their own working directory, so launch from the repository root.

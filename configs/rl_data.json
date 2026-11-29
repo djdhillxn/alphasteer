@@ -2,8 +2,8 @@
   "base_config": "configs/deepforge.json",
   "train": {
     "offset": 3000,
-    "limit": 1000
+    "limit": 4460
   },
   "exclude_sft_data": null,
-  "output": "runs/rl-data/deepforge-train3000"
+  "output": "runs/rl-data/deepforge-rl"
 }

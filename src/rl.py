@@ -2,7 +2,7 @@
 
 verl runs the RL itself: its V1 trainer (`python -m verl.trainer.main_ppo`), configured by
 `configs/rl_rloo.yaml` and `configs/rl_guided.yaml`. This module supplies the project-specific
-pieces verl loads; `guided.py` adds the teacher-guided groups and dense OPD on top of them.
+pieces verl loads; `guided.py` adds the teacher-guided groups and their credit and loss on top.
 
   prepare_rl_data       DeepForge questions -> a training parquet file in verl's dataset format.
   AlphaSteerAgentLoop   The search agent as a verl agent loop. It has the same system prompt,

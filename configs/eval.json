@@ -10,24 +10,8 @@
     "frames": {"dataset": "frames", "limit": 824, "attempts": 4}
   },
   "models": {
-    "qwen3-8b": {"label": "Qwen3-8B, untrained"},
-    "qwen3-32b": {
-      "label": "Qwen3-32B as agent (teacher)",
-      "versus": "qwen3-8b",
-      "workers": 12,
-      "config": {
-        "models": {"student": "Qwen/Qwen3-32B", "student_revision": "9216db5781bf21249d130ec9da846c4624c16137"},
-        "inference": {
-          "base_url": "http://127.0.0.1:8002/v1",
-          "served_model": "qwen3-32b",
-          "max_model_len": 36864,
-          "context_budget": 32768,
-          "gpu_memory_utilization": 0.92,
-          "max_num_seqs": 16,
-          "max_num_batched_tokens": 8192,
-          "cuda_visible_devices": "1"
-        }
-      }
+    "qwen3-8b": {
+      "label": "Qwen3-8B, untrained"
     },
     "sft": {
       "label": "Intervention-only SFT",
@@ -54,6 +38,11 @@
       "versus": "qwen3-8b",
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-no-gate/final"}}
     },
+    "sft-dense": {
+      "label": "Dense SFT on rescued trajectories",
+      "versus": "qwen3-8b",
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-dense/final"}}
+    },
     "rl-rloo": {
       "label": "Intervention-only SFT + RLOO",
       "versus": "sft",
@@ -62,36 +51,37 @@
     },
     "rl-guided": {
       "label": "Intervention-only SFT + guided RL",
-      "versus": ["sft", "rl-rloo"],
+      "versus": ["sft", "rl-rloo", "rl-no-teacher", "rl-guided-context", "rl-rloo-ext", "rl-dapo"],
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided/global_step_30/hf"}},
       "parent": "sft"
     },
     "rl-no-teacher": {
-      "label": "RL: no-teacher restarts",
+      "label": "RL: student-only restarts at the selected states",
       "versus": "sft",
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-no-teacher/global_step_30/hf"}},
       "parent": "sft"
     },
-    "rl-guided-lambda0": {
-      "label": "RL: guided, λ = 0",
+    "rl-guided-context": {
+      "label": "RL: guided, teacher turns as context only (β = 0)",
       "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided-lambda0/global_step_30/hf"}},
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided-context/global_step_30/hf"}},
       "parent": "sft"
     },
-    "rl-opd": {
-      "label": "RL: RLOO + dense OPD",
+    "rl-rloo-ext": {
+      "label": "RL: RLOO continued to the guided arm's rollouts",
       "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-rloo-opd/global_step_30/hf"}},
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-rloo/global_step_48/hf"}},
       "parent": "sft"
     },
-    "sft-dense": {
-      "label": "Dense SFT on rescued trajectories",
-      "versus": "qwen3-8b",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-dense/final"}}
+    "rl-dapo": {
+      "label": "RL: RLOO + DAPO dynamic sampling",
+      "versus": "sft",
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-dapo/global_step_30/hf"}},
+      "parent": "sft"
     }
   },
   "development": {"frames-dev": {"dataset": "frames", "subset": "dev50", "limit": 50, "attempts": 1}},
   "dev_output": "runs/eval-dev",
-  "paper_rows": ["qwen3-8b", "sft-dense", "sft", "rl-rloo", "rl-guided", "qwen3-32b"],
+  "paper_rows": ["qwen3-8b", "sft-dense", "sft", "rl-rloo", "rl-guided"],
   "audit": {"sample": 50, "agreement_sample": 10, "seed": 769}
 }

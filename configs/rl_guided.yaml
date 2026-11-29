@@ -5,9 +5,10 @@
 #   PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_guided
 #
 # Variants, as command-line overrides (give each its own trainer.experiment_name):
-#   teacher tokens trained (default)   alphasteer.guided.teacher_weight=1.0
-#   teacher turns as context only      alphasteer.guided.teacher_weight=0
-#   no-teacher restart control         alphasteer.guided.teacher_turns=0 alphasteer.guided.student_branches=8
+#   teacher turns imitated (default)   alphasteer.guided.teacher_coef=1.0
+#   teacher turns as context only      alphasteer.guided.teacher_coef=0 trainer.experiment_name=deepforge-8b-guided-context
+#   student-only restarts              alphasteer.guided.teacher_turns=0 alphasteer.guided.student_branches=8
+#                                      trainer.experiment_name=deepforge-8b-no-teacher
 
 hydra:
   searchpath:

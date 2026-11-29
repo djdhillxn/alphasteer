@@ -1,7 +1,9 @@
 """Teacher-guided groups: this project's RL method, on verl's trainer (configs/rl_guided.yaml).
 
 A question whose n rollouts all fail gives RLOO nothing to learn from: every advantage is zero.
-Such a group is replaced by a guided group, built where the student went wrong.
+Such a group is replaced by a guided group, built where the student went wrong. Only a group of n
+real outcomes is guided: a tool-provider failure or a judge error is no outcome, and the question
+may well be solvable, so such a group keeps its rollouts (the invalid ones train nothing).
 
 1. Restart point. One failed rollout τ is picked at random among those with a candidate turn.
    The Qwen3-32B teacher scores every token the student generated in τ, on exactly the student's
@@ -10,8 +12,8 @@ Such a group is replaced by a guided group, built where the student went wrong.
    `steering` settings). The restart state h is τ before turn s*: its tokens, chat, turn
    counters and the budgets it used.
 
-2. Group: n = n_s + m·K rollouts from h replace the n failed ones. τ itself is not a member: it
-   was picked because it failed, so its reward would bias every baseline.
+2. Group: n = n_s + m·K rollouts from h replace the n failed ones (the configs use 4 + 1·4). τ
+   itself is not a member: it was picked because it failed, so its reward would bias every baseline.
    - n_s student branches: the student writes turn s* itself and continues.
    - m teacher turns, sampled at h on exactly the student's context (its own system prompt and
      history), as in collection. Restart points are turns with tools still available, and a
@@ -20,37 +22,33 @@ Such a group is replaced by a guided group, built where the student went wrong.
      rule); if it still does not call a tool, or its tools fail, or its observations overflow the
      response budget, it is dropped and its K slots become student branches.
 
-3. Credit, with rewards R in {0, 1} (the restored prefix is context and is never trained):
+3. Credit, with rewards R in {0, 1} (the restored prefix and the teacher's turn are context, mask 0):
    - student branch b      A_b  = R_b  − mean of the other student branches
    - continuation (j, k)   A_jk = R_jk − mean of the other continuations of teacher turn j
-   - teacher turn j        w_j  = λ · max(0, Q_j − V_S)
-     Q_j is the mean reward of teacher turn j's continuations and V_S
-     the mean over student branches, so w_j > 0 means "the teacher's move beat the student's own
-     at h". w_j is the advantage of teacher turn j's tokens, once per teacher turn, with
-     importance weight 1: they are the teacher's tokens, not samples of the student's rollout
-     policy. verl's clipped loss compares them with the actor's own old log-probabilities, so the
-     first update on them is w_j · ∇ log π_θ (advantage-weighted likelihood). Teacher tokens are
-     never pushed down. λ = 0 keeps teacher turns as context only; m = 0 is the no-teacher
-     restart control.
+   - teacher turn j        w_j  = max(0, Q_j − V_S)
+     Q_j is the mean reward of teacher turn j's continuations and V_S the mean over the student
+     branches: the advantage of the teacher's move over the student's own at h, never negative.
+     In all-fail groups the branches rarely succeed, so w_j is mostly Q_j.
 
-Dense on-policy distillation (`alphasteer.opd`, the KD baseline arm, with or without guided
-groups) uses the same hooks. Once a question's group is final, the teacher scores every stored
-rollout with the request step 1 sends for τ: its log-probability of each token, on the student's
-own context. Every student token then gets β·clip(log π_T − log π_old, ±c) added to its
-advantage: minus the k1 estimate of the reverse KL D_KL(π_old ‖ π_T), as a dense per-token reward
-(β = coef, c = clip). Tool observations, restored prefixes and teacher turns (mask 0) get no term.
+4. Loss. The student's own tokens get verl's clipped RLOO loss (token mean over student tokens).
+   Each teacher turn adds SFT's loss on that turn, weighted by w_j:
+       β · (1/Q) · Σ_j w_j · (mean over the turn's tokens of −log π_θ(token | context)),
+   Q being the questions of one optimizer mini-batch and β = teacher_coef. The teacher's tokens
+   were never sampled from the student, so they get a plain likelihood (no importance ratio, no
+   clipping), and they stay out of the student loss and its token count: with β = 0 (teacher
+   turns as context only) nothing else changes. m = 0 is the student-only restart control.
 
 verl runs everything else. GuidedAgentLoopWorker holds a question's n rollouts until all are
-judged, replaces an all-fail group and gets the OPD scores; AlphaSteerTrainer rewrites the
-advantages after verl's own pass. setup_worker (a Ray worker setup hook in the configs) makes
-verl use that trainer.
+judged and replaces an all-fail group; AlphaSteerTrainer rewrites the advantages after verl's own
+pass and writes the teacher weights; alphasteer_ppo_loss adds the imitation term to verl's loss.
+setup_worker (a Ray worker setup hook in the configs) installs the trainer and the loss.
 """
 
 import asyncio
 import logging
 import os
 import random
-import time
+from collections import Counter
 from pathlib import Path
 
 import httpx
@@ -64,30 +62,39 @@ from data import load_json, save_json, weights_identity
 from rl import ROOT, AlphaSteerAgentLoop, restart_state
 from agent import logprob_tables
 from selection import eligible_turns, k1_scores, select_turn, turn_divergence
-from tools import TOOL_SCHEMAS, InfrastructureError
+from tools import InfrastructureError
 from verl.experimental.agent_loop.agent_loop import DictConfigWrap, ToolListWrap
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ, AgentLoopWorkerTQ, PPOTrainerSync
 from verl.trainer.ppo.v1.agent_loop_tq import apply_greedy_sampling_params
+from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY
+from verl.utils.metric import AggregationType, Metric
+from verl.workers import engine_workers
+from verl.workers.utils.losses import ppo_loss
+from verl.workers.utils.padding import no_padding_2_padding
 
 
 logger = logging.getLogger(__name__)
 
 
 def check_settings(config):
-    """The guided-group and dense-OPD settings (`alphasteer`), checked against the rest of the config."""
+    """The guided-group settings (`alphasteer.guided`), checked against the rest of the config."""
     settings = config.alphasteer
-    guided, opd = settings.guided, settings.opd
-    reward_model = config.reward.reward_model
-    if (guided.enable or opd.enable) and not (reward_model.enable and reward_model.enable_resource_pool):
-        raise ValueError("The teacher is the judge's Qwen3-32B server: serve the reward model on its own GPU")
-    if opd.enable and not (opd.coef > 0 and opd.clip > 0):
-        raise ValueError("Dense OPD needs coef > 0 and clip > 0")
+    guided = settings.guided
+    # AlphaSteerTrainer always replaces verl's advantages with leave-one-out credit (assign_credit),
+    # so verl's own pass must be the same estimator; any other name would be silently overridden.
+    if config.algorithm.adv_estimator != "rloo":
+        raise ValueError("AlphaSteerTrainer's credit is RLOO: set algorithm.adv_estimator to rloo")
     if not guided.enable:
         return settings
+    reward_model = config.reward.reward_model
+    if not (reward_model.enable and reward_model.enable_resource_pool):
+        raise ValueError("The teacher is the judge's Qwen3-32B server: serve the reward model on its own GPU")
+    if (config.algorithm.get("filter_groups") or {}).get("enable", False):
+        raise ValueError("Guided groups and DAPO dynamic sampling are separate arms")
     n_s, m, k = guided.student_branches, guided.teacher_turns, guided.continuations
-    if n_s < 2 or m < 0 or (m > 0 and k < 2) or guided.teacher_weight < 0:
+    if n_s < 2 or m < 0 or (m > 0 and k < 2) or guided.teacher_coef < 0:
         raise ValueError("Guided groups need at least 2 student branches, at least 2 continuations per teacher turn, "
-                         "and teacher_weight >= 0")
+                         "and teacher_coef >= 0")
     if n_s + m * k != config.actor_rollout_ref.rollout.n:
         raise ValueError("student_branches + teacher_turns * continuations must equal rollout.n, the group size")
     if not config.actor_rollout_ref.rollout.calculate_log_probs:
@@ -114,15 +121,14 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
     verl's worker stores each trajectory as soon as it is judged. This one judges the n
     trajectories of a training question, then decides: a group with a correct answer is stored
     unchanged; an all-fail group is replaced by its guided group (stored under the same question
-    uid, so verl's replay buffer sees an ordinary group). With dense OPD, the teacher then scores
-    the group's rollouts. Validation is verl's own path. Every stored training trajectory carries
-    `extra_fields["guided"]`, its role for the trainer, and with OPD `extra_fields["opd"]`.
+    uid, so verl's replay buffer sees an ordinary group). Validation is verl's own path. Every
+    stored training trajectory carries `extra_fields["guided"]`, its role for the trainer.
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         settings = self.config.alphasteer
-        self.guided, self.opd = settings.guided, settings.opd
+        self.guided = settings.guided
         collection = load_json(ROOT / settings.base_config)
         self.steering, self.teacher, self.inference = collection["steering"], collection["teacher"], collection["inference"]
         self.generated_budget = self.inference["max_generated_tokens"]
@@ -138,8 +144,7 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         return {"output": output, "kwargs": kwargs, "history": history}
 
     async def _run_prompt(self, prompt, sampling_params, trajectory, trace=False):
-        """Run the n rollouts of one question, guide the group if they all failed, score it for
-        dense OPD, then store it.
+        """Run the n rollouts of one question, guide the group if they all failed, then store it.
 
         As in verl's worker, the question's status turns "finished" only after every trajectory
         is stored, and any error marks the whole group "failure" (verl's replay buffer drops it).
@@ -158,8 +163,6 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                 session["output"].extra_fields["guided"] = {"role": "standard"}
             if self.guided.enable:
                 sessions = await self._guide(prompt, sessions, params, trajectory, trace)
-            if self.opd.enable:
-                await self._opd_scores([session["output"] for session in sessions])
             # verl tags each trajectory with the policy versions that generated it, and its step
             # metrics need them on every trajectory. A tool-provider failure generated nothing, so
             # it takes its group's version (this step's policy, as in sync mode).
@@ -195,13 +198,15 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
     async def _guide(self, prompt, sessions, params, trajectory, trace):
         """Replace an all-fail group by its guided group (module docstring); other groups pass through."""
         outputs = [session["output"] for session in sessions]
-        if any(output.reward_score for output in outputs) or any(
-                output.extra_fields.get("reward_extra_info", {}).get("judge_error") for output in outputs):
+        if any(output.reward_score for output in outputs):
             return sessions
         uid, settings = prompt["uid"], self.guided
         record = {"uid": uid, "question_id": prompt["extra_info"]["question_id"], "step": int(trajectory["step"]),
                   "standard": [{"status": output.extra_fields["status"], "final_answer": output.extra_fields["final_answer"]}
                                for output in outputs]}
+        if any(output.extra_fields["status"] == "infrastructure_error"
+               or output.extra_fields.get("reward_extra_info", {}).get("judge_error") for output in outputs):
+            return self._skip(sessions, record, "invalid_rollouts")
         sources = [index for index, session in enumerate(sessions) if session["history"]
                    and restart_points(session["output"], session["history"], self.inference["max_tool_calls"],
                                       self.inference["max_assistant_turns"])]
@@ -352,30 +357,6 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         choices = sorted(payload["choices"], key=lambda choice: choice["index"])
         return [(list(choice["token_ids"]), choice["finish_reason"]) for choice in choices]
 
-    async def _opd_scores(self, outputs):
-        """Dense OPD: the teacher's log-probabilities for every rollout of a final group.
-
-        The group is final, so the all-fail rollouts a guided group replaces are never scored. A
-        tool-provider failure has no student tokens and is not sent. Each
-        scored rollout gets `extra_fields["opd"]`: the teacher's log-probability of every response
-        token, and the group's scoring time. A request that still fails after its retries leaves
-        the rollout with its outcome advantage only (`error`, counted by the trainer).
-        """
-        async def score(output):
-            try:
-                return {"teacher_logprobs": await self._teacher_logprobs(output)}
-            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as error:
-                logger.warning(f"Teacher scoring for dense OPD failed: {error!r}")
-                return {"error": repr(error)}
-
-        scored = [output for output in outputs if any(output.response_mask)]
-        start = time.monotonic()
-        results = await asyncio.gather(*[score(output) for output in scored])
-        seconds = time.monotonic() - start
-        for output, result in zip(scored, results):
-            output.extra_fields["opd"] = {**result, "seconds": seconds,
-                                          "prefill_tokens": len(output.prompt_ids) + len(output.response_ids)}
-
 
 class GuidedAgentLoopManager(AgentLoopManagerTQ):
     """verl's TransferQueue agent-loop manager with GuidedAgentLoopWorker as its workers."""
@@ -386,11 +367,11 @@ class GuidedAgentLoopManager(AgentLoopManagerTQ):
 
 
 # ---------------------------------------------------------------------------
-# Credit: advantages of guided groups in verl's trainer
+# Credit and loss: guided groups in verl's trainer and actor
 # ---------------------------------------------------------------------------
 
-def assign_credit(rows, teacher_weight):
-    """(advantage of the row's sampled tokens, weight on its teacher tokens) for every row.
+def assign_credit(rows):
+    """(advantage of the row's sampled tokens, weight of its teacher turn) for every row.
 
     `rows` hold uid, role, reward, valid (judged, no infrastructure failure) and, after a
     teacher turn, the turn's index. Within a question, each row belongs to one baseline set:
@@ -398,7 +379,7 @@ def assign_credit(rows, teacher_weight):
     A row's advantage is its reward minus the mean of the other valid rows of its set
     (leave-one-out, as RLOO); it is 0 if the row is invalid or alone. Invalid rows (a failed
     tool provider or judge) are no outcome at all, so they are left out of every mean.
-    Teacher turn j gets w_j = λ·max(0, Q_j − V_S) on its tokens in its first valid trajectory.
+    Teacher turn j gets w_j = max(0, Q_j − V_S), once, on its first valid trajectory.
     """
     credit = [(0.0, 0.0)] * len(rows)
     questions = {}
@@ -420,10 +401,26 @@ def assign_credit(rows, teacher_weight):
                     credit[index] = (rows[index]["reward"] - (total - rows[index]["reward"]) / (len(valid) - 1), 0.0)
         for key, members in sets.items():
             valid = [index for index in members if rows[index]["valid"]]
-            if key[0] == "teacher" and valid and means.get("student") is not None and teacher_weight > 0:
-                weight = teacher_weight * max(0.0, means[key] - means["student"])
-                credit[valid[0]] = (credit[valid[0]][0], weight)
+            if key[0] == "teacher" and valid and means.get("student") is not None:
+                credit[valid[0]] = (credit[valid[0]][0], max(0.0, means[key] - means["student"]))
     return credit
+
+
+def alphasteer_ppo_loss(config, model_output, data, dp_group=None):
+    """verl's PPO loss on the student's tokens, plus the teacher-imitation term (module docstring).
+
+    `teacher_weights` (written by AlphaSteerTrainer, zero outside teacher turns and in every
+    arm without them) holds β · w_j / (|turn j| · Q) on the tokens of teacher turn j. Summed over
+    a mini-batch's micro-batches, the term is β · (1/Q) · Σ_j w_j · mean NLL of turn j. Teacher
+    tokens are not in the response mask, so verl's term and its token count never see them.
+    """
+    loss, metrics = ppo_loss(config, model_output, data, dp_group)
+    log_prob = no_padding_2_padding(model_output["log_probs"], data)
+    weights = data.select("teacher_weights").to_padded_tensor()["teacher_weights"]
+    # FSDP averages gradients over data-parallel ranks; scale as verl's sft_loss does.
+    teacher = -(log_prob * weights).sum() * data["dp_size"]
+    metrics["actor/teacher_loss"] = Metric(value=teacher.detach(), aggregation=AggregationType.SUM)
+    return loss + teacher, metrics
 
 
 class AlphaSteerTrainer(PPOTrainerSync):
@@ -432,9 +429,8 @@ class AlphaSteerTrainer(PPOTrainerSync):
     verl computes everything up to the advantages as usual: rollout and actor log-probabilities,
     the rollout-correction weights (on the student's own sampled tokens), and RLOO by question.
     Then the advantages are replaced: every group gets the leave-one-out credit of
-    `assign_credit` (identical to RLOO for a plain group without failed rows), dense OPD adds its
-    per-token term on the student's own tokens, and teacher tokens with w_j > 0 join the trained
-    tokens.
+    `assign_credit` (identical to RLOO for a plain group without failed rows), and the teacher
+    turns get their imitation weights (`teacher_weights`, read by alphasteer_ppo_loss).
     """
 
     def _setup(self):
@@ -449,20 +445,16 @@ class AlphaSteerTrainer(PPOTrainerSync):
             raise ValueError("RL output already belongs to a different parent checkpoint")
         save_json(path, lineage)
         super()._setup()
-        # Guided groups and dense OPD send teacher requests to the judge's server through verl's
-        # reward router. The workers are created after this, from this same config object.
+        # Guided groups send teacher requests to the judge's server through verl's reward router.
+        # The workers are created after this, from this same config object.
         self.config.alphasteer.teacher_router = self.reward_loop_manager.reward_router_address
 
     def _compute_advantage(self, batch, metrics):
         batch = super()._compute_advantage(batch, metrics)
-        guided, opd = self.settings.guided, self.settings.opd
-        importance = bool((self.config.algorithm.get("rollout_correction") or {}).get("rollout_is"))
-        fields = ["uid", "rm_scores", "response_mask", "extra_fields"] + (["rollout_is_weights"] if importance else [])
+        guided = self.settings.guided
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id,
-                               select_fields=fields + (["old_log_probs"] if opd.enable else []))
+                               select_fields=["uid", "rm_scores", "response_mask", "extra_fields"])
         masks = data["response_mask"].unbind()
-        weights = data["rollout_is_weights"].unbind() if importance else None
-        old = data["old_log_probs"].unbind() if opd.enable else None
         rows = []
         # Non-tensor fields come back as a list, a NonTensorStack or an array, depending on the
         # TransferQueue backend; list() reads all three (as verl's own reward step does).
@@ -472,85 +464,104 @@ class AlphaSteerTrainer(PPOTrainerSync):
             role = {"role": "padding"} if padding else (extra.get("guided") or {"role": "standard"})
             valid = not padding and extra.get("status") != "infrastructure_error" and not (
                 extra.get("reward_extra_info") or {}).get("judge_error")
-            # A padding row copies a real row's extra fields, OPD scores included: it has none.
-            rows.append({"uid": uid, "reward": float(scores.sum()), "valid": valid, **role,
-                         "opd": extra.get("opd") if opd.enable and not padding else None})
-        credit = assign_credit(rows, guided.teacher_weight if guided.enable else 0.0)
+            rows.append({"uid": uid, "reward": float(scores.sum()), "valid": valid, "status": extra.get("status"),
+                         "tool_calls": extra.get("tool_calls") or 0, **role})
+        credit = assign_credit(rows)
 
-        advantages, new_masks, new_weights, teacher_tokens, gaps = [], [], [], 0, []
-        for index, (row, (advantage, teacher)) in enumerate(zip(rows, credit)):
+        # β · w_j / (|turn j| · Q) on teacher turn j's tokens: see alphasteer_ppo_loss.
+        questions = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
+        scale = guided.teacher_coef / questions if guided.enable else 0.0
+        advantages, new_masks, teacher_weights, teacher_tokens = [], [], [], 0
+        for index, (row, (advantage, weight)) in enumerate(zip(rows, credit)):
             mask = masks[index].clone() if row["valid"] else torch.zeros_like(masks[index])
-            values = advantage * mask.to(torch.float32)
-            if row["valid"] and "teacher_logprobs" in (row["opd"] or {}):
-                # Dense OPD on the student's generated tokens: the mask before teacher spans join it.
-                student = mask.bool()
-                gap = torch.tensor(row["opd"]["teacher_logprobs"])[student] - old[index][student]
-                values[student] += opd.coef * gap.clamp(-opd.clip, opd.clip)
-                gaps.append(gap)
-            weight = weights[index].clone() if importance else None
-            if teacher > 0:
-                start, end = row["teacher_span"][0], min(row["teacher_span"][1], len(mask))
-                mask[start:end], values[start:end] = 1, teacher
-                if importance:
-                    weight[start:end] = 1.0
-                teacher_tokens += end - start
-            advantages.append(values)
+            advantages.append(advantage * mask.to(torch.float32))
             new_masks.append(mask)
-            new_weights.append(weight)
+            turn = torch.zeros(len(mask), dtype=torch.float32)
+            if weight > 0:
+                start, end = row["teacher_span"][0], min(row["teacher_span"][1], len(mask))
+                turn[start:end] = scale * weight / (end - start)
+                teacher_tokens += end - start
+            teacher_weights.append(turn)
 
         def nested(tensors):
             return torch.nested.as_nested_tensor(list(tensors), layout=torch.jagged)
 
-        output = {"advantages": nested(advantages), "returns": nested(advantages),
-                  "response_mask": nested(new_masks), "loss_mask": nested(new_masks)}
-        if importance:
-            output["rollout_is_weights"] = nested(new_weights)
+        output = {"advantages": nested(advantages), "returns": nested(advantages), "response_mask": nested(new_masks),
+                  "loss_mask": nested(new_masks), "teacher_weights": nested(teacher_weights)}
         tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id,
                         fields=TensorDict(output, batch_size=len(batch.keys)))
-        metrics.update(guided_metrics(rows, credit, teacher_tokens))
-        if opd.enable:
-            metrics.update(opd_metrics(rows, gaps, opd.clip))
+        metrics.update(step_metrics(rows, credit, teacher_tokens, self.config.actor_rollout_ref.rollout.n,
+                                    guided.teacher_turns if guided.enable else 0,
+                                    metrics.get(DAPO_FILTERED_REWARD_COUNTS_KEY) or {}))
         return batch
 
 
-def guided_metrics(rows, credit, teacher_tokens):
-    """Per-step counts and means for guided groups, logged under guided/ (details: record_dir)."""
+def step_metrics(rows, credit, teacher_tokens, n, teacher_turns, dapo_counts):
+    """Per-step metrics of every arm (details per guided group: record_dir).
+
+    alphasteer/ (every arm):
+      root_accuracy         unassisted accuracy on this step's fresh questions: the policy's own
+                            first rollouts, i.e. the valid standard rows, n failures per guided group
+                            (guided only when all n are valid failures) and the groups DAPO evicted
+      student_trajectories  trajectories the student generated: stored rows, plus the replaced
+                            first rollouts of guided groups and the evicted DAPO groups
+      answered, response_cap, infrastructure_errors, tool_calls: over the stored trajectories
+                            (response_cap: stopped by verl's response-length cap)
+    guided/ (guided arms): all-fail questions; guided ones; skips by reason; teacher turns kept and
+      dropped; the mean of Q (continuations) and V (student branches); the signed lift Q − V (mean,
+      share above 0); the teacher weight w; trained teacher tokens; and the share of guided groups
+      with any gradient (a nonzero advantage or w > 0).
+    """
     def mean(values):
+        values = list(values)
         return sum(values) / len(values) if values else 0.0
 
-    guided = {row["uid"] for row in rows if row["role"] == "student"}
-    skipped = {row["uid"] for row in rows if row.get("skipped")}
-    teachers = {}
-    for row, (_, weight) in zip(rows, credit):
-        if row["role"] == "continuation" and row["valid"]:
-            entry = teachers.setdefault((row["uid"], row["teacher"]), {"rewards": [], "weight": 0.0})
-            entry["rewards"].append(row["reward"])
-            entry["weight"] = max(entry["weight"], weight)
-    return {"guided/all_fail_questions": len(guided | skipped), "guided/guided_questions": len(guided),
-            "guided/student_reward": mean([row["reward"] for row in rows if row["role"] == "student" and row["valid"]]),
-            "guided/teacher_turns": len(teachers),
-            "guided/teacher_value": mean([mean(entry["rewards"]) for entry in teachers.values()]),
-            "guided/teacher_weight": mean([entry["weight"] for entry in teachers.values()]),
-            "guided/teacher_tokens": teacher_tokens}
-
-
-def opd_metrics(rows, gaps, clip):
-    """Per-step dense-OPD counts, logged under opd/.
-
-    `gaps` hold log π_T − log π_old on every student token that got the term. Seconds are the
-    teacher's scoring time per question: the delay OPD adds before a group is stored.
-    """
-    gap = torch.cat(gaps) if gaps else torch.zeros(0)
-    tokens = max(gap.numel(), 1)
-    scored = [row for row in rows if row["opd"]]
-    seconds = list({row["uid"]: row["opd"]["seconds"] for row in scored}.values())
-    return {"opd/scored_tokens": gap.numel(),
-            "opd/prefill_tokens": sum(row["opd"]["prefill_tokens"] for row in scored),
-            "opd/reverse_kl": -gap.sum().item() / tokens,   # k1 estimate per token, before clipping
-            "opd/clipped_fraction": (gap.abs() > clip).sum().item() / tokens,
-            "opd/teacher_errors": sum("error" in row["opd"] for row in scored),
-            "opd/seconds_mean": sum(seconds) / max(len(seconds), 1),
-            "opd/seconds_max": max(seconds, default=0.0)}
+    groups = {}
+    for row, (advantage, weight) in zip(rows, credit):
+        if row["role"] != "padding":
+            groups.setdefault(row["uid"], []).append((row, advantage, weight))
+    guided = [members for members in groups.values() if members[0][0]["role"] in ("student", "continuation")]
+    skipped = Counter(members[0][0]["skipped"] for members in groups.values() if members[0][0].get("skipped"))
+    real = [row for members in groups.values() for row, _, _ in members]
+    standard = [row for row in real if row["role"] == "standard" and row["valid"]]
+    evicted = sum(dapo_counts.values())
+    root = ((sum(row["reward"] for row in standard) + n * sum(value * count for value, count in dapo_counts.items()))
+            / max(len(standard) + n * (len(guided) + evicted), 1))
+    teachers, retries, lifts, signal = [], [], [], 0
+    for members in guided:
+        branches = [row["reward"] for row, _, _ in members if row["role"] == "student" and row["valid"]]
+        if branches:
+            retries.append(mean(branches))
+        turns = {}
+        for row, _, weight in members:
+            if row["role"] == "continuation" and row["valid"]:
+                entry = turns.setdefault(row["teacher"], {"rewards": [], "weight": 0.0})
+                entry["rewards"].append(row["reward"])
+                entry["weight"] = max(entry["weight"], weight)
+        for entry in turns.values():
+            value = mean(entry["rewards"])
+            teachers.append((value, entry["weight"]))
+            if branches:
+                lifts.append(value - mean(branches))
+        signal += any(advantage != 0 or weight > 0 for _, advantage, weight in members)
+    dropped = sum(not any(row["role"] == "continuation" for row, _, _ in members) for members in guided) if teacher_turns else 0
+    metrics = {"alphasteer/root_accuracy": root,
+               "alphasteer/student_trajectories": len(real) + n * (len(guided) + evicted),
+               "alphasteer/answered": mean(row["status"] == "answered" for row in real),
+               "alphasteer/response_cap": mean(row["status"] == "context_budget_exhausted" for row in real),
+               "alphasteer/infrastructure_errors": mean(row["status"] == "infrastructure_error" for row in real),
+               "alphasteer/tool_calls": mean(row["tool_calls"] for row in real)}
+    if guided or skipped:
+        metrics.update({"guided/all_fail_questions": len(guided) + sum(skipped.values()),
+                        "guided/guided_questions": len(guided),
+                        **{f"guided/skipped_{reason}": count for reason, count in skipped.items()},
+                        "guided/teacher_turns": len(teachers), "guided/teacher_dropped": dropped,
+                        "guided/teacher_value": mean(value for value, _ in teachers), "guided/retry_value": mean(retries),
+                        "guided/lift": mean(lifts), "guided/lift_positive": mean(lift > 0 for lift in lifts),
+                        "guided/teacher_weight": mean(weight for _, weight in teachers),
+                        "guided/teacher_tokens": teacher_tokens,
+                        "guided/groups_with_signal": signal / len(guided) if guided else 0.0})
+    return metrics
 
 
 def setup_worker():
@@ -558,7 +569,10 @@ def setup_worker():
 
     verl looks its trainer up by `trainer.v1.trainer_mode` and treats the name "sync" specially
     (its replay buffer, checkpoint and refill rules), so AlphaSteerTrainer, a PPOTrainerSync,
-    takes over that registry entry instead of registering a new name. Every verl process runs
-    this at start-up; only the task runner, which builds the trainer, uses it.
+    takes over that registry entry instead of registering a new name. The actor worker binds its
+    loss to `engine_workers.ppo_loss` when it builds its model, so pointing that name at
+    alphasteer_ppo_loss adds the teacher term. Every verl process runs this at start-up; only the
+    task runner builds the trainer, and only the actor builds the loss.
     """
     trainer_base.TRAINER_REGISTRY["sync"] = AlphaSteerTrainer
+    engine_workers.ppo_loss = alphasteer_ppo_loss

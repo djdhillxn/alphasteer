@@ -1,5 +1,5 @@
 # Settings shared by the RL runs (rl_rloo.yaml, rl_guided.yaml), merged over verl's ppo_trainer
-# defaults. Not a run config itself: launch one of those two.
+# defaults. Not a run config itself: launch one of those two. The arms (README, RL) are overrides.
 #
 # Two GPUs (2 x RTX PRO 6000, 96 GB each): the Qwen3-32B judge and teacher has one to itself; the
 # 8B policy trains and generates on the other, taking turns (vLLM sleeps during the update, and the
@@ -14,19 +14,16 @@ alphasteer:
   teacher_timeout_seconds: 900          # teacher requests queue behind the judge on the shared server
   guided:                               # teacher-guided groups (src/guided.py); off for plain RLOO
     enable: false
-    student_branches: 4                 # n_s
-    teacher_turns: 2                    # m; 0 is the no-teacher restart control
-    continuations: 2                    # K per teacher turn; n_s + m * K = rollout.n
-    teacher_weight: 1.0                 # lambda on w_j = lambda * max(0, Q_j - V_S); 0 = teacher turn as context only
+    student_branches: 4                 # n_s retries from the restart state
+    teacher_turns: 1                    # m; 0 is the no-teacher restart control
+    continuations: 4                    # K per teacher turn; n_s + m * K = rollout.n
+    teacher_coef: 1.0                   # beta on the teacher-imitation term; 0 = teacher turn as context only
     record_dir: null                    # one JSON per all-fail question and step
-  opd:                                  # dense on-policy distillation (src/guided.py), the KD baseline arm
-    enable: false
-    coef: 1.0                           # beta: advantage += beta * clip(log pi_T - log pi_old) on every student token
-    clip: 5.0                           # bound on |log pi_T - log pi_old|, in nats (starting value, not tuned)
 
 data:
-  train_files: ${oc.env:PWD}/runs/rl-data/deepforge-train3000/train.parquet
+  train_files: ${oc.env:PWD}/runs/rl-data/deepforge-rl/train.parquet
   val_files: ${data.train_files}  # verl initializes this loader even with validation disabled
+  seed: 42                              # one question order for every arm (verl's sampler is unseeded otherwise)
   train_batch_size: 32                  # questions per step; each gets rollout.n trajectories
   max_prompt_length: 2048
   max_response_length: 16384            # generated + tool-observation tokens per trajectory
@@ -50,13 +47,13 @@ actor_rollout_ref:
     ppo_mini_batch_size: 16             # questions per optimizer step: 2 updates per 32-question batch
     use_dynamic_bsz: true
     ppo_max_token_len_per_gpu: 20480
-    loss_agg_mode: token-mean           # every generated token in the batch weighs the same
+    loss_agg_mode: token-mean           # every student token in the batch weighs the same (teacher turns: own term)
     clip_ratio_low: 0.2
     clip_ratio_high: 0.28
     entropy_coeff: 0
     use_kl_loss: false
     optim:
-      lr: 1.0e-6
+      lr: 2.0e-6
       weight_decay: 0.0
   rollout:
     name: vllm
@@ -74,8 +71,7 @@ actor_rollout_ref:
     agent:
       default_agent_loop: alphasteer
       agent_loop_config_path: ${oc.env:PWD}/configs/rl_agent_loops.yaml
-      # Holds each question's rollouts until all are judged; guides all-fail groups and gets the
-      # dense-OPD teacher scores when enabled.
+      # Holds each question's rollouts until all are judged, and guides all-fail groups.
       agent_loop_manager_class: guided.GuidedAgentLoopManager
 
 algorithm:
@@ -93,8 +89,7 @@ reward:
       base_config: configs/deepforge.json
   reward_model:
     # The Qwen3-32B judge, served by verl on its own GPU; each trajectory is judged as it finishes.
-    # Guided groups and dense OPD also send it teacher scoring (prompts up to ~18K tokens), and
-    # guided groups teacher turns.
+    # Guided groups also send it teacher scoring (prompts up to ~18K tokens) and teacher turns.
     enable: true
     enable_resource_pool: true
     n_gpus_per_node: 1
@@ -115,6 +110,7 @@ trainer:
   nnodes: 1
   n_gpus_per_node: 1                    # the actor + rollout GPU; the judge has its own GPU above
   total_epochs: 1
+  total_training_steps: 30              # every arm: 30 steps x 32 questions (README, RL budget)
   save_freq: 10
   max_actor_ckpt_to_keep: 2            # a checkpoint (weights + Adam states) is ~98 GB; resuming uses the newest
   test_freq: -1
@@ -125,5 +121,6 @@ trainer:
 ray_kwargs:
   ray_init:
     runtime_env:
-      # Runs in every verl process: verl's "sync" trainer becomes guided.AlphaSteerTrainer.
+      # Runs in every verl process: verl's "sync" trainer becomes guided.AlphaSteerTrainer, and the
+      # actor's loss gains the teacher-imitation term (guided.alphasteer_ppo_loss).
       worker_process_setup_hook: guided.setup_worker

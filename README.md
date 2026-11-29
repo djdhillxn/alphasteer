@@ -117,8 +117,8 @@ and schedule (`training_lineage.json`), and `eval-report` pairs the matched arms
 agree.
 
 `cpu_offload` keeps the fp32 weights, gradients and Adam states in CPU memory (FSDP2), so the 8B
-trains on one GPU; GPU 1 is free meanwhile for one-GPU work such as the Qwen3-32B agent evaluation
-row. Recovery checkpoints are off (`save_every: 0`): each is ~98 GB, about 11 minutes at the boot
+trains on one GPU. GPU 1 is free meanwhile: the dense control can train there at the same time
+(`CUDA_VISIBLE_DEVICES=1`) if `free -g` leaves room for a second ~131 GB trainer. Recovery checkpoints are off (`save_every: 0`): each is ~98 GB, about 11 minutes at the boot
 disk's baseline throughput, longer than a short run takes to repeat. A preempted run restarts with
 the same seed. For a long run, set `save_every` to the steps per epoch. To resume, add
 `--resume-from <checkpoint_output>/step-N` with the newest step that has `training_state.json`.
@@ -142,36 +142,65 @@ RL runs on verl's own trainer. `src/rl.py` supplies three pieces:
 - the reward: 1 if the Qwen3-32B judge marks the final answer correct, with the same request as
   `grade`.
 
-`src/guided.py` adds teacher-guided groups, the method of this project. When all 8 rollouts of
-a question fail, the teacher scores one of them and the steering rule selects a turn s*. The
-group is then rebuilt from the state before s*: student branches, and teacher turns followed by
-student continuations. Student tokens get leave-one-out advantages within their branch set, and
-a teacher turn's tokens get weight λ·max(0, Q_teacher − V_student). The module docstring has the
-full method.
+`src/guided.py` adds teacher-guided groups, the method of this project. When all 8 rollouts of a
+question fail (all of them judged; a tool-provider or judge failure keeps the group as it is), the
+teacher scores one of them and the steering rule selects a turn s*. The group is rebuilt from the
+state before s*:
+- 4 student branches;
+- 1 teacher turn, followed by 4 student continuations.
+
+Student tokens get leave-one-out advantages within their branch set. The teacher turn gets
+w = max(0, Q_teacher − V_student) and adds β · w · (its mean token NLL) to the loss, averaged over
+the questions of a mini-batch: SFT's loss, applied online. The teacher's tokens stay out of the
+student loss. The module docstring has the full method.
 
 Two run configs share [configs/rl_common.yaml](configs/rl_common.yaml), which sets 8 rollouts per
-question, token-mean loss with truncated importance weights, and the 2-GPU layout:
+question, token-mean loss with truncated importance weights, lr 2e-6, 30 steps of 32 questions in
+one seeded order, and the 2-GPU layout:
 - [configs/rl_rloo.yaml](configs/rl_rloo.yaml): plain RLOO (the baseline);
 - [configs/rl_guided.yaml](configs/rl_guided.yaml): RLOO plus guided groups.
 
 ```bash
-python src/main.py prepare-rl          # configs/rl_data.json -> runs/rl-data/<name>/train.parquet
+python src/main.py prepare-rl          # configs/rl_data.json -> runs/rl-data/deepforge-rl/train.parquet
 PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_rloo
 PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_guided
 ```
 
-Guided variants are overrides of `rl_guided` (give each its own `trainer.experiment_name`):
+The arms, in run order. Each is a config plus overrides, with its own `trainer.experiment_name`:
 
-| Variant | Overrides |
-| --- | --- |
-| Teacher tokens trained (default) | `alphasteer.guided.teacher_weight=1.0` |
-| Teacher turns as context only | `alphasteer.guided.teacher_weight=0` |
-| No-teacher restart control | `alphasteer.guided.teacher_turns=0 alphasteer.guided.student_branches=8` |
+| Arm | Config and overrides | Experiment |
+| --- | --- | --- |
+| Plain RLOO | `rl_rloo` | `deepforge-8b-rloo` |
+| Guided (teacher turns imitated) | `rl_guided` | `deepforge-8b-guided` |
+| Student-only restarts | `rl_guided alphasteer.guided.teacher_turns=0 alphasteer.guided.student_branches=8` | `deepforge-8b-no-teacher` |
+| Teacher turns as context only | `rl_guided alphasteer.guided.teacher_coef=0` | `deepforge-8b-guided-context` |
+| RLOO at the guided arm's rollouts | `rl_rloo trainer.total_training_steps=N` (resumes plain RLOO) | `deepforge-8b-rloo` |
+| DAPO dynamic sampling | `rl_rloo algorithm.filter_groups.enable=true` | `deepforge-8b-dapo` |
 
-Dense on-policy distillation, the KD baseline, is `rl_rloo` with `alphasteer.opd.enable=true`
-(`trainer.experiment_name=deepforge-8b-rloo-opd`). The Qwen3-32B scores every finished rollout,
-and β·clip(log π_teacher − log π_old) joins each student token's advantage (`alphasteer.opd.coef`,
-`clip`); it logs `opd/*` metrics.
+**Matched rollouts.** The guided arm generates extra rollouts on its all-fail questions. After it
+finishes, sum `alphasteer/student_trajectories` over its steps and divide by 256 (one plain step),
+rounding up. That gives N. Rerun the plain RLOO command with `trainer.total_training_steps=N`: verl
+resumes from step 30 and continues in the same question order. Merge step 30 to `hf` first. The
+step-30 checkpoint stays on disk, because verl's retention list belongs to the process that wrote
+it. Then set `rl-rloo-ext` in `configs/eval.json` to step N.
+
+**DAPO.** verl evicts groups whose rewards are all equal and refills the batch with new
+questions, so this arm reads more questions per step. The RL slice (DeepForge 3000–7459, 4,460
+questions) leaves room for that.
+
+**Budget.** Measure the time of plain RLOO's first three steps. If plain RLOO, guided and
+student-only restarts would together take more than 60 hours, every arm uses
+`trainer.total_training_steps=20`.
+
+Metrics, besides verl's:
+- `alphasteer/root_accuracy` is the policy's unassisted accuracy on each step's new questions. It
+  counts its first rollouts, including the guided groups' failures and DAPO's evicted groups, so
+  every arm reports the same quantity.
+- `alphasteer/student_trajectories`, `answered`, `response_cap` (rollouts stopped at verl's
+  16,384-token response cap), `infrastructure_errors` and `tool_calls`.
+- `guided/*`: the all-fail and guided questions, the skips, teacher value Q and retry value V, their
+  signed lift, the teacher weight, and the share of guided groups with any gradient.
+- `actor/teacher_loss`. Each guided group is also saved as one JSON under `runs/<experiment>/guided/`.
 
 Before launching:
 - Launch from the repository root with `PYTHONPATH="$PWD/src"`; the configs resolve repository
@@ -179,16 +208,19 @@ Before launching:
 - Export the tool credentials as for collection; rollouts search and browse live.
 - Two GPUs: the 8B policy trains and generates on one (FSDP2 keeps its training state in CPU
   memory), and the Qwen3-32B judge and teacher has the other.
+- Disk: each recovery checkpoint is ~98 GB, and verl keeps the newest two. Once an arm's final step
+  is merged to `hf`, delete its `global_step_*/actor` directories. Keep plain RLOO's until its
+  extension has run.
 
-Both RL arms initialize from the intervention-only SFT export and record its weight digest in
+Every RL arm initializes from the intervention-only SFT export and records its weight digest in
 `checkpoints/<experiment>/lineage.json`. Training uses DeepForge only. verl's required validation
 loader points at the training file with initial and periodic validation disabled. Every ten steps
-verl saves a recovery checkpoint and retains the newest two. Training rollouts and guided-group
-diagnostics live under `runs/<experiment>/`.
+verl saves a recovery checkpoint. Training rollouts and guided-group records live under
+`runs/<experiment>/`.
 
 `requirements.txt` installs CPU PyTorch and verl on a laptop. That is enough to compose the configs
-and run the agent loop, the guided worker and the reward without a GPU; vLLM and training need
-the GPU machine.
+and run the agent loop, the guided worker, the credit, the loss and the reward without a GPU; vLLM
+and training need the GPU machine.
 
 ## Evaluation
 
@@ -233,8 +265,9 @@ graded attempts/hour and budget separately for API calls. Full BrowseComp may ru
 the development panel.
 
 **Paper run.** Select a checkpoint row in [configs/eval.json](configs/eval.json). SFT uses its
-`final/` export. The two RL paper arms use step 30 under the default training budget. Export
-each chosen actor once, for example:
+`final/` export. Every RL arm uses its final step: 30 under the default budget (20 if the budget
+rule applied), and N for `rl-rloo-ext` (RL, matched rollouts). Export each chosen actor once, for
+example:
 
 ```bash
 step=checkpoints/deepforge-8b-guided/global_step_30
@@ -251,7 +284,7 @@ python src/main.py eval-report
 Use `--set browsecomp`, `--set gaia` or `--set frames` to schedule a single benchmark. After
 preemption or exit code 2, restore the servers and rerun the same evaluation with `--resume`.
 Finished attempts and their grades persist on disk. An interrupted generation restarts with the
-same seed. For the 32B agent row, `serve-teacher` alone serves both roles. For smaller smoke runs supply a separate `--output`.
+same seed. For smaller smoke runs supply a separate `--output`.
 
 **Paper output.** `runs/eval/paper_main.csv` has one row per completed checkpoint and three
 numeric accuracy percentages, ready to import into an ACL table. Avg@4 averages four binary

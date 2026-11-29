@@ -279,8 +279,9 @@ class Endpoint:
         # rendered prompt itself rather than the message dictionary.
         if required_reasoning and required_reasoning.strip() not in self.tokenizer.decode(prompt["tokens"], skip_special_tokens=False):
             raise InfrastructureError("tokenize", "Retained teacher reasoning is missing from the rendered prompt")
-        # `context_budget` caps the agent below its server's limit: the Qwen3-32B agent row runs on
-        # the 36,864-token judge server with the student's 32,768-token budget.
+        # `context_budget` caps the agent below its server's limit: Qwen3-32B as the agent (full
+        # teacher trajectories for SFT) runs on the 36,864-token judge server with the student's
+        # 32,768-token budget.
         room = settings.get("context_budget", settings["max_model_len"]) - prompt["count"]
         if room < 1:
             return {"context_exhausted": True, "prompt_token_count": prompt["count"],

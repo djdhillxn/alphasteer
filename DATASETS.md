@@ -9,7 +9,7 @@ DeepForge supplies training questions. The [evaluation guide](README.md#evaluati
 | **FRAMES** | **824**, one `test` split | None | Full 824-question test set; explicitly identify any smaller pilot | Multi-hop factual QA; reference answers, Wikipedia links, numerical/tabular/temporal/multiple-constraint/post-processing labels. [Official release](https://huggingface.co/datasets/google/frames-benchmark) |
 | **BrowseComp (English)** | **1,266**, public test release | None | Full English test release; some papers use named checkpoint-development subsets | Hard-to-find factual answers requiring persistent browsing. Publisher distributes an obfuscated CSV with problem, answer, topic and canary. This is distinct from BrowseComp-ZH, BrowseComp-Plus and multimodal variants. [Publisher](https://openai.com/index/browsecomp/), [official loader](https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py) |
 | **GAIA 2023** | **466**: **165 validation**, **301 test** in the current leaderboard/release convention | None | Full validation 165; official hidden-answer test 301; or a specified **103-question text-only validation subset** in many search-agent papers | Three difficulty levels; browsing, reasoning, computation and multimodal/file tasks. Validation answers are accessible after the gate; test answers remain hidden. [Dataset card](https://huggingface.co/datasets/gaia-benchmark/GAIA), [official split denominators](https://huggingface.co/spaces/gaia-benchmark/leaderboard/blob/main/app.py), [103-question protocol example](https://arxiv.org/html/2509.06501v1#S4.SS1) |
-| **DeepForge-QA (OffSeeker)** | **66,003** raw QA pairs (`deepforge-qa.jsonl`) | **Yes** (`train`: **35,672** strict-English rows; **8,160** Phase-1 1-hop/2-hop-skewed stratified prefix) | Training pool for multi-hop search/browse agents (e.g., 6k English QA in SSPO; 66k in OffSeeker) | Entity-graph multi-hop QA with reasoning `depth` $\in \{1,2,3,4\}$, `entity`, `original_question`, and `extra_info.transition_path`. [Official release](https://huggingface.co/datasets/OffSeeker/DeepForge), [OffSeeker paper](https://arxiv.org/abs/2601.18467) |
+| **DeepForge-QA (OffSeeker)** | **66,003** raw QA pairs (`deepforge-qa.jsonl`) | **Yes** (`train`: **35,278** strict-English rows, one per seed entity, depths 15/35/35/15) | Training pool for multi-hop search/browse agents (e.g., 6k English QA in SSPO; 66k in OffSeeker) | Entity-graph multi-hop QA with reasoning `depth` $\in \{1,2,3,4\}$, `entity`, `original_question`, and `extra_info.transition_path`. [Official release](https://huggingface.co/datasets/OffSeeker/DeepForge), [OffSeeker paper](https://arxiv.org/abs/2601.18467) |
 
 GAIA's original paper discusses a 166/300 division, whereas the current official
 leaderboard explicitly uses 165/301. Our pins and count checks follow the released
@@ -31,9 +31,22 @@ GAIA record and asset rather than discarding tasks.
 
 ## Training versus evaluation in this project
 
-SFT and RL use DeepForge's strict-English training pool. The planned collection slice is
-0–1,499 and the default RL slice is 3,000–3,999. FRAMES development uses the 50 IDs in the
-October pilot. Report this exposure with the full FRAMES score and its 774-question complement.
+SFT and RL use DeepForge's strict-English training pool, in one fixed order. Each use reads its
+own range of it, and the SFT and RL ranges share no question or seed entity:
+
+| Use | Rows | Depths 1/2/3/4 |
+| --- | --- | --- |
+| Steering rescue map (its own baseline run) | 0–149 | 23/53/52/22 |
+| SFT collection | 0–1,499 | 225/525/525/225 |
+| SFT collection extension, if needed | 1,500–1,999 | 75/175/175/75 |
+| Unused | 2,000–2,999 | 150/350/350/150 |
+| RL file (`configs/rl_data.json`), read in order; each 30-step arm uses rows 3,000–3,959 | 3,000–9,999 | 1,050/2,450/2,450/1,050 |
+
+Every range has the same depth mix. No stage selects questions by depth or difficulty: depth
+labels the length of the synthesis path, not how hard a question is for a given model.
+
+FRAMES development uses the 50 IDs in the October pilot. Report this exposure with the full
+FRAMES score and its 774-question complement.
 
 Because DeepForge, FRAMES and BrowseComp copies are on the web, the search and browse
 tools block Hugging Face, URLs that name a benchmark or DeepForge, and pages carrying
@@ -138,13 +151,15 @@ does not implement a tool-level benchmark-answer filter.
   and DPO files). Of the **66,003** raw rows (`questions-all.jsonl`), **16,882**
   have non-English question/answer text and **13,449** have English question/answer
   text backed by bilingual/non-English entity graphs or scraped web properties.
-  The remaining **35,672** strictly English rows (`1: 3,265`, `2: 14,030`,
-  `3: 14,729`, `4: 3,648`) form `questions.jsonl` (`split="train"`), deterministically
-  shuffled per depth (`seed: 42`) and interleaved using the Phase-1 20-question schedule
-  `[1, 2, 1, 2, 3, 1, 2, 1, 2, 2, 1, 2, 1, 2, 3, 1, 2, 1, 2, 2]` (`40%` Depth-1,
-  `50%` Depth-2, `10%` Depth-3, `0%` Depth-4; `8 : 10 : 2 : 0` per 20-question block)
-  across the first **8,160** questions (`408` full 20-question blocks), with all
-  Depth-4 questions deferred to the tail of the split.
+  Of the remaining **35,672** strictly English rows, the first (by source row) for each
+  seed entity forms `questions.jsonl` (`split="train"`). Seed entities are matched after
+  NFKC normalization and casefolding, ignoring punctuation and spacing. That leaves
+  **35,278** rows (`1: 3,238`, `2: 13,863`, `3: 14,570`, `4: 3,607`) and drops 394
+  later same-seed rows. They are deterministically shuffled per depth (`seed: 42`) and
+  interleaved with the 20-row pattern
+  `[2, 3, 1, 4, 2, 3, 2, 3, 1, 2, 3, 4, 2, 3, 1, 2, 3, 4, 2, 3]` (`3 : 7 : 7 : 3` per
+  20 rows, SSPO's 15 : 35 : 35 : 15 ratio) across the first **21,580** rows (`1,079`
+  blocks). After that, depth 1 is exhausted and the other depths continue the pattern.
 - BrowseComp preparation retains the encrypted CSV plus decoded JSONL with
   stable release-row IDs, every original field, and `topic` (the release's
   `problem_topic`). Its 1.20 MB CSV checksum is

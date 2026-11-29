@@ -36,6 +36,12 @@ python src/main.py inspect --dataset deepforge --index 0 --count 2
 
 Source pins and official split definitions are in [DATASETS.md](DATASETS.md).
 
+The DeepForge pool is one fixed order: 35,278 strict-English questions, one per seed entity,
+shuffled within each depth and interleaved so that every 20 rows hold depths 1–4 as 3/7/7/3
+(15/35/35/15). Each use reads its own range. Collection reads rows 0–1,499 (`--limit 1500`), and
+RL reads rows 3,000–9,999 in order (`configs/rl_data.json`), so the two share no question or seed
+entity. [DATASETS.md](DATASETS.md#training-versus-evaluation-in-this-project) lists every range.
+
 ## Collect: baseline → grade → steer
 
 `configs/deepforge.json` describes every collection role: student, teacher, judge, tools, and
@@ -155,8 +161,8 @@ the questions of a mini-batch: SFT's loss, applied online. The teacher's tokens 
 student loss. The module docstring has the full method.
 
 Two run configs share [configs/rl_common.yaml](configs/rl_common.yaml), which sets 8 rollouts per
-question, token-mean loss with truncated importance weights, lr 2e-6, 30 steps of 32 questions in
-one seeded order, and the 2-GPU layout:
+question, token-mean loss with truncated importance weights, lr 2e-6, 30 steps of 32 questions read
+in file order (the same questions for every arm), and the 2-GPU layout:
 - [configs/rl_rloo.yaml](configs/rl_rloo.yaml): plain RLOO (the baseline);
 - [configs/rl_guided.yaml](configs/rl_guided.yaml): RLOO plus guided groups.
 
@@ -185,8 +191,8 @@ step-30 checkpoint stays on disk, because verl's retention list belongs to the p
 it. Then set `rl-rloo-ext` in `configs/eval.json` to step N.
 
 **DAPO.** verl evicts groups whose rewards are all equal and refills the batch with new
-questions, so this arm reads more questions per step. The RL slice (DeepForge 3000–7459, 4,460
-questions) leaves room for that.
+questions, so this arm reads more questions per step. The RL file (DeepForge rows 3,000–9,999,
+7,000 questions) leaves room for that; the 30-step arms read its first 960.
 
 **Budget.** Measure the time of plain RLOO's first three steps. If plain RLOO, guided and
 student-only restarts would together take more than 60 hours, every arm uses

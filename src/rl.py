@@ -27,7 +27,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from agent import FINAL_STEP, final_answer, new_episode, utc_now
-from data import load_dataset, load_json, read_jsonl, save_json, save_provenance
+from data import load_dataset, load_json, save_json, save_provenance
 from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict, reference_answer
 from tools import TOOL_SCHEMAS, InfrastructureError, WebTools
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
@@ -59,7 +59,13 @@ def rl_row(config, task, index):
 
 
 def prepare_rl_data(config, output=None):
-    """Prepare the DeepForge training slice for verl."""
+    """Prepare the DeepForge training slice for verl.
+
+    The slice is one contiguous range of the prepared pool, an order that is already seeded and
+    depth-stratified, with one question per seed entity. verl reads it in file order, so every
+    arm trains on the same questions, and a range apart from the SFT collection's shares no
+    question or seed entity with it (DATASETS.md).
+    """
     from collections import Counter
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -68,23 +74,17 @@ def prepare_rl_data(config, output=None):
     data = base["data"]
     if data["name"] != "deepforge":
         raise ValueError("RL trains on DeepForge; evaluation benchmarks stay out of training")
-    records, _ = load_dataset(data, ROOT / data["directory"], data.get("split"))
-    excluded = set()
-    if config.get("exclude_sft_data"):
-        turns = ROOT / Path(config["exclude_sft_data"]).expanduser() / "turns.jsonl"
-        excluded = {record["source"]["question_id"] for record in read_jsonl(turns)}
+    records, manifest = load_dataset(data, ROOT / data["directory"], data.get("split"))
     output = ROOT / Path(output or config["output"]).expanduser()
     start, count = config["train"]["offset"], config["train"]["limit"]
     if start < 0 or count < 1 or start + count > len(records):
         raise ValueError("Invalid DeepForge training slice")
-    tasks = [t for t in records[start:start + count] if t["id"] not in excluded]
-    if not tasks:
-        raise ValueError("No RL training questions after exclusions")
+    tasks = records[start:start + count]
     rows = [rl_row(base, task, index) for index, task in enumerate(tasks)]
     output.mkdir(parents=True, exist_ok=False)
     pq.write_table(pa.Table.from_pylist(rows), output / "train.parquet")
-    summary = {"train": {"questions": len(tasks), "excluded_sft_questions": count - len(tasks),
-                         "depth_counts": dict(Counter(str(t.get("depth")) for t in tasks))}}
+    summary = {"train": {"questions": len(tasks), "depth_counts": dict(Counter(str(t.get("depth")) for t in tasks))}}
+    save_json(output / "data_manifest.json", manifest)
     save_json(output / "manifest.json", {"stage": "rl_data", "created_at_utc": utc_now(), "config": config, **summary})
     save_provenance(output, "rl_data")
     return {"output": str(output), **summary}

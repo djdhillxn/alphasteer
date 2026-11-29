@@ -12,6 +12,7 @@ import random
 import re
 import subprocess
 import tempfile
+import unicodedata
 from collections import Counter
 from functools import lru_cache
 from datetime import datetime, timezone
@@ -445,13 +446,20 @@ def read_deepforge(path, settings):
         `answer`, `original_question`, `entity`, `extra_info.transition_path`, or any
         scraped property string in `extra_info.entity_dict`.
 
+    One question per seed entity:
+        Rows whose seed `entity` matches after NFKC normalization and casefolding, ignoring
+        punctuation and spacing ("Korea's Got Talent" = "Korea’s Got Talent"), start from
+        the same graph node. Only the first by source row enters the pool, so no two index
+        ranges of it (SFT collection, RL) share a seed entity, and neither stage needs an
+        exclusion list.
+
     Depth stratification:
-        Within each depth bucket (1..4), strict-English questions are deterministically
-        shuffled using `stratification_seed` and interleaved using `depth_schedule`
-        (by default the Phase-1 40% / 50% / 10% / 0% 1-hop/2-hop-heavy schedule
-        `[1, 2, 1, 2, 3, 1, 2, 1, 2, 2, 1, 2, 1, 2, 3, 1, 2, 1, 2, 2]`, or the SSPO
-        1.5 : 3.5 : 3.5 : 1.5 schedule) so that any contiguous `offset`/`limit` slice
-        (e.g. 100, 500, or 3,000 questions) has a consistent multi-hop difficulty mix.
+        Within each depth bucket (1..4), questions are deterministically shuffled using
+        `stratification_seed` and interleaved using the 20-row `depth_schedule` (SSPO's
+        15 : 35 : 35 : 15 ratio), so that any contiguous `offset`/`limit` slice has the
+        same depth mix. Depth labels the synthesis path, not how hard a question is for a
+        given model. The interleaved prefix ends when the scarcest depth runs out
+        (`stratified_prefix_rows`); the remaining rows continue the pattern without it.
 
     Compact task payload:
         The raw `extra_info.entity_dict` (~7 KB of scraped entity descriptions per row)
@@ -519,8 +527,15 @@ def read_deepforge(path, settings):
                 strict_en_records.append({**base_record, "source_split": "train"})
     if len(all_records) != settings["raw_expected_rows"]:
         raise ValueError(f"Expected {settings['raw_expected_rows']} raw DeepForge rows, found {len(all_records)}")
-    train_records, stats = stratify_deepforge_records(strict_en_records, settings)
-    return train_records, all_records, {"language_counts": dict(language_counts), **stats}
+    seeds, pool = set(), []
+    for record in strict_en_records:
+        seed = " ".join(re.sub(r"[^\w\s]", " ", unicodedata.normalize("NFKC", record["entity"]).casefold()).split())
+        if seed not in seeds:
+            seeds.add(seed)
+            pool.append(record)
+    train_records, stats = stratify_deepforge_records(pool, settings)
+    return train_records, all_records, {"language_counts": dict(language_counts),
+                                        "seed_entity_duplicates": len(strict_en_records) - len(pool), **stats}
 
 
 def download_deepforge(settings, directory):
@@ -566,6 +581,7 @@ def download_deepforge(settings, directory):
             "answers_available": True,
             "stratified_prefix_rows": stats["stratified_prefix_rows"],
             "depth_counts": stats["depth_counts"],
+            "seed_entity_duplicates": stats["seed_entity_duplicates"],
         },
         "all": {
             "records_file": prepared_all.name,
@@ -593,6 +609,7 @@ def download_deepforge(settings, directory):
         "depth_schedule": list(settings["depth_schedule"]),
         "stratified_prefix_rows": stats["stratified_prefix_rows"],
         "depth_counts": stats["depth_counts"],
+        "seed_entity_duplicates": stats["seed_entity_duplicates"],
         "language_counts": stats["language_counts"],
         "splits": splits,
         "official_training_split": True,

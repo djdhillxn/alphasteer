@@ -23,7 +23,7 @@ alphasteer:
 data:
   train_files: ${oc.env:PWD}/runs/rl-data/deepforge-rl/train.parquet
   val_files: ${data.train_files}  # verl initializes this loader even with validation disabled
-  seed: 42                              # one question order for every arm (verl's sampler is unseeded otherwise)
+  shuffle: false                        # file order for every arm: the pool is already a seeded, depth-stratified order
   train_batch_size: 32                  # questions per step; each gets rollout.n trajectories
   max_prompt_length: 2048
   max_response_length: 16384            # generated + tool-observation tokens per trajectory

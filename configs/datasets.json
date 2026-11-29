@@ -60,15 +60,15 @@
       "source_sha256": "cadd4dba6de03c745c67e7fe482180a1c809b36de596df87f299a9fcfb3d8882",
       "split": "train",
       "raw_expected_rows": 66003,
-      "expected_rows": 35672,
-      "stratified_prefix_rows": 8160,
+      "expected_rows": 35278,
+      "stratified_prefix_rows": 21580,
       "stratification_seed": 42,
-      "depth_schedule": [1, 2, 1, 2, 3, 1, 2, 1, 2, 2, 1, 2, 1, 2, 3, 1, 2, 1, 2, 2],
+      "depth_schedule": [2, 3, 1, 4, 2, 3, 2, 3, 1, 2, 3, 4, 2, 3, 1, 2, 3, 4, 2, 3],
       "depth_counts": {
-        "1": 3265,
-        "2": 14030,
-        "3": 14729,
-        "4": 3648
+        "1": 3238,
+        "2": 13863,
+        "3": 14570,
+        "4": 3607
       }
     }
   }

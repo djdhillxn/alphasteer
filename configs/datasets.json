@@ -8,7 +8,18 @@
       "filename": "test.tsv",
       "split": "test",
       "expected_rows": 824,
-      "directory": "data/frames"
+      "directory": "data/frames",
+      "subsets": {
+        "dev50": {"split": "test", "ids": [
+          "frames:0", "frames:1", "frames:2", "frames:3", "frames:4", "frames:5", "frames:6", "frames:7",
+          "frames:8", "frames:9", "frames:10", "frames:11", "frames:12", "frames:13", "frames:14", "frames:15",
+          "frames:16", "frames:17", "frames:18", "frames:19", "frames:20", "frames:21", "frames:22", "frames:23",
+          "frames:24", "frames:25", "frames:26", "frames:27", "frames:28", "frames:29", "frames:30", "frames:31",
+          "frames:32", "frames:33", "frames:34", "frames:35", "frames:36", "frames:37", "frames:38", "frames:39",
+          "frames:40", "frames:41", "frames:42", "frames:43", "frames:44", "frames:45", "frames:46", "frames:47",
+          "frames:48", "frames:49"
+        ]}
+      }
     },
     "browsecomp": {
       "name": "browsecomp",
@@ -17,14 +28,7 @@
       "expected_rows": 1266,
       "url": "https://openaipublic.blob.core.windows.net/simple-evals/browse_comp_test_set.csv",
       "source_sha256": "7b24471cd5b3eb2a46830a14802b5c029ea62f488ff75a0f88af7923d1454abf",
-      "decoder_reference": "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py",
-      "subsets": {
-        "sample200": {
-          "sample": 200,
-          "stratify": "topic",
-          "seed": 769
-        }
-      }
+      "decoder_reference": "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py"
     },
     "gaia": {
       "name": "gaia",
@@ -42,7 +46,8 @@
           "split": "validation",
           "url": "https://raw.githubusercontent.com/RUC-NLPIR/WebThinker/991ff7775231823b2059e2409e2d9ff70c144932/data/GAIA/dev.json",
           "sha256": "f3b0d1ace4ae6c53ee204c4e18c034a744ac070611c316b10af6e95967b77b09",
-          "count": 103
+          "count": 103,
+          "levels": {"1": 39, "2": 52, "3": 12}
         }
       }
     },

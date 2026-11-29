@@ -6,8 +6,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from agent import UNFINISHED, Endpoint, attempt_key, episode_seed, latest_episode, model_api_key, utc_now, validate_config
-from data import load_json, save_bytes, save_json, save_provenance
+from agent import UNFINISHED, Endpoint, attempt_key, episode_seed, latest_episode, retry_files, model_api_key, utc_now, validate_config
+from data import json_sha256, load_json, save_bytes, save_json, save_provenance
 from tools import InfrastructureError, request_with_retries
 
 
@@ -24,6 +24,11 @@ JUDGE_SCHEMA = {
     "required": ["extracted_answer", "reason", "correct"],
 }
 JUDGE_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "answer_grade", "strict": True, "schema": JUDGE_SCHEMA}}
+
+
+def scorer_identity(config):
+    return json_sha256([config["grading"]["policy"], config["grading"]["system_prompt"], JUDGE_SCHEMA,
+                        "final-content-v1", sorted(MODEL_FAILURES)])
 
 
 def reference_answers(task):
@@ -151,10 +156,11 @@ def baseline_entries(baseline):
     """The latest retry of every planned attempt in a baseline run."""
     baseline = Path(baseline)
     run = load_json(baseline / "run.json")
+    files = retry_files(baseline / "episodes", "-r")
     entries = []
     for question_id in run["question_ids"]:
         for attempt in range(run["attempts"]):
-            path, episode = latest_episode(baseline, question_id, attempt)
+            path, episode = latest_episode(baseline, question_id, attempt, files)
             entries.append({"question_id": question_id, "attempt": attempt,
                             "retry": episode["retry"] if episode else None,
                             "status": episode["status"] if episode else "pending",
@@ -162,12 +168,12 @@ def baseline_entries(baseline):
     return entries
 
 
-def latest_grade(directory, entry):
+def latest_grade(directory, entry, files=None):
     """The newest grade of this exact baseline retry (a re-run attempt needs a new grade)."""
-    paths = list((Path(directory) / "records").glob(attempt_key(entry["question_id"], entry["attempt"]) + "-g*.json.gz"))
-    if not paths:
+    files = retry_files(Path(directory) / "records", "-g") if files is None else files
+    path = files.get(attempt_key(entry["question_id"], entry["attempt"]))
+    if path is None:
         return None, None
-    path = max(paths, key=lambda p: int(p.name.rsplit("-g", 1)[1].split(".")[0]))
     record = load_json(path)
     return (path, record) if record["episode"] == entry else (None, None)
 
@@ -179,6 +185,7 @@ def grading_summary(directory):
     source = (directory / run["source_run"]).resolve()
     statuses, rows, failed = Counter(), [], []
     correct = eligible = graded = format_valid = 0
+    files = retry_files(directory / "records", "-g")
     for entry in baseline_entries(source):
         row = {"question_id": entry["question_id"], "attempt": entry["attempt"], "retry": entry["retry"],
                "episode_file": (Path(run["source_run"]) / entry["file"]).as_posix() if entry["file"] else None}
@@ -186,7 +193,7 @@ def grading_summary(directory):
             row.update(status="excluded", reason=entry["status"], correct=None)
         else:
             eligible += 1
-            path, record = latest_grade(directory, entry)
+            path, record = latest_grade(directory, entry, files)
             row.update(status=record["status"] if record else "pending", correct=None)
             if record and record["status"] == "graded":
                 graded += 1
@@ -221,32 +228,33 @@ def grade_run(config, source, directory, resume):
 
     validate_config(config)
     source, directory = Path(source).resolve(), Path(directory).resolve()
-    if not resume:
-        directory.mkdir(parents=True, exist_ok=False)
-        (directory / "records").mkdir()
-        save_json(directory / "config.json", config)
-        save_json(directory / "run.json", {"stage": "grading", "created_at_utc": utc_now(),
-                                           "source_run": os.path.relpath(source, directory)})
-    elif not (directory / "run.json").is_file():
-        raise ValueError("Resume requires an existing grading run")
+    directory.mkdir(parents=True, exist_ok=resume)
     with FileLock(str(directory / ".grading.lock"), timeout=0):
+        if not (directory / "run.json").is_file():
+            (directory / "records").mkdir(exist_ok=True)
+            save_json(directory / "config.json", config)
+            save_json(directory / "run.json", {"stage": "grading", "created_at_utc": utc_now(),
+                                               "source_run": os.path.relpath(source, directory)})
+        files = retry_files(directory / "records", "-g")
         jobs = [entry for entry in baseline_entries(source)
-                if entry["status"] not in UNFINISHED and (latest_grade(directory, entry)[1] or {}).get("status") != "graded"]
+                if entry["status"] not in UNFINISHED and (latest_grade(directory, entry, files)[1] or {}).get("status") != "graded"]
         judge = Judge(config) if any(entry["status"] == "answered" for entry in jobs) else None
-        save_provenance(directory, "grading", {"judge_server": judge.identity if judge else None})
+        save_provenance(directory, "grading", {"judge_server": judge.identity if judge else None,
+                                               "scorer_sha256": scorer_identity(config)})
 
         def grade_entry(entry):
             result = grade(config, judge, load_json(source / entry["file"]))
-            previous = list((directory / "records").glob(attempt_key(entry["question_id"], entry["attempt"]) + "-g*.json.gz"))
+            previous = files.get(attempt_key(entry["question_id"], entry["attempt"]))
+            number = 1 + int(previous.name[:-8].rsplit("-g", 1)[1]) if previous else 0
             result.update(episode=entry, created_at_utc=utc_now())
-            save_json(directory / "records" / f"{attempt_key(entry['question_id'], entry['attempt'])}-g{len(previous)}.json.gz", result)
-            return entry, result
+            save_json(directory / "records" / f"{attempt_key(entry['question_id'], entry['attempt'])}-g{number}.json.gz", result)
+            return entry, result["status"]
 
         try:
             with ThreadPoolExecutor(max_workers=config["grading"]["workers"]) as pool:
                 for future in as_completed([pool.submit(grade_entry, entry) for entry in jobs]):
-                    entry, result = future.result()
-                    print(f"{entry['question_id']} attempt {entry['attempt']}: {result['status']}", flush=True)
+                    entry, status = future.result()
+                    print(f"{entry['question_id']} attempt {entry['attempt']}: {status}", flush=True)
         finally:
             if judge is not None:
                 judge.close()

@@ -4,10 +4,6 @@
     "offset": 3000,
     "limit": 1000
   },
-  "val": {
-    "offset": 7960,
-    "limit": 200
-  },
   "exclude_sft_data": null,
-  "output": "runs/rl-data/deepforge-train3000-val7960"
+  "output": "runs/rl-data/deepforge-train3000"
 }

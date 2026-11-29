@@ -4,7 +4,7 @@ verl runs the RL itself: its V1 trainer (`python -m verl.trainer.main_ppo`), con
 `configs/rl_rloo.yaml` and `configs/rl_guided.yaml`. This module supplies the project-specific
 pieces verl loads; `guided.py` adds the teacher-guided groups and dense OPD on top of them.
 
-  prepare_rl_data       DeepForge questions -> train/val parquet files in verl's dataset format.
+  prepare_rl_data       DeepForge questions -> a training parquet file in verl's dataset format.
   AlphaSteerAgentLoop   The search agent as a verl agent loop. It has the same system prompt,
                         tools, budgets and final-step rule as baseline collection
                         (`agent.rollout`), but it works on token IDs. The trained tokens are
@@ -60,11 +60,8 @@ def rl_row(config, task, index):
 
 
 def prepare_rl_data(config, output=None):
-    """Write train.parquet and val.parquet: one slice of the DeepForge training split each.
-
-    The two slices must not overlap, and questions in the SFT buffer (`exclude_sft_data`) are left
-    out of both. Evaluation benchmarks never enter RL data.
-    """
+    """Prepare the DeepForge training slice for verl."""
+    from collections import Counter
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -78,26 +75,17 @@ def prepare_rl_data(config, output=None):
         turns = ROOT / Path(config["exclude_sft_data"]).expanduser() / "turns.jsonl"
         excluded = {record["source"]["question_id"] for record in read_jsonl(turns)}
     output = ROOT / Path(output or config["output"]).expanduser()
-    splits, seen = {}, set()
-    for split in ("train", "val"):
-        start, count = config[split]["offset"], config[split]["limit"]
-        if start < 0 or count < 1 or start + count > len(records):
-            raise ValueError(f"The {split} slice must lie inside the {len(records)} DeepForge questions")
-        tasks = [task for task in records[start:start + count] if task["id"] not in excluded]
-        if seen & {task["id"] for task in tasks}:
-            raise ValueError("The train and val slices overlap")
-        seen |= {task["id"] for task in tasks}
-        splits[split] = tasks
+    start, count = config["train"]["offset"], config["train"]["limit"]
+    if start < 0 or count < 1 or start + count > len(records):
+        raise ValueError("Invalid DeepForge training slice")
+    tasks = [t for t in records[start:start + count] if t["id"] not in excluded]
+    if not tasks:
+        raise ValueError("No RL training questions after exclusions")
+    rows = [rl_row(base, task, index) for index, task in enumerate(tasks)]
     output.mkdir(parents=True, exist_ok=False)
-    summary = {}
-    for split, tasks in splits.items():
-        rows = [rl_row(base, task, index) for index, task in enumerate(tasks)]
-        pq.write_table(pa.Table.from_pylist(rows), output / f"{split}.parquet")
-        depths = {}
-        for task in tasks:
-            depths[str(task.get("depth"))] = depths.get(str(task.get("depth")), 0) + 1
-        summary[split] = {"questions": len(tasks), "depth_counts": dict(sorted(depths.items())),
-                          "excluded_sft_questions": config[split]["limit"] - len(tasks)}
+    pq.write_table(pa.Table.from_pylist(rows), output / "train.parquet")
+    summary = {"train": {"questions": len(tasks), "excluded_sft_questions": count - len(tasks),
+                         "depth_counts": dict(Counter(str(t.get("depth")) for t in tasks))}}
     save_json(output / "manifest.json", {"stage": "rl_data", "created_at_utc": utc_now(), "config": config, **summary})
     save_provenance(output, "rl_data")
     return {"output": str(output), **summary}

@@ -1,9 +1,6 @@
 # Datasets and evaluation protocols
 
-Releases verified against official sources and primary papers on **23 October 2026**;
-the evaluation sets were added on **23 November 2026**. DeepForge is the training pool.
-FRAMES, GAIA (text-only 103), BrowseComp (a 200-question sample) and a held-out DeepForge
-slice are the evaluation sets (`configs/eval.json`, see "Evaluation sets" below).
+DeepForge supplies training questions. The [evaluation guide](README.md#evaluation) specifies the paper populations, metrics and commands.
 
 ## Official releases and the meaning of a benchmark score
 
@@ -12,7 +9,7 @@ slice are the evaluation sets (`configs/eval.json`, see "Evaluation sets" below)
 | **FRAMES** | **824**, one `test` split | None | Full 824-question test set; explicitly identify any smaller pilot | Multi-hop factual QA; reference answers, Wikipedia links, numerical/tabular/temporal/multiple-constraint/post-processing labels. [Official release](https://huggingface.co/datasets/google/frames-benchmark) |
 | **BrowseComp (English)** | **1,266**, public test release | None | Full English test release; some papers use named checkpoint-development subsets | Hard-to-find factual answers requiring persistent browsing. Publisher distributes an obfuscated CSV with problem, answer, topic and canary. This is distinct from BrowseComp-ZH, BrowseComp-Plus and multimodal variants. [Publisher](https://openai.com/index/browsecomp/), [official loader](https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py) |
 | **GAIA 2023** | **466**: **165 validation**, **301 test** in the current leaderboard/release convention | None | Full validation 165; official hidden-answer test 301; or a specified **103-question text-only validation subset** in many search-agent papers | Three difficulty levels; browsing, reasoning, computation and multimodal/file tasks. Validation answers are accessible after the gate; test answers remain hidden. [Dataset card](https://huggingface.co/datasets/gaia-benchmark/GAIA), [official split denominators](https://huggingface.co/spaces/gaia-benchmark/leaderboard/blob/main/app.py), [103-question protocol example](https://arxiv.org/html/2509.06501v1#S4.SS1) |
-| **DeepForge-QA (OffSeeker)** | **66,003** raw QA pairs (`deepforge-qa.jsonl`) | **Yes** (`train`: **35,672** strict-English rows; **8,160** Phase-1 1-hop/2-hop-skewed stratified prefix) | Training pool for multi-hop search/browse agents (e.g., 6k English QA in SSPO; 66k in OffSeeker) | Entity-graph multi-hop QA with reasoning `depth` $\in \{1,2,3,4\}$, `entity`, `original_question`, and `extra_info.transition_path`. Disjoint from FRAMES, BrowseComp, and GAIA. [Official release](https://huggingface.co/datasets/OffSeeker/DeepForge), [OffSeeker paper](https://arxiv.org/abs/2601.18467) |
+| **DeepForge-QA (OffSeeker)** | **66,003** raw QA pairs (`deepforge-qa.jsonl`) | **Yes** (`train`: **35,672** strict-English rows; **8,160** Phase-1 1-hop/2-hop-skewed stratified prefix) | Training pool for multi-hop search/browse agents (e.g., 6k English QA in SSPO; 66k in OffSeeker) | Entity-graph multi-hop QA with reasoning `depth` $\in \{1,2,3,4\}$, `entity`, `original_question`, and `extra_info.transition_path`. [Official release](https://huggingface.co/datasets/OffSeeker/DeepForge), [OffSeeker paper](https://arxiv.org/abs/2601.18467) |
 
 GAIA's original paper discusses a 166/300 division, whereas the current official
 leaderboard explicitly uses 165/301. Our pins and count checks follow the released
@@ -34,35 +31,15 @@ GAIA record and asset rather than discarding tasks.
 
 ## Training versus evaluation in this project
 
-The proposed “take each dataset's training split” step cannot be applied directly
-to these three releases: none supplies the ordinary supervised train split being
-assumed. Downloading reference answers does not turn a test split into a training
-split.
-
-This project therefore trains on DeepForge alone and keeps FRAMES, BrowseComp and
-GAIA for evaluation. The October FRAMES pilots were collection and selector
-experiments; their interventions never enter an SFT buffer, because a checkpoint
-trained on benchmark questions measures adaptation to exposed records, not held-out
-generalization.
-
-DeepForge itself is partitioned by contiguous slices of the stratified training
-split (`stratified_index`). The slices are disjoint, which was checked by question ID:
-
-| Rows | Use |
-| --- | --- |
-| 0–1,499 | SFT collection (baseline → grade → steer), planned |
-| 3,000–3,999 | RL training questions (`configs/rl_data.json`) |
-| 7,460–7,959 | evaluation held-out set (DF-HO, `configs/eval.json`) |
-| 7,960–8,159 | RL validation (DF-val), used for every training decision |
-
-All of them lie inside the 8,160-row prefix, so each has the 40/50/10% depth-1/2/3 mix.
+SFT and RL use DeepForge's strict-English training pool. The planned collection slice is
+0–1,499 and the default RL slice is 3,000–3,999. FRAMES development uses the 50 IDs in the
+October pilot. Report this exposure with the full FRAMES score and its 774-question complement.
 
 Because DeepForge, FRAMES and BrowseComp copies are on the web, the search and browse
 tools block Hugging Face, URLs that name a benchmark or DeepForge, and pages carrying
 BrowseComp's canary (`tools.blocked` in `configs/deepforge.json`). This applies to
 collection, RL and evaluation alike. Each tool result records how many sources it withheld.
-Mirrors the list does not name can still get through, so evaluation traces still need the
-leakage audit planned in EVAL_PLAN §4.1 (parthenon).
+The evaluation audit scans visible evidence for copies and records flagged attempts.
 
 Relevant examples of how other work separates the roles:
 
@@ -150,8 +127,7 @@ does not implement a tool-level benchmark-answer filter.
   `OffSeeker/DeepForge` commit `b8f29ea655f1e3e82cc3adcfc6eaa872e087ed6c`
   (`deepforge-qa.jsonl` SHA256
   `cadd4dba6de03c745c67e7fe482180a1c809b36de596df87f299a9fcfb3d8882`). It also defines
-  the two evaluation subsets: GAIA `text103` (the list's URL at its commit, SHA256 and
-  count) and BrowseComp `sample200` (size, stratification field and seed).
+  GAIA `text103` (URL, SHA256, size and level counts) and the FRAMES development IDs.
 - Every dataset has the same manifest format: source-file checksums plus the checksum
   and count of the normalized `questions*.jsonl`, verified on every load. A changed pin
   or DeepForge stratification asks for a fresh `download`.
@@ -172,11 +148,7 @@ does not implement a tool-level benchmark-answer filter.
 - BrowseComp preparation retains the encrypted CSV plus decoded JSONL with
   stable release-row IDs, every original field, and `topic` (the release's
   `problem_topic`). Its 1.20 MB CSV checksum is
-  `7b24471cd5b3eb2a46830a14802b5c029ea62f488ff75a0f88af7923d1454abf`. `sample200`
-  gives each of the 10 topics its proportional share of 200 (largest remainders get
-  the rounding) and draws them with one seeded generator. The result is: TV shows &
-  movies 33, Other 31, Science & technology 27, Art 20, History 20, Sports 20, Music
-  18, Geography 11, Video games 11, Politics 9.
+  `7b24471cd5b3eb2a46830a14802b5c029ea62f488ff75a0f88af7923d1454abf`.
 - GAIA preparation retains both full splits, raw Parquet, the dataset card and
   attachments. It needs `HF_TOKEN` after accepting the official access gate.
   Test-answer placeholders become `answer: null` with
@@ -191,44 +163,3 @@ does not implement a tool-level benchmark-answer filter.
   judge needs the reference.
 - Raw assets and normalized records stay under ignored `data/`; GAIA's
   non-crawlable/private distribution condition still applies.
-
-## Evaluation sets
-
-`configs/eval.json` defines the sets and the rows; the README gives the commands.
-Every row uses the collection agent unchanged:
-- 32,768-token context, at most 40 tool calls, thinking on;
-- T 0.6, top-p 0.95, top-k 20;
-- the same seed per (question, attempt, turn);
-- the Qwen3-32B judge with the training-reward prompt.
-
-| Set | Questions | Attempts | Why |
-| --- | --- | --- | --- |
-| FRAMES | all 824 | 2 | The full test set, as published |
-| GAIA `text103` | 103 | 4 | The literature's subset. It is small, so attempts matter. |
-| BrowseComp `sample200` | 200 of 1,266 | 2 | Near the floor at 32K context, and each episode is long. Fixed subsets are common for ablations and checkpoints. |
-| DeepForge held-out | rows 7,460–7,959 | 4 (8 for the SFT start) | In-distribution; it defines the hard subset |
-
-**Metrics.**
-- Avg@k is the headline. Pass@k and the unbiased pass@j are also reported.
-- 95% CIs come from 10,000 bootstrap resamples of questions.
-- Each row gets a paired Δ against its reference row.
-- Unfinished or ungraded attempts count as wrong and are listed.
-
-**Hard subset.** The DeepForge hard subset is the questions the SFT start fails in its
-first four attempts. That row is scored there on attempts 4–7, so the selection does not
-lower its own score. The published results above use 128K–256K context and 100–600 turns,
-so they are context, not comparisons.
-
-### Verification boundary
-
-- All 1,266 BrowseComp decoded questions and answers matched the publisher's decoder
-  (October). `sample200` is deterministic and has the counts above.
-- FRAMES was re-prepared locally in the shared format: 824 rows.
-- **The real gated GAIA release was not downloaded locally.** The download and the
-  `text103` checks ran on a synthetic release built around WebThinker's real list:
-  - the list gave 103 tasks at levels 39/52/12 with no attachments;
-  - a listed task with an attachment was rejected, and so were a listed task missing
-    from the split and the wrong split.
-- The DeepForge slices in the table above are disjoint by question ID.
-- The evaluation harness was checked against fake vLLM servers; no real model has been
-  evaluated with it yet.

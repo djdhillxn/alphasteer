@@ -111,10 +111,12 @@ def display_turn(turn):
     choice = turn["response"]["choices"][0]
     prompt = turn["response"].get("prompt_text") or ""
     header = prompt.rfind("<|im_start|>assistant\n")
-    return {"turn": turn["turn"], "actor": turn.get("actor", "student"), "raw_text": turn.get("raw_assistant_text") or "",
+    message = choice["message"]
+    text = turn.get("raw_assistant_text") or "\n".join(filter(None, (message.get("reasoning"), message.get("content"))))
+    return {"turn": turn["turn"], "actor": turn.get("actor", "student"), "raw_text": text,
             "generation_prefix": prompt[header:] if header >= 0 else "", "tool_calls": choice["message"].get("tool_calls") or [],
             "finish_reason": choice.get("finish_reason"), "seconds": turn.get("seconds"),
-            "model": turn["response"].get("model"), "tokens": len(choice.get("token_ids") or [])}
+            "model": turn["response"].get("model"), "tokens": turn["response"].get("usage", {}).get("completion_tokens", len(choice.get("token_ids") or []))}
 
 
 def transcript_turns(turns, messages):

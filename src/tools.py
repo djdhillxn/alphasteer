@@ -92,6 +92,14 @@ def request_with_retries(service, operation, retries):
             time.sleep(min(2 ** index, 8))
 
 
+def blocked_source(rules, url, text=""):
+    """Match a visible URL or text against the configured benchmark-source filters."""
+    host = (urlparse(url).hostname or "").rstrip(".")
+    return (any(host == domain or host.endswith("." + domain) for domain in rules["domains"])
+            or any(part in url.casefold() for part in rules["url_substrings"])
+            or any(part in text for part in rules["page_strings"]))
+
+
 class WebTools:
     def __init__(self, settings, directory):
         import httpx
@@ -131,22 +139,8 @@ class WebTools:
                 entry = {"key": key, "kind": kind, "request": request,
                          "created_at_utc": datetime.now(timezone.utc).isoformat(), "result": result}
                 save_json(path, entry)
-        reference = {"file": f"tool_cache/{path.name}", "sha256": file_sha256(path), "cache_hit": hit}
+        reference = {"kind": kind, "file": f"tool_cache/{path.name}", "sha256": file_sha256(path), "cache_hit": hit}
         return entry["result"], reference
-
-    def is_blocked(self, url, text=""):
-        """Whether a source copies benchmark or training data (config `tools.blocked`).
-
-        Blocked: a listed domain or one of its subdomains, a URL containing a listed substring (in
-        any case), or text containing a listed page string. Results are filtered after the cache
-        lookup and a blocked URL is never fetched, so the cache holds unfiltered results only and
-        editing the list never invalidates it.
-        """
-        rules = self.settings["blocked"]
-        host = (urlparse(url).hostname or "").rstrip(".")
-        return (any(host == domain or host.endswith("." + domain) for domain in rules["domains"])
-                or any(part in url.casefold() for part in rules["url_substrings"])
-                or any(part in text for part in rules["page_strings"]))
 
     def search(self, queries):
         results, references, blocked = [], [], 0
@@ -175,14 +169,14 @@ class WebTools:
             except InfrastructureError as error:
                 error.details.update(search_queries_attempted=index + 1, completed_cache=references)
                 raise
-            hits = [hit for hit in result["hits"] if not self.is_blocked(hit["url"], f"{hit['title']}\n{hit['snippet']}")]
+            hits = [hit for hit in result["hits"] if not blocked_source(self.settings["blocked"], hit["url"], f"{hit['title']}\n{hit['snippet']}")]
             blocked += len(result["hits"]) - len(hits)
             results.append({"query": query, "results": hits})
             references.append(reference)
         return {"observation": results, "cache": references, "search_queries": len(queries), "blocked": blocked}
 
     def browse(self, url, query):
-        if self.is_blocked(url):
+        if blocked_source(self.settings["blocked"], url):
             return {"observation": {"error": "blocked_source", "url": url}, "cache": [], "blocked": 1}
         request = {"endpoint": self.settings["jina_url"], "url": url}
 
@@ -202,7 +196,7 @@ class WebTools:
                 return {"observation": {"error": "page_unavailable", "url": url}, "cache": [],
                         "provider_attempts": error.details, "blocked": 0}
             raise
-        if self.is_blocked(url, page["text"]):
+        if blocked_source(self.settings["blocked"], url, page["text"]):
             return {"observation": {"error": "blocked_source", "url": url}, "cache": [page_reference], "blocked": 1}
         if not page["text"].strip():
             return {"observation": {"error": "empty_page", "url": url}, "cache": [page_reference], "blocked": 0}

@@ -20,7 +20,7 @@
   "lr_scheduler_type": "cosine",
   "max_sequence_tokens": 32768,
   "optimizer_offload": true,
-  "save_every": 0,
-  "max_checkpoints": 1,
+  "save_every": 5,
+  "max_checkpoints": 2,
   "keep_resume_checkpoints": false
 }

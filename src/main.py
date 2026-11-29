@@ -12,7 +12,7 @@ from data import dataset_settings, download_dataset, load_dataset, load_json
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = ("download", "inspect", "serve", "serve-teacher", "check-tools", "baseline", "grade", "steer",
-           "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report")
+           "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report", "eval-audit")
 
 
 def load_config(path, experiment=None, seed=None):
@@ -32,6 +32,7 @@ def main():
     parser.add_argument("--show-config", action="store_true", help="Print the resolved settings and stop")
     parser.add_argument("--experiment", help="Override the experiment name")
     parser.add_argument("--seed", type=int, help="Override the experiment seed")
+    parser.add_argument("--set", help="One evaluation set, including frames-dev for development")
     parser.add_argument("--model", help="Row of configs/eval.json: the model `evaluate` runs and `serve` starts")
     parser.add_argument("--run", type=Path, help="Input run: baseline (for grade), grading (for steer), or any run (summary)")
     parser.add_argument("--output", type=Path, help="New output directory for baseline, grade, steer, or check-tools; "
@@ -68,14 +69,20 @@ def main():
             from training import prepare_sft_data
 
             return show(prepare_sft_data(load_config(args.config or ROOT / "configs/sft.json", args.experiment, args.seed), output))
-        if args.action in ("evaluate", "eval-report") or (args.action == "serve" and args.model):
-            from evaluation import eval_report, evaluation_plan, row_config, run_eval
+        if args.action in ("evaluate", "eval-report", "eval-audit") or (args.action == "serve" and args.model):
+            from evaluation import eval_report, evaluation_plan, row_config, run_eval, select_sets
 
             evaluation = load_config(args.config or ROOT / "configs/eval.json")
+            if args.action in ("eval-report", "eval-audit") and args.set and args.set not in evaluation["development"]:
+                raise ValueError("Report or audit the entire paper suite, or use --set frames-dev")
+            select_sets(evaluation, args.set)
             if output is not None:
                 evaluation["output"] = str(output)
             if args.model is not None and args.model not in evaluation["models"]:
                 raise ValueError(f"--model must be one of: {', '.join(evaluation['models'])}")
+            if args.action == "eval-audit":
+                from audit import audit_runs
+                return show(audit_runs(evaluation))
             if args.action == "eval-report":
                 return show(eval_report(evaluation))
             if args.model is None:
@@ -87,6 +94,8 @@ def main():
             if args.offset is not None:
                 raise ValueError("evaluate takes each set's offset from configs/eval.json")
             overrides = {name: getattr(args, name) for name in ("limit", "attempts", "workers") if getattr(args, name) is not None}
+            if (args.limit or args.attempts) and output is None and not args.dry_run:
+                raise ValueError("Use --output runs/eval-pilot for custom limits or attempts")
             if args.dry_run:
                 return show(evaluation_plan(evaluation, args.model, overrides))
             status = run_eval(evaluation, args.model, args.resume, overrides)

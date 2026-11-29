@@ -25,8 +25,8 @@ alphasteer:
     clip: 5.0                           # bound on |log pi_T - log pi_old|, in nats (starting value, not tuned)
 
 data:
-  train_files: ${oc.env:PWD}/runs/rl-data/deepforge-train3000-val7960/train.parquet
-  val_files: ${oc.env:PWD}/runs/rl-data/deepforge-train3000-val7960/val.parquet
+  train_files: ${oc.env:PWD}/runs/rl-data/deepforge-train3000/train.parquet
+  val_files: ${data.train_files}  # verl initializes this loader even with validation disabled
   train_batch_size: 32                  # questions per step; each gets rollout.n trajectories
   max_prompt_length: 2048
   max_response_length: 16384            # generated + tool-observation tokens per trajectory
@@ -37,8 +37,7 @@ data:
 
 actor_rollout_ref:
   model:
-    # Qwen3-8B at the pinned revision (the snapshot vLLM downloaded); override with an SFT export.
-    path: ${oc.env:HOME}/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+    path: ${oc.env:PWD}/checkpoints/deepforge-8b-sft/final
     enable_gradient_checkpointing: true
     # FlashAttention-2 does not support the RTX PRO 6000 (sm_120): PyTorch SDPA, no sequence packing.
     use_remove_padding: false
@@ -78,12 +77,6 @@ actor_rollout_ref:
       # Holds each question's rollouts until all are judged; guides all-fail groups and gets the
       # dense-OPD teacher scores when enabled.
       agent_loop_manager_class: guided.GuidedAgentLoopManager
-    val_kwargs:                         # validation samples like collection (Qwen3 thinking settings)
-      temperature: 0.6
-      top_p: 0.95
-      top_k: 20
-      n: 1
-      do_sample: true
 
 algorithm:
   adv_estimator: rloo                   # A_i = r_i - mean of the other rewards in its group
@@ -124,11 +117,10 @@ trainer:
   total_epochs: 1
   save_freq: 10
   max_actor_ckpt_to_keep: 2            # a checkpoint (weights + Adam states) is ~98 GB; resuming uses the newest
-  test_freq: 10
-  val_before_train: true
+  test_freq: -1
+  val_before_train: false
   default_local_dir: ${oc.env:PWD}/checkpoints/${trainer.experiment_name}
   rollout_data_dir: ${oc.env:PWD}/runs/${trainer.experiment_name}/rollouts
-  validation_data_dir: ${oc.env:PWD}/runs/${trainer.experiment_name}/validation
 
 ray_kwargs:
   ray_init:

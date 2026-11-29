@@ -21,8 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from data import load_dataset, load_json, save_bytes, save_json, save_provenance
-from tools import InfrastructureError, REQUIRED_ENV, TOOL_SCHEMAS, WebTools, request_with_retries, tool_environment
+from data import json_sha256, weights_identity, load_dataset, load_json, save_bytes, save_json, save_provenance
+from tools import InfrastructureError, REQUIRED_ENV, READER_PROMPT, TOOL_SCHEMAS, WebTools, request_with_retries, tool_environment
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,6 +109,10 @@ def validate_config(config):
 
 def model_api_key(config, role):
     """API key for a role's server. A teacher/judge pair sharing one server shares one key."""
+    if (role == "student" and config.get("teacher")
+            and config["inference"]["base_url"] == config["teacher"]["base_url"]
+            and config["models"]["student"] == config["teacher"]["model"]):
+        role = "teacher"
     key = os.environ.get(role.upper() + "_API_KEY")
     if role in ("teacher", "judge") and "teacher" in config and "judge" in config:
         other = os.environ.get("JUDGE_API_KEY" if role == "teacher" else "TEACHER_API_KEY")
@@ -240,10 +244,10 @@ class Endpoint:
         self.http.close()
 
     def chat(self, messages, seed, max_tokens, final_turn=False, required_reasoning=None):
-        """Generate one assistant turn, keeping exact prompt/generated token IDs and raw log-probs.
+        """Generate one assistant turn within the same budget in both trace modes.
 
-        With `inference.top_logprobs: k` the student's top-k log-probabilities at every generated
-        position are kept as compact arrays (needed by the top-k divergence estimator).
+        Collection keeps exact token IDs and log probabilities for steering. Compact evaluation
+        uses the server's prompt and completion counts.
         """
         settings = self.settings
         template = {"enable_thinking": settings["enable_thinking"]}
@@ -268,10 +272,21 @@ class Endpoint:
                    "seed": seed, "logprobs": True, "top_logprobs": top, "stream": False}
         extras = {"top_k": settings["top_k"], "return_token_ids": True, "return_prompt_text": True,
                   "chat_template_kwargs": template, "return_tokens_as_token_ids": bool(top)}
+        compact = settings.get("compact_trace", False)
+        if compact:
+            options.pop("top_logprobs")
+            options["logprobs"] = False
+            extras = {"top_k": settings["top_k"], "chat_template_kwargs": template}
         response, attempts = request_with_retries("generate", lambda: self.client.chat.completions.create(
             messages=messages, **options, extra_body=extras), self.retries)
         raw = response.model_dump(mode="json")
         choice = raw["choices"][0]
+        if compact:
+            usage = raw.get("usage") or {}
+            if usage.get("prompt_tokens") != prompt["count"] or type(usage.get("completion_tokens")) is not int:
+                raise InfrastructureError("generate", "Missing or inconsistent token usage")
+            return {"response": {"choices": [{"message": choice["message"], "finish_reason": choice["finish_reason"]}],
+                                 "model": raw["model"], "usage": usage}}
         ids, content = choice.get("token_ids"), (choice.get("logprobs") or {}).get("content")
         if not ids or not content or len(ids) != len(content) or raw.get("prompt_token_ids") != prompt["tokens"]:
             raise InfrastructureError("generate", "Server did not return aligned prompt/generated token IDs and log-probabilities")
@@ -293,6 +308,8 @@ class Student(Endpoint):
         models = config["models"]
         # vLLM reports what it loaded as the model's root: the checkpoint directory or the base model.
         super().__init__(config["inference"], checkpoint_path(models) or models["student"], model_api_key(config, "student"))
+        if config["inference"].get("compact_trace"):
+            return
         try:
             snapshot_download(repo_id=models["student"], revision=models["student_revision"],
                               allow_patterns=TOKENIZER_FILES, local_dir=Path(directory) / "tokenizer")
@@ -381,7 +398,8 @@ def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None,
                     "seconds": time.monotonic() - call_started, "created_at_utc": utc_now(), **result, "tool_results": []}
             record["turns"].append(step)
             record["messages"].append(message)
-            record["generated_tokens"] += len(choice["token_ids"])
+            record["generated_tokens"] += (len(choice["token_ids"]) if "token_ids" in choice
+                                           else result["response"]["usage"]["completion_tokens"])
             if save:
                 save(record)
             if choice["finish_reason"] == "length":
@@ -429,14 +447,32 @@ def new_episode(config, task, attempt, retry=0):
 def run_episode(config, task, attempt, retry, directory, student, web, stop):
     path = Path(directory) / "episodes" / f"{attempt_key(task['id'], attempt)}-r{retry}.json.gz"
     record = new_episode(config, task, attempt, retry)
-    return rollout(config, record, student, web, stop, task["id"], save=lambda r: save_json(path, r))
+    compact = config["inference"].get("compact_trace", False)
+    rollout(config, record, student, web, stop, task["id"], save=None if compact else lambda r: save_json(path, r))
+    if compact:
+        save_json(path, record)
+    return {key: record[key] for key in ("question_id", "attempt", "status")}
 
 
 # ---------------------------------------------------------------------------
 # Baseline collection
 # ---------------------------------------------------------------------------
 
-def latest_episode(directory, question_id, attempt):
+def retry_files(directory, suffix):
+    """Index the largest retry number for each attempt in one directory traversal."""
+    latest = {}
+    for path in Path(directory).glob("*.json.gz"):
+        key, number = path.name[:-8].rsplit(suffix, 1)
+        number = int(number)
+        if key not in latest or number > latest[key][0]:
+            latest[key] = (number, path)
+    return {key: value[1] for key, value in latest.items()}
+
+
+def latest_episode(directory, question_id, attempt, files=None):
+    if files is not None:
+        path = files.get(attempt_key(question_id, attempt))
+        return (path, load_json(path)) if path else (None, None)
     paths = list((Path(directory) / "episodes").glob(attempt_key(question_id, attempt) + "-r*.json.gz"))
     if not paths:
         return None, None
@@ -478,19 +514,29 @@ def episode_row(question_id, attempt, record):
         return {"question_id": question_id, "attempt": attempt, "retry": None, "status": "pending"}
     results = [result for turn in record["turns"] for result in turn["tool_results"]]
     last = record["turns"][-1]["response"] if record["turns"] else None
-    return {"question_id": question_id, "attempt": attempt, "retry": record["retry"], "status": record["status"],
+    usage = last.get("usage") if last else None
+    context = (usage["prompt_tokens"] + usage["completion_tokens"] if usage else
+               len(last["prompt_token_ids"]) + len(last["choices"][0]["token_ids"]) if last else 0)
+    refs = [ref for result in results for ref in result.get("cache", [])]
+    return {"cache_hits": sum(ref["cache_hit"] for ref in refs), "cache_requests": len(refs),
+            "reader_cache_misses": sum(r.get("kind") == "reader" and not r["cache_hit"] for r in refs),
+            "search_cache_misses": sum(r.get("kind") == "search" and not r["cache_hit"] for r in refs),
+            "reader_chunks": sum(r.get("reader_chunks", 0) for r in results),
+            "provider_error": (record.get("error") or {}).get("service"), "seconds": record.get("seconds"),
+            "question_id": question_id, "attempt": attempt, "retry": record["retry"], "status": record["status"],
             "turns": len(record["turns"]), "tool_calls": record["tool_calls"], "search_queries": record["search_queries"],
             "browses": sum(result["name"] == "browse" for result in results),
             "blocked": sum(result["blocked"] for result in results),
             "generated_tokens": record["generated_tokens"],
-            "context_tokens": len(last["prompt_token_ids"]) + len(last["choices"][0]["token_ids"]) if last else 0}
+            "context_tokens": context}
 
 
 def summarize(directory):
     """Write index.jsonl (one row per planned attempt) and summary.json for a baseline run."""
     directory = Path(directory)
     run = load_json(directory / "run.json")
-    rows = [episode_row(question_id, attempt, latest_episode(directory, question_id, attempt)[1])
+    files = retry_files(directory / "episodes", "-r")
+    rows = [episode_row(question_id, attempt, latest_episode(directory, question_id, attempt, files)[1])
             for question_id in run["question_ids"] for attempt in range(run["attempts"])]
     statuses = Counter(row["status"] for row in rows)
     started = [row for row in rows if row["retry"] is not None]
@@ -512,18 +558,16 @@ def run_baseline(config, directory, resume, tool_cache=None):
 
     validate_config(config)
     directory = Path(directory)
-    if not resume:
-        tasks, manifest = selected_records(config)
-        directory.mkdir(parents=True, exist_ok=False)
-        (directory / "episodes").mkdir()
-        save_json(directory / "config.json", config)
-        save_json(directory / "data_manifest.json", manifest)
-        save_bytes(directory / "inputs.jsonl", "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in tasks).encode())
-        save_json(directory / "run.json", {"stage": "baseline", "created_at_utc": utc_now(),
-                                           "question_ids": [t["id"] for t in tasks], "attempts": config["baseline"]["attempts"]})
-    elif not (directory / "run.json").is_file():
-        raise ValueError("Resume requires an existing baseline run")
+    directory.mkdir(parents=True, exist_ok=resume)
     with FileLock(str(directory / ".run.lock"), timeout=0):
+        if not (directory / "run.json").is_file():
+            tasks, manifest = selected_records(config)
+            (directory / "episodes").mkdir(exist_ok=True)
+            save_json(directory / "config.json", config)
+            save_json(directory / "data_manifest.json", manifest)
+            save_bytes(directory / "inputs.jsonl", "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in tasks).encode())
+            save_json(directory / "run.json", {"stage": "baseline", "created_at_utc": utc_now(),
+                                               "question_ids": [t["id"] for t in tasks], "attempts": config["baseline"]["attempts"]})
         run = load_json(directory / "run.json")
         tasks = [json.loads(line) for line in (directory / "inputs.jsonl").read_text(encoding="utf-8").splitlines()]
         student, web, stop = None, None, threading.Event()
@@ -531,12 +575,21 @@ def run_baseline(config, directory, resume, tool_cache=None):
             student = Student(config, directory)
             cache = Path(tool_cache or directory / "tool_cache").resolve()
             web = WebTools(config["tools"], cache)
+            identity = {"harness_sha256": json_sha256([FINAL_STEP, TOOL_SCHEMAS, READER_PROMPT,
+                                                        "question-attempt-turn-seed-v1", VLLM_VERSION])}
+            if "evaluation" in config and checkpoint_path(config["models"]):
+                weights = Path(checkpoint_path(config["models"]))
+                identity["weights_sha256"] = weights_identity(weights)
+                path = (weights.parents[1] / "lineage.json" if config["evaluation"].get("parent")
+                        else weights / "training_lineage.json")
+                identity["lineage"] = load_json(path) if path.is_file() else None
             save_provenance(directory, "baseline", {"student_server": student.identity, "reader": web.identity,
-                                                    "tool_cache": str(cache)})
+                                                    "tool_cache": str(cache), **identity})
+            files = retry_files(directory / "episodes", "-r")
             jobs = []
             for task in tasks:
                 for attempt in range(run["attempts"]):
-                    _, previous = latest_episode(directory, task["id"], attempt)
+                    _, previous = latest_episode(directory, task["id"], attempt, files)
                     if previous is None or previous["status"] in UNFINISHED:
                         jobs.append((task, attempt, 0 if previous is None else previous["retry"] + 1))
             with ThreadPoolExecutor(max_workers=config["baseline"]["workers"]) as pool:
@@ -563,6 +616,8 @@ def show_trajectory(directory, question_id, attempt=0, chatml=False, turn=-1):
         raise ValueError("No saved trajectory for that question and attempt")
     if chatml:
         step = record["turns"][turn]
+        if "prompt_text" not in step["response"]:
+            raise ValueError("Exact ChatML is available for full collection traces only")
         print(step["response"]["prompt_text"] + step["raw_assistant_text"], end="")
     else:
         print(json.dumps({key: value for key, value in record.items() if key != "turns"}, indent=2, ensure_ascii=False))

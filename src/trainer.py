@@ -98,7 +98,7 @@ def verl_loss(model_output, data, dp_group=None):
 WEIGHT_FILES = ("*.safetensors", "*.bin", "*.pt", "*.pth", "*.index.json")
 
 
-def export_final_model(module, local_model, path):
+def export_final_model(module, local_model, path, lineage):
     """Write the trained weights once as a loadable bf16 Hugging Face model.
 
     Training keeps fp32 master weights (verl's default model_dtype), and
@@ -124,6 +124,7 @@ def export_final_model(module, local_model, path):
         for key in list(state):
             state[key] = state[key].to(torch.bfloat16)
         save_torch_state_dict(state, partial, max_shard_size="5GB")
+        save_json(partial / "training_lineage.json", lineage)
         partial.rename(path)
     del state
     torch.distributed.barrier()
@@ -233,7 +234,11 @@ def run_training(config, resume_from=None):
                                            max_ckpt_to_keep=config.get("max_checkpoints", 1))
                     save_json(path / "training_state.json", state)
         final = output / "final"
-        export_final_model(worker.engine.module, local_model, final)
+        lineage = {"parent": manifest["student"], "optimizer_steps": state["global_step"],
+                   "examples": len(records), "supervised_tokens": sum(len(r["response_token_ids"]) for r in records),
+                   "turns_sha256": manifest["turns_sha256"], "source_kinds": sorted(manifest.get("per_kind", {})),
+                   "rescued_branches": manifest.get("rescued_branches"), "branches_sha256": manifest.get("branches_sha256")}
+        export_final_model(worker.engine.module, local_model, final, lineage)
         save_json(output / "training_state.json", state)
         print(json.dumps({"final_model": str(final)}), flush=True)
         if not config.get("keep_resume_checkpoints", False):

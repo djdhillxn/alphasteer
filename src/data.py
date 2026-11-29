@@ -13,6 +13,7 @@ import re
 import subprocess
 import tempfile
 from collections import Counter
+from functools import lru_cache
 from datetime import datetime, timezone
 from importlib.metadata import distributions
 from pathlib import Path
@@ -63,6 +64,24 @@ def json_sha256(content):
 def file_sha256(path):
     with Path(path).open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+@lru_cache(maxsize=128)
+def _shard_sha256(path, inode, size, modified_ns):
+    # A single evaluation process visits the same weight shards for each benchmark.
+    return file_sha256(path)
+
+
+def weights_identity(directory):
+    """Content identity of a local Hugging Face checkpoint, independent of its mount path."""
+    files = sorted(Path(directory).glob("*.safetensors"))
+    if not files:
+        raise ValueError(f"No exported safetensors weights in {directory}")
+    shards = {}
+    for path in files:
+        stat = path.stat()
+        shards[path.name] = _shard_sha256(path, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return json_sha256(shards)
 
 
 def git_state():
@@ -347,25 +366,9 @@ def gaia_subset(records, path, subset):
     chosen = [record for record in records if record["source_id"] in listed]
     if len(listed) != subset["count"] or len(chosen) != subset["count"] or any(record["attachment"] for record in chosen):
         raise ValueError(f"{Path(path).name} must list {subset['count']} attachment-free GAIA {subset['split']} tasks")
+    if dict(Counter(str(r["level"]) for r in chosen)) != subset["levels"]:
+        raise ValueError("Unexpected GAIA text103 level counts")
     return chosen
-
-
-def stratified_sample(records, size, key, seed):
-    """A fixed random sample of `size` records with every value of `key` represented in proportion.
-
-    Each value gets the floor of its proportional quota; the remaining places go to the largest
-    remainders. Records are drawn per value with one seeded generator and returned in source order.
-    """
-    groups = {}
-    for record in records:
-        groups.setdefault(record[key], []).append(record)
-    quotas = {value: size * len(group) / len(records) for value, group in groups.items()}
-    counts = {value: int(quota) for value, quota in quotas.items()}
-    for value in sorted(quotas, key=lambda value: (counts[value] - quotas[value], value))[:size - sum(counts.values())]:
-        counts[value] += 1
-    rng = random.Random(seed)
-    chosen = {record["id"] for value in sorted(groups) for record in rng.sample(groups[value], counts[value])}
-    return [record for record in records if record["id"] in chosen]
 
 
 NON_ENGLISH_SCRIPT_RE = re.compile(
@@ -615,8 +618,7 @@ def download_dataset(settings, directory):
 def load_dataset(settings, directory, split=None, subset=None):
     """Verify local source and normalized checksums before returning a named split (or subset of it).
 
-    A subset is defined in the dataset registry: a published task list (GAIA `text103`) or a fixed
-    stratified sample (BrowseComp `sample200`).
+    A subset is defined in the dataset registry: a published GAIA task list or the fixed FRAMES development IDs.
     """
     # Merge canonical registry pins so experiment configs do not need to duplicate every split constant.
     settings = {**dataset_settings(settings["name"]), **settings}
@@ -678,8 +680,11 @@ def load_dataset(settings, directory, split=None, subset=None):
         schedule = settings["depth_schedule"]
         if any(records[index].get("depth") != schedule[index % len(schedule)] for index in range(settings["stratified_prefix_rows"])):
             raise ValueError("Prepared DeepForge train split violates the configured depth schedule")
-    if spec and "sample" in spec:
-        records = stratified_sample(records, spec["sample"], spec["stratify"], spec["seed"])
+    if spec and "ids" in spec:
+        by_id = {r["id"]: r for r in records}
+        records = [by_id[q] for q in spec["ids"]]
+        if len(set(spec["ids"])) != len(records):
+            raise ValueError("Duplicate development IDs")
     elif spec:
         records = gaia_subset(records, directory / f"{subset}.json", spec)
     return records, manifest

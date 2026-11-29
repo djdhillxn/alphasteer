@@ -49,6 +49,7 @@ verl use that trainer.
 
 import asyncio
 import logging
+import os
 import random
 import time
 from pathlib import Path
@@ -60,7 +61,7 @@ import transfer_queue as tq
 import verl.trainer.ppo.v1.trainer_base as trainer_base
 from tensordict import TensorDict
 
-from data import load_json, save_json
+from data import load_json, save_json, weights_identity
 from rl import ROOT, AlphaSteerAgentLoop, restart_state
 from selection import sampled_scores, select_turn, turn_divergence
 from teacher import logprob_tables
@@ -451,6 +452,15 @@ class AlphaSteerTrainer(PPOTrainerSync):
 
     def _setup(self):
         self.settings = check_settings(self.config)
+        parent = Path(self.config.actor_rollout_ref.model.path).resolve()
+        directory = Path(self.config.trainer.default_local_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        lineage = {"parent_checkpoint": os.path.relpath(parent, ROOT),
+                   "parent_sha256": weights_identity(parent)}
+        path = directory / "lineage.json"
+        if path.exists() and load_json(path) != lineage:
+            raise ValueError("RL output already belongs to a different parent checkpoint")
+        save_json(path, lineage)
         super()._setup()
         # Guided groups and dense OPD send teacher requests to the judge's server through verl's
         # reward router. The workers are created after this, from this same config object.

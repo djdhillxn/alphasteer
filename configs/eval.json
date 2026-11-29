@@ -5,62 +5,93 @@
   "workers": 32,
   "bootstrap": {"resamples": 10000, "confidence": 0.95, "seed": 769},
   "sets": {
-    "frames": {"dataset": "frames", "limit": 824, "attempts": 2},
+    "browsecomp": {"dataset": "browsecomp", "limit": 1266, "attempts": 4},
     "gaia": {"dataset": "gaia", "subset": "text103", "limit": 103, "attempts": 4},
-    "browsecomp": {"dataset": "browsecomp", "subset": "sample200", "limit": 200, "attempts": 2},
-    "deepforge": {"dataset": "deepforge", "offset": 7460, "limit": 500, "attempts": 4}
+    "frames": {"dataset": "frames", "limit": 824, "attempts": 4}
   },
-  "hard": {"set": "deepforge", "model": "sft"},
   "models": {
     "qwen3-8b": {"label": "Qwen3-8B, untrained"},
     "qwen3-32b": {
-      "label": "Qwen3-32B as agent (teacher)", "versus": "qwen3-8b", "workers": 12,
+      "label": "Qwen3-32B as agent (teacher)",
+      "versus": "qwen3-8b",
+      "workers": 12,
       "config": {
         "models": {"student": "Qwen/Qwen3-32B", "student_revision": "9216db5781bf21249d130ec9da846c4624c16137"},
-        "inference": {"base_url": "http://127.0.0.1:8002/v1", "served_model": "qwen3-32b", "max_model_len": 36864,
-                      "context_budget": 32768, "gpu_memory_utilization": 0.92, "max_num_seqs": 16,
-                      "max_num_batched_tokens": 8192, "cuda_visible_devices": "1"}
+        "inference": {
+          "base_url": "http://127.0.0.1:8002/v1",
+          "served_model": "qwen3-32b",
+          "max_model_len": 36864,
+          "context_budget": 32768,
+          "gpu_memory_utilization": 0.92,
+          "max_num_seqs": 16,
+          "max_num_batched_tokens": 8192,
+          "cuda_visible_devices": "1"
+        }
       }
     },
     "sft": {
-      "label": "SFT: validated turns", "versus": "qwen3-8b", "attempts": {"deepforge": 8},
+      "label": "Intervention-only SFT",
+      "versus": ["sft-dense", "qwen3-8b"],
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft/final"}}
     },
     "sft-rft": {
-      "label": "SFT: own correct rollouts (RFT)", "versus": "qwen3-8b",
+      "label": "SFT: own correct rollouts (RFT)",
+      "versus": "qwen3-8b",
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-rft/final"}}
     },
     "sft-teacher-trajectories": {
-      "label": "SFT: full teacher trajectories", "versus": "qwen3-8b",
+      "label": "SFT: full teacher trajectories",
+      "versus": "qwen3-8b",
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-teacher-trajectories/final"}}
     },
     "sft-validated-rft": {
-      "label": "SFT: validated turns + RFT", "versus": "qwen3-8b",
+      "label": "SFT: validated turns + RFT",
+      "versus": "qwen3-8b",
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-validated-rft/final"}}
     },
     "sft-no-gate": {
-      "label": "SFT: no validation gate (matched size)", "versus": "qwen3-8b",
+      "label": "SFT: no validation gate (matched size)",
+      "versus": "qwen3-8b",
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-no-gate/final"}}
     },
     "rl-rloo": {
-      "label": "RL: plain RLOO", "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-rloo/global_step_N/hf"}}
+      "label": "Intervention-only SFT + RLOO",
+      "versus": "sft",
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-rloo/global_step_30/hf"}},
+      "parent": "sft"
     },
     "rl-guided": {
-      "label": "RL: guided, λ = 1", "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided/global_step_N/hf"}}
+      "label": "Intervention-only SFT + guided RL",
+      "versus": ["sft", "rl-rloo"],
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided/global_step_30/hf"}},
+      "parent": "sft"
     },
     "rl-no-teacher": {
-      "label": "RL: no-teacher restarts", "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-no-teacher/global_step_N/hf"}}
+      "label": "RL: no-teacher restarts",
+      "versus": "sft",
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-no-teacher/global_step_30/hf"}},
+      "parent": "sft"
     },
     "rl-guided-lambda0": {
-      "label": "RL: guided, λ = 0", "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided-lambda0/global_step_N/hf"}}
+      "label": "RL: guided, λ = 0",
+      "versus": "sft",
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided-lambda0/global_step_30/hf"}},
+      "parent": "sft"
     },
     "rl-opd": {
-      "label": "RL: RLOO + dense OPD", "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-rloo-opd/global_step_N/hf"}}
+      "label": "RL: RLOO + dense OPD",
+      "versus": "sft",
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-rloo-opd/global_step_30/hf"}},
+      "parent": "sft"
+    },
+    "sft-dense": {
+      "label": "Dense SFT on rescued trajectories",
+      "versus": "qwen3-8b",
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-dense/final"}}
     }
-  }
+  },
+  "development": {"frames-dev": {"dataset": "frames", "subset": "dev50", "limit": 50, "attempts": 1}},
+  "dev_output": "runs/eval-dev",
+  "paper_rows": ["qwen3-8b", "sft-dense", "sft", "rl-rloo", "rl-guided", "qwen3-32b"],
+  "audit": {"sample": 50, "agreement_sample": 10, "seed": 769}
 }

@@ -196,7 +196,7 @@ def main():
             summary = run_steering(config, grades, output, args.resume)
             show(summary)
             if not summary["steering_complete"]:
-                parser.exit(2, f"Pending phases remain {summary['statuses']}; switch servers (serve ↔ serve-teacher) "
+                parser.exit(2, f"Pending phases remain {summary['statuses']}; restore the servers (serve, serve-teacher) "
                                "and rerun with --resume.\n")
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         parser.exit(1, f"Error: {error}\n")

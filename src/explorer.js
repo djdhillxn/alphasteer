@@ -143,7 +143,7 @@ function renderTrajectories() {
   const context = d.initial_prompt ? rawDisclosure("Initial request · system prompt, tool definitions, question", d.initial_prompt) : "";
   if (s == null) return `${context}<section>${d.original_turns.map(t => turnCard(t)).join("")}${gradeSummary(d.grade, d.baseline?.status)}</section>`;
   const c = d.continuations[state.continuation], v = d.validation;
-  const verdict = v ? `<div class="intervention-summary row">${badge(v.accepted ? "Intervention accepted" : "Intervention rejected", v.accepted ? "pass" : "fail")}<span><strong>${v.correct}/${v.total}</strong> continuations correct${v.teacher_answered ? " · the teacher answered directly" : ""}${v.reason ? ` · ${escapeHTML(v.reason)}` : ""}</span></div>` : "";
+  const verdict = v ? `<div class="intervention-summary row">${badge(v.accepted ? "Intervention accepted" : "Intervention rejected", v.accepted ? "pass" : "fail")}<span><strong>${v.correct}/${v.total}</strong> continuations correct${v.reason ? ` · ${escapeHTML(v.reason)}` : ""}</span></div>` : "";
   return `${verdict}${context}
     <section id="shared-prefix"><h3>Shared history · ${s} assistant turn${s === 1 ? "" : "s"}</h3>${d.original_turns.filter(t => t.turn < s).map(t => turnCard(t, "", "Shared history")).join("")}</section>
     <div class="fork-label">The branches split at assistant turn ${s + 1}</div>
@@ -157,7 +157,8 @@ function renderTrajectories() {
         ${c ? `${c.turns.map(t => turnCard(t, "", "Student continues")).join("")}${gradeSummary(c.grade, c.status, `Continuation ${c.index + 1}`)}` : ""}</section></div>`;
 }
 function chartSVG(sel) {
-  const series = {d_think: sel.turns.map(t => t.d_think), d_action: sel.turns.map(t => t.d_action), d: sel.d, delta: sel.delta, sigma: sel.sigma};
+  const turns = sel.turns[sel.estimator];
+  const series = {d_think: turns.map(t => t.d_think), d_action: turns.map(t => t.d_action), d: sel.d, delta: sel.delta, sigma: sel.sigma};
   const count = sel.d.length, width = 850, height = 240, left = 52, right = 20, top = 16, bottom = 40;
   const values = Object.values(series).flat().filter(v => Number.isFinite(v));
   const low = Math.min(0, ...values), high = Math.max(1e-3, ...values), range = (high - low) * 1.1;
@@ -188,28 +189,28 @@ function runSummary() {
 function renderSelection() {
   const sel = state.data.selection;
   if (!sel) return '<p class="empty">No steering selection is recorded for this attempt.</p>';
-  const rows = sel.d.map((d, i) => { const t = sel.turns[i]; return `<tr class="${i === sel.selected_turn ? "chosen" : ""} ${i === state.turn ? "inspected" : ""}" data-turn="${i}">
-    <td>Turn ${i + 1}${i === sel.selected_turn ? " · selected" : ""}</td><td>${sel.candidates.includes(i) ? "yes" : "no"}</td><td>${t.think_tokens}</td><td>${t.action_tokens}</td>
+  const rows = sel.d.map((d, i) => { const t = sel.turns[sel.estimator][i]; return `<tr class="${i === sel.selected_turn ? "chosen" : ""} ${i === state.turn ? "inspected" : ""}" data-turn="${i}">
+    <td>Turn ${i + 1}${i === sel.selected_turn ? " · selected" : ""}</td><td>${sel.candidates.includes(i) ? "yes" : "no"}</td><td>${t.think_contested}/${t.think_tokens}</td><td>${t.action_contested}/${t.action_tokens}</td>
     <td>${num(t.d_think)}</td><td>${num(t.d_action)}</td><td>${num(d)}</td><td>${num(sel.delta[i])}</td><td>${num(sel.w[i])}</td><td>${num(sel.sigma[i])}</td></tr>`; }).join("");
-  return `<p class="small muted">Estimator <strong>${escapeHTML(sel.estimator)}</strong> · method <strong>${escapeHTML(sel.method)}</strong> · action weight η = ${sel.action_weight} · trim ${sel.trim} · floor b = ${num(sel.floor)}. d = (1−η)·reasoning + η·action; δ = max(0, d − previous d); w = prefix trust; σ = w·δ.</p>
+  return `<p class="small muted">Estimator <strong>${escapeHTML(sel.estimator)}</strong> · method <strong>${escapeHTML(sel.method)}</strong> · action weight η = ${sel.action_weight} · floor b = ${num(sel.floor)}. Segment means are over contested tokens (either model below 0.99 on the generated token); d = (1−η)·reasoning + η·action; δ = max(0, d − previous d); w = prefix trust; σ = w·δ.</p>
     ${runSummary()}${chartSVG(sel)}
-    <div class="scroll-table"><table id="metrics-table"><thead><tr><th>Turn</th><th>Eligible</th><th>Reasoning tokens</th><th>Action tokens</th><th>d reasoning</th><th>d action</th><th>d</th><th>δ</th><th>w</th><th>σ</th></tr></thead><tbody>${rows}</tbody></table></div>
-    <h3 style="margin-top:18px">Tokens of turn ${state.turn + 1}</h3><p class="small muted">Red: the teacher finds the student's token less likely than the student did; blue: more likely. Gray: &lt;think&gt; tags, not scored.</p>
+    <div class="scroll-table"><table id="metrics-table"><thead><tr><th>Turn</th><th>Eligible</th><th>Reasoning tokens (contested/all)</th><th>Action tokens (contested/all)</th><th>d reasoning</th><th>d action</th><th>d</th><th>δ</th><th>w</th><th>σ</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <h3 style="margin-top:18px">Tokens of turn ${state.turn + 1}</h3><p class="small muted">Red: the teacher finds the student's token less likely than the student did; blue: more likely. Uncolored: uncontested, not in the turn's mean. Gray: control tokens (think tags, end of turn), not scored.</p>
     <div id="token-info" class="token-info">Hover a token.</div><div id="tokens" class="token-text">Loading…</div>`;
 }
 async function loadTokens() {
   const turn = state.turn, data = await getJSON(`/api/tokens?${params({turn})}`).catch(error => ({error}));
   if (turn !== state.turn || !$("#tokens")) return;
   if (data.error) { $("#tokens").textContent = data.error.message; return; }
-  const scale = Math.max(1e-6, ...data.tokens.map(t => Math.abs(t.score ?? 0)));
+  const scale = Math.max(1e-6, ...data.tokens.filter(t => t.contested).map(t => Math.abs(t.score ?? 0)));
   $("#tokens").innerHTML = data.tokens.map((t, i) => {
-    const s = t.score ?? 0, alpha = t.segment === "tag" ? 0 : Math.min(1, Math.abs(s) / scale) * .85;
-    const color = t.segment === "tag" ? "#e3e7ea" : s >= 0 ? `rgba(196,81,92,${alpha})` : `rgba(70,124,176,${alpha})`;
+    const s = t.score ?? 0, alpha = t.contested ? Math.min(1, Math.abs(s) / scale) * .85 : 0;
+    const color = t.segment === "control" ? "#e3e7ea" : s >= 0 ? `rgba(196,81,92,${alpha})` : `rgba(70,124,176,${alpha})`;
     return `<span data-token="${i}" style="background:${color}">${escapeHTML(t.text)}</span>`;
   }).join("");
   $("#tokens").onmouseover = event => {
     const t = data.tokens[event.target.dataset?.token];
-    if (t) $("#token-info").innerHTML = `<strong>${escapeHTML(JSON.stringify(t.text))}</strong> · id ${t.id} · ${t.segment} · student log p ${num(t.student_logprob)} · teacher log p ${num(t.teacher_logprob)} · ${escapeHTML(data.estimator)} score ${num(t.score)}`;
+    if (t) $("#token-info").innerHTML = `<strong>${escapeHTML(JSON.stringify(t.text))}</strong> · id ${t.id} · ${t.segment}${t.contested ? " · contested" : ""} · student log p ${num(t.student_logprob)} · teacher log p ${num(t.teacher_logprob)} · ${escapeHTML(data.estimator)} score ${num(t.score)}`;
   };
 }
 function renderSettings() {

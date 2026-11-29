@@ -9,12 +9,13 @@ from urllib.parse import urlparse
 from data import file_sha256, json_sha256, load_json, save_json
 
 
+MAX_QUERIES = 3  # queries per search call, stated in the tool's own description
 TOOL_SCHEMAS = [
     {"type": "function", "function": {
         "name": "search", "description": "Search the web for relevant sources.",
         "parameters": {"type": "object", "properties": {
             "queries": {"type": "array", "items": {"type": "string"},
-                        "description": "Search queries; results contain titles, URLs, and snippets."}
+                        "description": f"1 to {MAX_QUERIES} search queries; results contain titles, URLs, and snippets."}
         }, "required": ["queries"], "additionalProperties": False},
     }},
     {"type": "function", "function": {
@@ -264,9 +265,9 @@ class WebTools:
         if name == "search":
             queries = arguments.get("queries")
             if (set(arguments) != {"queries"} or not isinstance(queries, list)
-                    or not 1 <= len(queries) <= self.settings["max_queries"]
+                    or not 1 <= len(queries) <= MAX_QUERIES
                     or not all(isinstance(query, str) and query.strip() for query in queries)):
-                return {"observation": {"error": "invalid_arguments", "message": f"Supply 1–{self.settings['max_queries']} nonempty queries"},
+                return {"observation": {"error": "invalid_arguments", "message": f"Supply 1–{MAX_QUERIES} nonempty queries"},
                         "cache": [], "blocked": 0}
             return self.search(queries)
         if name == "browse":

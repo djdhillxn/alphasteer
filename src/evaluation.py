@@ -15,7 +15,7 @@ import torch
 
 from agent import UNFINISHED, attempt_key, retry_files, Endpoint, checkpoint_path, connect, model_api_key, plan, run_baseline, selected_records, summarize, utc_now
 from data import dataset_settings, json_sha256, load_json, read_jsonl, save_bytes, save_json
-from grading import MODEL_FAILURES, Judge, grade_run, grading_summary, scorer_identity, baseline_entries, latest_grade
+from grading import MODEL_FAILURES, SCORER, Judge, grade_run, grading_summary, baseline_entries, latest_grade
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -328,7 +328,7 @@ def protocol(config):
     agent["context_budget"] = inference.get("context_budget", inference["max_model_len"])
     judge = {k: config["judge"][k] for k in ("model", "revision", "temperature", "top_p", "top_k", "max_tokens")}
     return {"seed": config["seed"], "inference": agent, "tools": config["tools"], "judge": judge,
-            "scorer": {k: config["grading"][k] for k in ("policy", "system_prompt")}}
+            "scorer": SCORER}
 
 
 def select_sets(evaluation, name):
@@ -392,9 +392,9 @@ def inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap):
     if row in kinds and (not all(parents) or not parents or parents[0].get("source_kinds") != kinds[row]
                          or not parents[0].get("branches_sha256")):
         issues.append("missing matched SFT source lineage")
-    if graders and any(s.get("scorer_sha256") != scorer_identity(config) for s in graders):
+    if graders and any(s.get("scorer_sha256") != SCORER for s in graders):
         issues.append("grader implementation differs")
-    result.update(scorer_sha256=scorer_identity(config), issues=issues, question_ids_sha256=json_sha256(sorted(ids)), data_sha256=actual_digest,
+    result.update(scorer_sha256=SCORER, issues=issues, question_ids_sha256=json_sha256(sorted(ids)), data_sha256=actual_digest,
                   model=config["models"], weights=identities[0] if identities else None,
                   parent=parents[0] if parents else None, protocol=protocol(config),
                   environment=environments[0] if environments else None,

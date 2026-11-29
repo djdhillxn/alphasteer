@@ -50,31 +50,29 @@ python src/main.py steer --run runs/deepforge-8b-grades --output runs/deepforge-
 python src/main.py summary --run runs/deepforge-8b-steering
 ```
 
-On a single 96 GB GPU, set all three `cuda_visible_devices` to `"0"` and serve one model at a
-time: baseline with the student up, grade with the teacher up, then `steer` (rerun with `--resume`
-after each server switch; see below). Stop a server with Ctrl+C and wait for `nvidia-smi` to show
-free memory before starting the other.
-
 Each steering candidate (one per failed trajectory, in `candidates/`) moves through three
-phases. In the teacher phase, the teacher scores every turn and a turn s* is selected; the
-teacher writes s* and its tool calls run. In the student phase, the student continues `M` times
-from there. In the judge phase, each continuation is graded. `steer` advances every candidate
-as far as the online servers allow. Exit code 2 means phases remain: switch servers and rerun
-with `--resume`. With both servers online, one command finishes everything. Interrupted or
-failed steps are redone on resume, and `--resume` always reuses the run's saved `config.json`.
+phases. In the teacher phase, both models score every turn of the failed trajectory and a turn
+s* is selected; the teacher writes s*, which must call a tool, and its tool calls run. In the
+student phase, the student continues `M` times from there. In the judge phase, each
+continuation is graded. If a server goes down (a crash, or a preempted spot VM), candidates stop
+at the phase that needs it and `steer` exits with code 2: restore the servers and rerun with
+`--resume`. Interrupted or failed steps are redone, and `--resume` always reuses the run's saved
+`config.json`.
 
 ### Steering settings (`steering` in the config)
 
 | Key | Meaning |
 | --- | --- |
-| `estimator` | Per-token divergence. `sampled`: log π_student − log π_teacher on the token the student sampled (k1). `topk`: KL over the student's top-k tokens; the baseline must be collected with `inference.top_logprobs: 20`. |
+| `estimator` | Per-token divergence. `topk`: reverse KL over the student's top-20 tokens, from both servers re-scoring the saved tokens (`prompt_logprobs`). `k1`: log π_student − log π_teacher on the token the student sampled, which needs only the teacher's server. |
 | `selection_method` | `drift_onset` (the first upward jump in divergence, discounted by earlier drift) or `max` (most divergent turn). |
-| `action_weight` | η in d = (1 − η)·reasoning + η·action. The `<think>` tags themselves are never scored. |
-| `trim` | Fraction trimmed from each end of a turn segment before averaging (0 = plain mean). |
-| `exclude_final_answer_turn` | If true, the student's final answer turn cannot be selected. |
+| `action_weight` | η in d = (1 − η)·reasoning + η·action, where each part is the mean over its contested tokens. |
 | `continuations`, `acceptance_threshold` | M student continuations per teacher turn; accept when the correct fraction reaches the threshold. |
 
-The math is in `src/selection.py`.
+A turn is eligible when it has a scored token and tools are still available (not the forced
+final step); the student's final answer turn is eligible. A teacher turn that answers or is cut
+off is resampled once, then the candidate is rejected (`teacher_no_tool_call`). Guided RL groups
+use the same rules with k1, which is unbiased there because RL samples at temperature 1. The math
+is in `src/selection.py`.
 
 ## Supervised fine-tuning
 
@@ -197,7 +195,8 @@ The dry run marks each local release as prepared or missing. Each policy sees th
 and the same search, browse and reader tools. The budget is 32,768 context tokens, 24,576
 generated tokens, 4,096 per turn, 64 turns and 40 tool calls. Four draws use thinking enabled,
 temperature 0.6, top-p 0.95, top-k 20 and common seeds per question, attempt and turn.
-Qwen3-32B judges final-answer equivalence at temperature zero.
+Qwen3-32B grades the final answer with BrowseComp's official grader template (simple-evals), on every
+benchmark, at temperature zero with thinking off.
 
 **Development.** Start the policy and shared judge in separate terminals, then run the fixed
 50-question FRAMES panel from a third. Substitute the same row name in both policy commands.
@@ -235,8 +234,7 @@ python src/main.py eval-report
 Use `--set browsecomp`, `--set gaia` or `--set frames` to schedule a single benchmark. After
 preemption or exit code 2, restore the servers and rerun the same evaluation with `--resume`.
 Finished attempts and their grades persist on disk. An interrupted generation restarts with the
-same seed. On one GPU, generate and grade in successive sessions. For the 32B agent row,
-`serve-teacher` alone serves both roles. For smaller smoke runs supply a separate `--output`.
+same seed. For the 32B agent row, `serve-teacher` alone serves both roles. For smaller smoke runs supply a separate `--output`.
 
 **Paper output.** `runs/eval/paper_main.csv` has one row per completed checkpoint and three
 numeric accuracy percentages, ready to import into an ACL table. Avg@4 averages four binary
@@ -250,9 +248,9 @@ use the same IDs, reader and settings. The dense comparison also checks the resc
 **Audit.** Run `python src/main.py eval-audit` after grading, with DeepForge prepared and the
 32B judge online. This reads saved trajectories. GAIA gets a second score on every attempt
 using the leaderboard's number/list/string normalization. The extraction rule takes the last
-explicit final/exact-answer line, otherwise the last nonempty line. On FRAMES and BrowseComp,
-50 fixed attempt slots per benchmark are rescored with structured adaptations of the publisher
-rubrics. These use the same judge. `blind_review.jsonl` mixes disagreements and up to ten random
+explicit final/exact-answer line, otherwise the last nonempty line. On FRAMES, 50 fixed attempt
+slots are rescored with FRAMES's own criterion (does the response contain the ground truth?) in
+the grader's format, by the same judge. BrowseComp's headline already is its publisher's grader. `blind_review.jsonl` mixes disagreements and up to ten random
 agreements per checkpoint and benchmark. Have both reviewers label independently before opening
 `review_key.jsonl`. `audit.json` records disagreement rates, exact normalized DeepForge question
 overlaps and suspicious visible evidence for inspection. Keep review files private. The paper

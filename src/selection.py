@@ -1,58 +1,67 @@
 """Where should the teacher step in? Per-turn teacher–student divergence and drift-onset selection.
 
-Notation follows the midterm slides. Student turn s is a generated sequence x_{s,1..N_s}
-(reasoning, then a tool call or an answer). At each generated position the student π_θ and
-the teacher π_T are compared on the same context c_{s,i} (the student's exact prompt plus the
-tokens it already generated in that turn). Tool observations and the prompt are context only;
-they are never scored.
+Notation follows the midterm slides. Student turn s is a generated sequence (reasoning inside
+<think>…</think>, then a tool call or an answer). At each generated position the student π_θ
+and the teacher π_T are compared on exactly the student's context; the prompt and the tool
+observations are context only and are never scored.
 
 Per-position divergence, an estimate of the reverse KL D_KL(π_θ(·|c) ‖ π_T(·|c)):
-  * "sampled" (k1): log π_θ(x_{s,i}|c) − log π_T(x_{s,i}|c) for the one token the student sampled.
-    Unbiased only if x_{s,i} is drawn from the distribution whose log-probabilities we use; ours
-    are raw (temperature-1) log-probabilities while sampling used Qwen's T=0.6/top-p/top-k.
+  * "k1": log π_θ(x|c) − log π_T(x|c) for the token x the student generated. Unbiased
+    when x was drawn from π_θ itself (RL samples at temperature 1). Collection samples with Qwen's
+    temperature 0.6 / top-p 0.95 / top-k 20, which favours likely tokens, so there it is biased.
   * "topk": Σ_v π_θ(v)[log π_θ(v) − log π_T(v)] over the student's top-k tokens plus one tail
-    bucket. It compares the two distributions directly, so it does not depend on which token was
-    sampled. It needs the student's top-k log-probabilities saved at generation time.
+    bucket, from both models' top-k log-probabilities at that position. It compares the two
+    distributions directly, so it does not depend on which token happened to be sampled.
 
-Per-turn divergence (slide 8): d_s = (1 − η)·d_think + η·d_action, where d_think and d_action are
-(trimmed) means over the turn's reasoning and action tokens. A turn without reasoning content is
-scored by its action alone, and vice versa. The <think>/</think> tags are not scored: the student
-skips reasoning on most later turns while the teacher almost never does, so that formatting gap
-would otherwise dominate every turn score.
+Which tokens count (`token_roles`). Reasoning is the text inside the think block; the action is
+everything after it (a tool call or an answer). Control tokens are never scored: <think> and
+</think> (however many), </tool_call>, <|im_end|>, <|endoftext|>, and a <tool_call> opened inside
+an unclosed think block. On most later turns the student skips reasoning while the teacher almost
+never does; scoring those tokens would let that formatting habit dominate every turn score.
 
-Drift onset (slide 9), with floor b = min over candidate turns of d_s and d_0 = b:
+Contested positions. Most tool-call tokens are deterministic JSON (both models are sure what comes
+next), so a plain mean dilutes a short tool call far more than prose. A position is contested when
+either model gives the generated token less than 0.99. A segment's divergence is the mean over its
+contested positions (0 if it has tokens but none are contested), which puts reasoning, tool calls
+and answers on one scale without per-trajectory floors or hand-written masks.
+
+Turn divergence (slide 8): d_s = (1 − η)·d_reasoning + η·d_action when both segments exist,
+otherwise the segment that exists. Drift onset (slide 9), with floor b = min over candidate turns
+of d_s and d_0 = b:
   δ_s = max(0, d_s − d_{s−1}),  w_s = 1 / (1 + Σ_{k<s} max(0, d_k − b)),  σ_s = w_s·δ_s,
-  s* = argmax_{s ∈ T_cand} σ_s   (falls back to argmax d_s if every σ_s is zero).
+  s* = argmax_{s ∈ candidates} σ_s   (argmax d_s if every σ_s is zero).
 """
 
 import math
 
 THINK_START, THINK_END, TOOL_CALL = 151667, 151668, 151657  # Qwen3 special tokens
-WHITESPACE = {198, 220, 271}  # "\n", " ", "\n\n": an empty <think> block holds only these
+CONTROL = {THINK_START, THINK_END, 151658, 151645, 151643}   # also </tool_call>, <|im_end|>, <|endoftext|>
+WHITESPACE = {198, 220, 271}                                  # "\n", " ", "\n\n"
+CONTESTED = math.log(0.99)                                    # either model below 0.99 on the generated token
+TOP_K = 20                                                    # vLLM's default limit on returned log-probabilities
 
 
-def sampled_scores(student_logprobs, teacher_logprobs):
-    """k1 per generated token: log π_θ(x) − log π_T(x) on the token the student actually sampled."""
+def k1_scores(student_logprobs, teacher_logprobs):
+    """k1 per generated token: log π_θ(x) − log π_T(x) on the token the student generated."""
     if len(student_logprobs) != len(teacher_logprobs):
         raise ValueError("Student and teacher log-probabilities are not aligned")
     return [s - t for s, t in zip(student_logprobs, teacher_logprobs)]
 
 
-def topk_score(student_ids, student_logprobs, teacher, k):
-    """Reverse KL at one position over the student's top-k tokens, plus one tail bucket.
+def topk_score(student, teacher, k=TOP_K):
+    """Reverse KL at one position from the two models' {token id: log-probability} tables.
 
-    `teacher` maps token id → teacher log-probability for the teacher's own top-k at this
-    position (vLLM also includes the sampled token). A student candidate missing from that list
-    has π_T(v) at most the teacher's k-th probability and at most its unlisted mass, so we use
-    that bound. Probability the student puts outside its top-k forms one bucket against the
-    teacher probability left over. Both approximations can only lower the estimate, and it is
-    exact when the student's top-k covers its mass and sits inside the teacher's top-k.
+    Each table holds that model's top-k tokens plus the generated token. A student token missing
+    from the teacher's table gets the largest probability it could have there: the teacher's k-th
+    listed probability, and never more than the teacher's unlisted mass. The student's probability
+    outside its own table forms one tail bucket. Both choices can only lower the estimate, so it
+    is a lower bound on the true KL, and exact when the student's table holds its whole mass and
+    sits inside the teacher's.
     """
-    top = sorted(teacher.values(), reverse=True)[:k]
-    unlisted = max(1e-12, 1.0 - sum(math.exp(lp) for lp in top))
-    cap = min(top[-1], math.log(unlisted))
-    kl, q_listed, p_listed = 0.0, 0.0, 0.0
-    for token, q_log in zip(student_ids, student_logprobs):
+    listed = sum(math.exp(lp) for lp in teacher.values())
+    cap = min(sorted(teacher.values(), reverse=True)[:k][-1], math.log(max(1e-12, 1.0 - listed)))
+    kl = q_listed = p_listed = 0.0
+    for token, q_log in student.items():
         p_log = teacher.get(token, cap)
         q = math.exp(q_log)
         kl += q * (q_log - p_log)
@@ -64,61 +73,59 @@ def topk_score(student_ids, student_logprobs, teacher, k):
     return max(0.0, kl)
 
 
-def segments(token_ids):
-    """Split one generated turn into reasoning and action token positions.
-
-    Reasoning: tokens strictly inside <think>…</think>, empty when they are only whitespace.
-    Action: every token after </think> (tool call or answer, through <|im_end|>).
-    The token that ends reasoning is not scored: </think>, or a <tool_call> the student opened
-    inside an unclosed think block (another way of skipping reasoning). A turn with neither was
-    cut off mid-reasoning and has no action; a turn without <think> (thinking off) is all action.
-    """
+def token_roles(token_ids):
+    """"think", "action" or None (not scored) for every generated token of one turn."""
     ids = list(token_ids)
-    if THINK_START not in ids:
-        return [], list(range(len(ids)))
-    start = ids.index(THINK_START) + 1
-    if THINK_END in ids:
-        end = ids.index(THINK_END)
-        action = list(range(end + 1, len(ids)))
-    elif TOOL_CALL in ids[start:]:
-        end = ids.index(TOOL_CALL, start)
-        action = list(range(end + 1, len(ids)))
-    else:
-        end, action = len(ids), []
-    think = list(range(start, end))
-    if all(ids[i] in WHITESPACE for i in think):
-        think = []
-    return think, action
+    roles = [None] * len(ids)
+    after = 0
+    if THINK_START in ids:
+        start = ids.index(THINK_START) + 1
+        if THINK_END in ids[start:]:
+            end = ids.index(THINK_END, start)
+        elif TOOL_CALL in ids[start:]:
+            end = ids.index(TOOL_CALL, start)  # a tool call opened inside an unclosed think block
+        else:
+            end = len(ids)                     # cut off (or ended) while reasoning
+        think = [i for i in range(start, end) if ids[i] not in CONTROL]
+        if any(ids[i] not in WHITESPACE for i in think):
+            for i in think:
+                roles[i] = "think"
+        after = end + 1
+    while after < len(ids) and ids[after] in WHITESPACE:  # the template's "\n\n" after </think>
+        after += 1
+    for i in range(after, len(ids)):
+        if ids[i] not in CONTROL:
+            roles[i] = "action"
+    return roles
 
 
-def trimmed_mean(values, trim):
-    """Mean after dropping ⌊trim·n⌋ of the smallest and of the largest values (None if empty)."""
-    if not values:
-        return None
-    cut = int(trim * len(values))
-    kept = sorted(values)[cut:len(values) - cut]
-    return sum(kept) / len(kept)
+def turn_divergence(scores, token_ids, student_logprobs, teacher_logprobs, action_weight):
+    """d_s for one turn, with each segment's contested mean, plain mean and token counts."""
+    roles = token_roles(token_ids)
+    contested = [s < CONTESTED or t < CONTESTED for s, t in zip(student_logprobs, teacher_logprobs)]
+    result = {}
+    for role in ("think", "action"):
+        positions = [i for i, r in enumerate(roles) if r == role]
+        hot = [i for i in positions if contested[i]]
+        result[f"d_{role}"] = (sum(scores[i] for i in hot) / len(hot) if hot else 0.0) if positions else None
+        result[f"d_{role}_all"] = sum(scores[i] for i in positions) / len(positions) if positions else None
+        result[f"{role}_tokens"], result[f"{role}_contested"] = len(positions), len(hot)
+    think, action = result["d_think"], result["d_action"]
+    d = action if think is None else think if action is None else (1 - action_weight) * think + action_weight * action
+    return {"d": 0.0 if d is None else d, **result}
 
 
-def turn_divergence(scores, token_ids, action_weight, trim):
-    """d_s for one turn from per-token scores, with its reasoning and action parts."""
-    think, action = segments(token_ids)
-    d_think = trimmed_mean([scores[i] for i in think], trim)
-    d_action = trimmed_mean([scores[i] for i in action], trim)
-    if d_think is None or d_action is None:
-        d = d_action if d_think is None else d_think
-    else:
-        d = (1 - action_weight) * d_think + action_weight * d_action
-    return {"d": 0.0 if d is None else d, "d_think": d_think, "d_action": d_action,
-            "think_tokens": len(think), "action_tokens": len(action)}
+def eligible_turns(turns, max_tool_calls, max_assistant_turns):
+    """Turns where the teacher can step in: some scored token, and tools still available.
 
-
-def candidate_turns(turns, exclude_final_answer_turn):
-    """Eligible steering turns T_cand: every turn, optionally minus a final answer turn."""
-    last = turns[-1]["response"]["choices"][0]["message"]
-    if exclude_final_answer_turn and len(turns) > 1 and not last.get("tool_calls"):
-        return list(range(len(turns) - 1))
-    return list(range(len(turns)))
+    `turns` holds each assistant turn's generated token IDs and the tool calls made before it. A
+    turn on the forced final step (tool budget spent, or the last allowed turn) is not eligible:
+    the teacher's turn must call a tool. The final answer turn is eligible; there the teacher's
+    tool call means "don't stop yet".
+    """
+    return [index for index, turn in enumerate(turns)
+            if any(token_roles(turn["token_ids"])) and turn["tool_calls_before"] < max_tool_calls
+            and index < max_assistant_turns - 1]
 
 
 def drift_onset(d, candidates):
@@ -144,5 +151,4 @@ def select_turn(d, candidates, method):
         selected = max(candidates, key=lambda i: sigma[i])
     else:
         selected = max(candidates, key=lambda i: d[i])
-    return {"method": method, "candidates": candidates, "selected_turn": selected,
-            "d": list(d), **scores}
+    return {"method": method, "candidates": candidates, "selected_turn": selected, "d": list(d), **scores}

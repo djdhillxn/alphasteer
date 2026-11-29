@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from agent import attempt_key, latest_episode
 from data import load_json, read_jsonl
-from selection import segments
+from selection import CONTESTED, token_roles
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -195,16 +195,18 @@ def tokens(root, name, question_id, attempt, turn):
     step = loaded["episode"]["turns"][turn]
     choice = step["response"]["choices"][0]
     selection = (loaded["candidate"] or {}).get("selection") or {}
-    scores = (selection.get("token_scores") or [[]] * (turn + 1))[turn]
-    teacher = (selection.get("teacher_logprobs") or [[]] * (turn + 1))[turn]
+    scores = selection["token_scores"][selection["estimator"]][turn] if selection else []
+    teacher = selection["teacher_logprobs"][turn] if selection else []
     words = vocabulary(str(loaded["chain"]["baseline"] / "tokenizer" / "tokenizer.json"))
-    think, action = segments(choice["token_ids"])
-    part = {**{i: "think" for i in think}, **{i: "action" for i in action}}
-    return {"turn": turn, "estimator": selection.get("estimator"), "tokens": [
-        {"text": words.get(token, b"?").decode("utf-8", "replace"), "id": token, "segment": part.get(i, "tag"),
-         "student_logprob": entry["logprob"], "teacher_logprob": teacher[i] if i < len(teacher) else None,
-         "score": scores[i] if i < len(scores) else None}
-        for i, (token, entry) in enumerate(zip(choice["token_ids"], choice["logprobs"]["content"]))]}
+    roles = token_roles(choice["token_ids"])
+    tokens = []
+    for i, (token, entry) in enumerate(zip(choice["token_ids"], choice["logprobs"]["content"])):
+        teacher_logprob = teacher[i] if i < len(teacher) else None
+        tokens.append({"text": words.get(token, b"?").decode("utf-8", "replace"), "id": token, "segment": roles[i] or "control",
+                       "contested": teacher_logprob is not None and min(entry["logprob"], teacher_logprob) < CONTESTED,
+                       "student_logprob": entry["logprob"], "teacher_logprob": teacher_logprob,
+                       "score": scores[i] if i < len(scores) else None})
+    return {"turn": turn, "estimator": selection.get("estimator"), "tokens": tokens}
 
 
 def serve_explorer(runs_directory=None, port=8765):

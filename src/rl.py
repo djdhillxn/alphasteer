@@ -28,7 +28,7 @@ from uuid import uuid4
 
 from agent import FINAL_STEP, final_answer, new_episode, utc_now
 from data import load_dataset, load_json, read_jsonl, save_json, save_provenance
-from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict
+from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict, reference_answer
 from tools import TOOL_SCHEMAS, InfrastructureError, WebTools
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
@@ -46,15 +46,14 @@ BUDGET_KEYS = ("tool_calls", "search_queries", "generated_tokens", "final_step")
 # ---------------------------------------------------------------------------
 
 def rl_row(config, task, index):
-    """One verl dataset row: the chat the agent starts from, the references, and our IDs.
+    """One verl dataset row: the chat the agent starts from, the reference answer, and our IDs.
 
-    The prompt is the exact starting state of a baseline episode (system prompt with its budgets,
-    then the question). The references go to the reward function only; the agent never sees them.
+    The prompt is the exact starting state of a baseline episode (the system prompt, then the
+    question). The reference goes to the reward function only; the agent never sees it.
     """
     return {"data_source": "deepforge", "agent_name": AGENT_NAME,
             "prompt": new_episode(config, task, attempt=0)["messages"],
-            "reward_model": {"style": "model", "ground_truth": [str(answer) for answer in task["answer"]]
-                             if isinstance(task["answer"], list) else [str(task["answer"])]},
+            "reward_model": {"style": "model", "ground_truth": reference_answer(task)},
             "extra_info": {"index": index, "question_id": task["id"], "depth": task.get("depth"),
                            "question": task["question"]}}
 
@@ -220,22 +219,18 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
         if self.restart is None:
             return await super()._handle_pending_state(agent_data, sampling_params)
         self.restore(agent_data, self.restart)
-        if "finished" in self.restart:
-            # The teacher's turn ended this trajectory (see teacher_turn): nothing is generated.
-            self.state.update(self.restart["finished"])
-            return AgentState.TERMINATED
         return AgentState.GENERATING
 
     async def teacher_turn(self, restart, token_ids):
-        """Append a teacher's turn (its exact tokens) to a restart state; return the state after it.
+        """Append a teacher's turn (its exact tokens) to a restart state and run its tool calls.
 
-        If the turn calls tools while tools are still available, the calls run here, once, and the
-        returned state ends after their observations, so every student continuation of that
-        teacher turn sees the same observations. Otherwise the turn ends the trajectory: the
-        returned state carries `finished` (the status and final answer, judged as for a student
-        turn). Either way the teacher's tokens are context (mask 0), and `teacher_span` gives
-        their response positions so the trainer can find them. Returns None if the observations
-        do not fit in the response budget. Tool-provider failures raise InfrastructureError.
+        Restart points always have tools available (`selection.eligible_turns`). The calls run
+        here, once, and the returned state ends after their observations, so every student
+        continuation of the teacher turn sees the same observations. The teacher's tokens are
+        context (mask 0); `teacher_span` gives their response positions so the trainer can find
+        them. A turn that calls no tool, or whose observations do not fit in the response budget,
+        returns {"dropped": "answered" | "response_budget"} instead. Tool-provider failures raise
+        InfrastructureError.
         """
         self.state = self.new_state()
         agent_data = AgentData(messages=[], image_data=None, video_data=None, audio_data=None,
@@ -252,17 +247,12 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
         span = [start, len(agent_data.response_mask)]
         content, agent_data.tool_calls = await self.tool_parser.extract_tool_calls(
             token_ids, [tool.tool_schema for tool in self.tools.values()])
+        if not agent_data.tool_calls:
+            return {"dropped": "answered"}
         agent_data.messages.append(self._build_assistant_message(content, agent_data))
-        if agent_data.tool_calls and not self.state["final_step"]:
-            if await self._handle_processing_tools_state(agent_data) == AgentState.TERMINATED:
-                return None
-            return {**self.snapshot(agent_data), "teacher_span": span}
-        if agent_data.tool_calls:
-            finished = {"status": "tool_call_after_budget", "final_answer": None}
-        else:
-            status, answer = final_answer(answer_text(self.tokenizer.decode(token_ids, skip_special_tokens=False)))
-            finished = {"status": status, "final_answer": answer}
-        return {**self.snapshot(agent_data), "teacher_span": span, "finished": finished}
+        if await self._handle_processing_tools_state(agent_data) == AgentState.TERMINATED:
+            return {"dropped": "response_budget"}
+        return {**self.snapshot(agent_data), "teacher_span": span}
 
     async def _handle_generating_state(self, agent_data, sampling_params, ignore_termination=False):
         state = self.state
@@ -359,8 +349,9 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, rew
     """1.0 if the judge marks the agent's final answer correct, else 0.0.
 
     Trajectories without a completed answer get 0 without a judge call, as in collection grading.
-    The judge request is the one `grading.Judge` sends: the grading prompt, the question,
-    references and candidate as JSON, a JSON-schema verdict, and thinking off. verl's reward loop
+    The judge request is the one `grading.Judge` sends: the BrowseComp grader template filled with
+    the question, the agent's final answer and the reference, its structured verdict fields, and
+    thinking off. verl's reward loop
     supplies the router of the Qwen3-32B judge servers. A judge that keeps failing gives 0 and sets
     `judge_error`, so such cases are visible in the logs. The result also carries `question_id`:
     verl's validation uids are random each time, so its dumps join per question on this field.
@@ -377,8 +368,7 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, rew
     if status != "answered":
         return result
     judge = config["judge"]
-    request = {"messages": judge_messages(config, extra_info["question"], [str(answer) for answer in ground_truth],
-                                          extra_info["final_answer"]),
+    request = {"messages": judge_messages(extra_info["question"], ground_truth, extra_info["final_answer"]),
                "temperature": judge["temperature"], "top_p": judge["top_p"], "top_k": judge["top_k"],
                "max_tokens": judge["max_tokens"], "response_format": JUDGE_RESPONSE_FORMAT,
                "chat_template_kwargs": {"enable_thinking": False}}

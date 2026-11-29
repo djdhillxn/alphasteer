@@ -1,4 +1,4 @@
-"""Answer grading: an LLM judge for semantic equivalence plus a separate native-format check."""
+"""Answer grading: the official BrowseComp grader (an LLM judge) plus a separate native-format check."""
 
 import json
 import os
@@ -15,51 +15,74 @@ MODEL_FAILURES = {
     "response_length_limit", "unparsed_tool_call", "empty_final_answer", "tool_call_after_budget",
     "generated_token_budget_exhausted", "context_budget_exhausted", "assistant_turn_budget_exhausted",
 }
-# `reason` precedes `correct`, so the judge (thinking disabled) writes its comparison against the
-# references before it commits to the boolean verdict.
+# The official BrowseComp grader, verbatim: GRADER_TEMPLATE of browsecomp_eval.py in openai/simple-evals
+# (MIT License, Copyright (c) 2024 OpenAI), which is also the judge prompt of Humanity's Last Exam.
+# Every judge call uses it: collection grading, steering acceptance, the RL reward and evaluation.
+# The raw string keeps the two "\%" exactly as upstream sends them.
+GRADER_TEMPLATE = r"""Judge whether the following [response] to [question] is correct or not based on the precise and unambiguous [correct_answer] below.
+
+[question]: {question}
+
+[response]: {response}
+
+Your judgement must be in the format and criteria specified below:
+
+extracted_final_answer: The final exact answer extracted from the [response]. Put the extracted answer as 'None' if there is no exact, final answer to extract from the response.
+
+[correct_answer]: {correct_answer}
+
+reasoning: Explain why the extracted_final_answer is correct or incorrect based on [correct_answer], focusing only on if there are meaningful differences between [correct_answer] and the extracted_final_answer. Do not comment on any background to the problem, do not attempt to solve the problem, do not argue for any answer different than [correct_answer], focus only on whether the answers match.
+
+correct: Answer 'yes' if extracted_final_answer matches the [correct_answer] given above, or is within a small margin of error for numerical problems. Answer 'no' otherwise, i.e. if there if there is any inconsistency, ambiguity, non-equivalency, or if the extracted answer is incorrect.
+
+
+confidence: The extracted confidence score between 0|\%| and 100|\%| from [response]. Put 100 if there is no confidence score available."""
+# The template's fields as structured output, as HLE's judge reads them (run_judge_results.py,
+# ExtractedAnswer). The schema keeps the template's order, so the reasoning precedes the verdict.
 JUDGE_SCHEMA = {
     "type": "object", "additionalProperties": False,
-    "properties": {"extracted_answer": {"type": ["string", "null"]},
-                   "reason": {"type": "string"}, "correct": {"type": "boolean"}},
-    "required": ["extracted_answer", "reason", "correct"],
+    "properties": {"extracted_final_answer": {"type": "string"}, "reasoning": {"type": "string"},
+                   "correct": {"type": "string", "enum": ["yes", "no"]}, "confidence": {"type": "integer"}},
+    "required": ["extracted_final_answer", "reasoning", "correct", "confidence"],
 }
-JUDGE_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "answer_grade", "strict": True, "schema": JUDGE_SCHEMA}}
+JUDGE_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "grader_verdict", "strict": True, "schema": JUDGE_SCHEMA}}
+# The scoring rule, recorded by grading runs and compared by evaluation reports.
+SCORER = json_sha256([GRADER_TEMPLATE, JUDGE_SCHEMA, "final-content-v1", sorted(MODEL_FAILURES)])
 
 
-def scorer_identity(config):
-    return json_sha256([config["grading"]["policy"], config["grading"]["system_prompt"], JUDGE_SCHEMA,
-                        "final-content-v1", sorted(MODEL_FAILURES)])
-
-
-def reference_answers(task):
-    answers = task["answer"] if isinstance(task["answer"], list) else [task["answer"]]
-    if not answers or any(not isinstance(answer, str) or not answer.strip() for answer in answers):
+def reference_answer(task):
+    answer = task["answer"]
+    if not isinstance(answer, str) or not answer.strip():
         raise ValueError(f"Missing usable reference answer for {task['id']}")
-    return answers
+    return answer
 
 
-def judge_messages(config, question, answers, candidate):
-    """The judge's chat: the grading prompt, then the question, references and candidate as JSON data.
+def judge_messages(question, correct_answer, response, template=GRADER_TEMPLATE):
+    """The judge's chat: the filled grader template as one user message, with no system prompt
+    (as simple-evals and HLE send it). `response` is the agent's final answer.
 
     Collection grading and the RL reward both build the judge request here, so a reward during RL
     means exactly what `correct` means in a grading run.
     """
-    payload = {"question": question, "reference_answers": answers, "candidate_answer": candidate}
-    return [{"role": "system", "content": config["grading"]["system_prompt"]},
-            {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]
+    return [{"role": "user", "content": template.format(question=question, response=response, correct_answer=correct_answer)}]
 
 
 def parse_verdict(choice):
-    """The verdict in one chat-completion choice (a dict); ValueError if it is unusable."""
+    """The verdict in one chat-completion choice (a dict); ValueError if it is unusable.
+
+    Only "yes" is correct. The template's 'None' (no final answer to extract) is recorded as None.
+    """
     message = choice["message"]
     if choice["finish_reason"] != "stop" or message.get("refusal") or message.get("tool_calls"):
         raise ValueError("Judge refused or did not finish")
-    verdict = json.loads(message.get("content") or "")
-    if (not isinstance(verdict, dict) or set(verdict) != set(JUDGE_SCHEMA["required"])
-            or type(verdict["correct"]) is not bool or not str(verdict["reason"]).strip()
-            or (verdict["correct"] and not (verdict["extracted_answer"] or "").strip())):
-        raise ValueError("Judge output does not match the grading schema")
-    return verdict
+    fields = json.loads(message.get("content") or "")
+    if (not isinstance(fields, dict) or set(fields) != set(JUDGE_SCHEMA["required"])
+            or fields["correct"] not in ("yes", "no") or not isinstance(fields["extracted_final_answer"], str)
+            or not str(fields["reasoning"]).strip()):
+        raise ValueError("Judge output does not have the grader's fields")
+    answer = fields["extracted_final_answer"].strip()
+    return {"extracted_answer": None if answer in ("", "None") else answer, "reason": fields["reasoning"],
+            "correct": fields["correct"] == "yes"}
 
 
 def format_assessment(episode):
@@ -109,18 +132,20 @@ class Judge(Endpoint):
         self.config = config
         super().__init__(config["judge"], config["judge"]["model"], model_api_key(config, "judge"))
 
-    def evaluate(self, episode):
-        """Compare only the final answer with the references; reasoning and evidence are not the rubric."""
+    def evaluate(self, episode, template=GRADER_TEMPLATE):
+        """Grade only the final answer against the reference; reasoning and evidence are not judged.
+
+        `template` is the BrowseComp grader everywhere except the evaluation audit (`audit.py`).
+        """
         settings = self.settings
-        messages = judge_messages(self.config, episode["task"]["question"], reference_answers(episode["task"]),
-                                  episode["final_answer"])
+        messages = judge_messages(episode["task"]["question"], reference_answer(episode["task"]), episode["final_answer"], template)
         thinking = {"enable_thinking": False}
         options = {"model": settings["served_model"], "messages": messages, "temperature": settings["temperature"],
                    "top_p": settings["top_p"], "max_tokens": settings["max_tokens"],
                    "seed": episode_seed(self.config["seed"], episode["question_id"], episode["attempt"], 0),
                    "response_format": JUDGE_RESPONSE_FORMAT,
                    "extra_body": {"top_k": settings["top_k"], "chat_template_kwargs": thinking}}
-        result = {"status": "judge_error", "method": "semantic_judge", "request": options, "response": None}
+        result = {"status": "judge_error", "method": "judge", "request": options, "response": None}
         try:
             tokenized = request_with_retries("judge_tokenize", lambda: self.http.post(self.root_url + "/tokenize", json={
                 "model": settings["served_model"], "messages": messages, "chat_template_kwargs": thinking,
@@ -240,7 +265,7 @@ def grade_run(config, source, directory, resume):
                 if entry["status"] not in UNFINISHED and (latest_grade(directory, entry, files)[1] or {}).get("status") != "graded"]
         judge = Judge(config) if any(entry["status"] == "answered" for entry in jobs) else None
         save_provenance(directory, "grading", {"judge_server": judge.identity if judge else None,
-                                               "scorer_sha256": scorer_identity(config)})
+                                               "scorer_sha256": SCORER})
 
         def grade_entry(entry):
             result = grade(config, judge, load_json(source / entry["file"]))

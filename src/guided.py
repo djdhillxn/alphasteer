@@ -13,19 +13,18 @@ Such a group is replaced by a guided group, built where the student went wrong.
 2. Group: n = n_s + m·K rollouts from h replace the n failed ones. τ itself is not a member: it
    was picked because it failed, so its reward would bias every baseline.
    - n_s student branches: the student writes turn s* itself and continues.
-   - m teacher turns, sampled at h under the teacher's system prompt with the same history, as in
-     collection. If a teacher turn calls tools, they run once and K student continuations start
-     after its observations. If it answers (or calls a tool after the final step), it ends its
-     trajectory, which is judged once.
-   A teacher turn that is cut off, whose tools fail, or whose observations overflow the response
-   budget is dropped, and its K slots become student branches. So do the K − 1 unused slots of an
-   answering teacher turn, and all K when λ = 0 (an answer gives the student nothing to continue).
+   - m teacher turns, sampled at h on exactly the student's context (its own system prompt and
+     history), as in collection. Restart points are turns with tools still available, and a
+     teacher turn must call a tool: its tools run once and K student continuations start after
+     its observations. A teacher turn that answers or is cut off is resampled once (collection's
+     rule); if it still does not call a tool, or its tools fail, or its observations overflow the
+     response budget, it is dropped and its K slots become student branches.
 
 3. Credit, with rewards R in {0, 1} (the restored prefix is context and is never trained):
    - student branch b      A_b  = R_b  − mean of the other student branches
    - continuation (j, k)   A_jk = R_jk − mean of the other continuations of teacher turn j
    - teacher turn j        w_j  = λ · max(0, Q_j − V_S)
-     Q_j is the mean reward after teacher turn j (its continuations, or its own answer) and V_S
+     Q_j is the mean reward of teacher turn j's continuations and V_S
      the mean over student branches, so w_j > 0 means "the teacher's move beat the student's own
      at h". w_j is the advantage of teacher turn j's tokens, once per teacher turn, with
      importance weight 1: they are the teacher's tokens, not samples of the student's rollout
@@ -63,8 +62,8 @@ from tensordict import TensorDict
 
 from data import load_json, save_json, weights_identity
 from rl import ROOT, AlphaSteerAgentLoop, restart_state
-from selection import sampled_scores, select_turn, turn_divergence
-from teacher import logprob_tables
+from agent import logprob_tables
+from selection import eligible_turns, k1_scores, select_turn, turn_divergence
 from tools import TOOL_SCHEMAS, InfrastructureError
 from verl.experimental.agent_loop.agent_loop import DictConfigWrap, ToolListWrap
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ, AgentLoopWorkerTQ, PPOTrainerSync
@@ -72,7 +71,6 @@ from verl.trainer.ppo.v1.agent_loop_tq import apply_greedy_sampling_params
 
 
 logger = logging.getLogger(__name__)
-TEACHER_ROLES = ("continuation", "teacher_answer")
 
 
 def check_settings(config):
@@ -94,29 +92,15 @@ def check_settings(config):
         raise ValueError("student_branches + teacher_turns * continuations must equal rollout.n, the group size")
     if not config.actor_rollout_ref.rollout.calculate_log_probs:
         raise ValueError("Steering needs the student's log-probabilities of its own tokens (rollout.calculate_log_probs)")
-    if load_json(ROOT / config.alphasteer.base_config)["steering"]["estimator"] != "sampled":
-        raise ValueError("RL rollouts keep only the sampled token's log-probability: use the sampled (k1) estimator")
     return settings
 
 
-def render_system(tokenizer, content):
-    """Tokens of a system message (with our tools), as the chat template renders it first."""
-    text = tokenizer.apply_chat_template([{"role": "system", "content": content}], tools=TOOL_SCHEMAS, tokenize=False)
-    return tokenizer.encode(text, add_special_tokens=False)
-
-
-def candidate_turns(output, history, exclude_final_answer_turn):
-    """Turns of a finished trajectory that can be restart points (the collection rule).
-
-    Every complete turn is a candidate, except the final answer turn when the steering config
-    excludes it. Turns cut off by verl's response cap have no complete record and are skipped.
-    """
-    turns = history["turns"]
-    complete = [i for i, turn in enumerate(turns)
-                if "end" in turn and turn["start"] < turn["end"] <= len(output.response_ids)]
-    if exclude_final_answer_turn and len(turns) > 1 and not turns[-1].get("tool_call"):
-        complete = [i for i in complete if i != len(turns) - 1]
-    return complete
+def restart_points(output, history, max_tool_calls, max_assistant_turns):
+    """Turns of a finished trajectory that can be restart points: collection's eligibility rule
+    (`selection.eligible_turns`), so tools are always available to the teacher's turn there."""
+    turns = [{"token_ids": output.response_ids[turn["start"]:turn["end"]], "tool_calls_before": turn["budget"]["tool_calls"]}
+             for turn in history["turns"]]
+    return eligible_turns(turns, max_tool_calls, max_assistant_turns)
 
 
 # ---------------------------------------------------------------------------
@@ -140,10 +124,9 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         settings = self.config.alphasteer
         self.guided, self.opd = settings.guided, settings.opd
         collection = load_json(ROOT / settings.base_config)
-        self.steering, self.teacher = collection["steering"], collection["teacher"]
-        self.generated_budget = collection["inference"]["max_generated_tokens"]
+        self.steering, self.teacher, self.inference = collection["steering"], collection["teacher"], collection["inference"]
+        self.generated_budget = self.inference["max_generated_tokens"]
         self.eos_ids = {self.tokenizer.convert_tokens_to_ids(token) for token in ("<|im_end|>", "<|endoftext|>")}
-        self.teacher_system = render_system(self.tokenizer, self.teacher["system_prompt"])
 
     async def _agent_loop_postprocess(self, output, validate, **kwargs):
         """Judge a finished training trajectory and return it to `_run_prompt` instead of storing it."""
@@ -178,8 +161,8 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
             if self.opd.enable:
                 await self._opd_scores([session["output"] for session in sessions])
             # verl tags each trajectory with the policy versions that generated it, and its step
-            # metrics need them on every trajectory. A teacher's answer or a tool-provider failure
-            # generated nothing, so it takes its group's version (this step's policy, as in sync mode).
+            # metrics need them on every trajectory. A tool-provider failure generated nothing, so
+            # it takes its group's version (this step's policy, as in sync mode).
             known = [session["output"].extra_fields.get("max_global_steps") for session in sessions]
             version = max([value for value in known if value is not None], default=int(trajectory["step"]) - 1)
             for session in sessions:
@@ -220,7 +203,8 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                   "standard": [{"status": output.extra_fields["status"], "final_answer": output.extra_fields["final_answer"]}
                                for output in outputs]}
         sources = [index for index, session in enumerate(sessions) if session["history"]
-                   and candidate_turns(session["output"], session["history"], self.steering["exclude_final_answer_turn"])]
+                   and restart_points(session["output"], session["history"], self.inference["max_tool_calls"],
+                                      self.inference["max_assistant_turns"])]
         if not sources:
             return self._skip(sessions, record, "no_candidate_turn")
         record["source"] = random.Random(uid).choice(sources)
@@ -234,10 +218,22 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
             return self._skip(sessions, {**record, "error": repr(error)}, "teacher_error")
         record["selection"] = selection
 
-        # Members are (restart state, role). Slots that no teacher trajectory fills (dropped turns,
-        # the spare slots of an answer) are student branches, so the group keeps its n rollouts.
+        # Members are (restart state, role). The slots of a dropped teacher turn are student
+        # branches, so the group keeps its n rollouts.
         turns = await asyncio.gather(*[self._teacher_members(restart, token_ids, finish_reason, j)
                                        for j, (token_ids, finish_reason) in enumerate(samples)])
+        # A teacher turn without a tool call (an answer, or cut off) is resampled once, as in collection.
+        retry = [j for j, (entry, _) in enumerate(turns) if entry.get("dropped") in ("answered", "cut_off")]
+        if retry:
+            try:
+                again = await self._teacher_samples(restart, len(retry))
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as error:
+                logger.warning(f"Teacher resample for uid={uid} failed: {error!r}")
+                again = []
+            redone = await asyncio.gather(*[self._teacher_members(restart, token_ids, finish_reason, j)
+                                            for j, (token_ids, finish_reason) in zip(retry, again)])
+            for j, (entry, added) in zip(retry, redone):
+                turns[j] = ({**entry, "first_attempt": turns[j][0]}, added)
         record["teacher"] = [entry for entry, _ in turns]
         members = [member for _, added in turns for member in added]
         members = [(restart, {"role": "student"})] * (len(sessions) - len(members)) + members
@@ -254,7 +250,7 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         return guided
 
     async def _teacher_members(self, restart, token_ids, finish_reason, j):
-        """(record entry, trajectories) of teacher turn j: K continuations, its answer, or none if dropped."""
+        """(record entry, trajectories) of teacher turn j: K continuations, or none if it is dropped."""
         settings = self.guided
         entry = {"text": self.tokenizer.decode(token_ids, skip_special_tokens=False), "tokens": len(token_ids)}
         if finish_reason != "stop" or not token_ids or token_ids[-1] not in self.eos_ids:
@@ -264,15 +260,10 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
             after = await self._agent_loop().teacher_turn(restart, token_ids)
         except InfrastructureError as error:
             return {**entry, "dropped": "tools_failed", "error": str(error)}, []
-        if after is None:
-            return {**entry, "dropped": "response_budget"}, []
+        if "dropped" in after:
+            return {**entry, **after}, []
         role = {"teacher": j, "teacher_span": after["teacher_span"]}
-        if "finished" not in after:
-            return entry, [(after, {"role": "continuation", **role})] * settings.continuations
-        entry["finished"] = after["finished"]
-        if settings.teacher_weight == 0:
-            return {**entry, "dropped": "answered"}, []
-        return entry, [(after, {"role": "teacher_answer", **role})]
+        return entry, [(after, {"role": "continuation", **role})] * settings.continuations
 
     def _skip(self, sessions, record, reason):
         """Keep an all-fail group as it is (it trains nothing) and record why it was not guided."""
@@ -326,40 +317,36 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
     async def _select(self, source):
         """Score the source trajectory with the teacher and select s* by the steering rule.
 
-        Only the student's generated tokens are scored, turn by turn, against the student's
-        rollout log-probabilities (k1).
+        Only the student's generated tokens are scored, turn by turn, against the student's rollout
+        log-probabilities. RL samples from the raw policy (temperature 1), so k1 on the sampled
+        token is an unbiased estimate of the reverse KL here; collection, which samples at
+        temperature 0.6, uses the top-k estimator instead (selection.py).
         """
         output, history, steering = source["output"], source["history"], self.steering
         teacher = await self._teacher_logprobs(output)
         turns = []
         for turn in history["turns"]:
-            if "end" not in turn:
-                turns.append({"d": 0.0})
-                continue
-            start, end = turn["start"], min(turn["end"], len(output.response_ids))
-            scores = sampled_scores(output.response_logprobs[start:end], teacher[start:end])
-            turns.append(turn_divergence(scores, output.response_ids[start:end], steering["action_weight"], steering["trim"]))
-        candidates = candidate_turns(output, history, steering["exclude_final_answer_turn"])
+            start, end = turn["start"], turn["end"]  # verl's response cap may cut the last turn short
+            student, teacher_turn = output.response_logprobs[start:end], teacher[start:end]
+            turns.append(turn_divergence(k1_scores(student, teacher_turn), output.response_ids[start:end],
+                                         student, teacher_turn, steering["action_weight"]))
+        candidates = restart_points(output, history, self.inference["max_tool_calls"], self.inference["max_assistant_turns"])
         return {**select_turn([turn["d"] for turn in turns], candidates, steering["selection_method"]), "turns": turns}
 
     async def _teacher_samples(self, restart, count):
         """`count` teacher turns at the restart state: (generated token IDs, finish reason) each.
 
-        The teacher sees its own system prompt, then the student's exact history tokens and
-        generation prompt (as in collection, where the teacher's chat is its system message plus
-        the student's messages). A turn may use the teacher's per-turn limit, but no more than
+        The teacher sees exactly the student's tokens: its system prompt, history and generation
+        prompt (as in collection). A turn may use the teacher's per-turn limit, but no more than
         the student's remaining token budget or verl's response cap.
         """
-        student_system = render_system(self.tokenizer, restart["messages"][0]["content"])
-        if restart["token_ids"][:len(student_system)] != student_system:
-            raise ValueError("The trajectory does not start with the rendered student system prompt")
         room = min(self.teacher["max_tokens_per_turn"], self.generated_budget - restart["budget"]["generated_tokens"],
                    self.config.actor_rollout_ref.rollout.response_length - restart["response_length"] - 1)
         if room < 1:
             raise ValueError("No token budget is left for a teacher turn")
         teacher = self.teacher
         payload = await self._teacher_request({
-            "prompt": self.teacher_system + restart["token_ids"][len(student_system):], "n": count, "max_tokens": room,
+            "prompt": restart["token_ids"], "n": count, "max_tokens": room,
             "temperature": teacher["temperature"], "top_p": teacher["top_p"], "top_k": teacher["top_k"],
             "return_token_ids": True})
         choices = sorted(payload["choices"], key=lambda choice: choice["index"])
@@ -369,7 +356,7 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         """Dense OPD: the teacher's log-probabilities for every rollout of a final group.
 
         The group is final, so the all-fail rollouts a guided group replaces are never scored. A
-        teacher's answer or a tool-provider failure has no student tokens and is not sent. Each
+        tool-provider failure has no student tokens and is not sent. Each
         scored rollout gets `extra_fields["opd"]`: the teacher's log-probability of every response
         token, and the group's scoring time. A request that still fails after its retries leaves
         the rollout with its outcome advantage only (`error`, counted by the trainer).
@@ -422,7 +409,7 @@ def assign_credit(rows, teacher_weight):
         sets = {}
         for index in indices:
             row = rows[index]
-            sets.setdefault(("teacher", row["teacher"]) if row["role"] in TEACHER_ROLES else row["role"], []).append(index)
+            sets.setdefault(("teacher", row["teacher"]) if row["role"] == "continuation" else row["role"], []).append(index)
         means = {}
         for key, members in sets.items():
             valid = [index for index in members if rows[index]["valid"]]
@@ -535,7 +522,7 @@ def guided_metrics(rows, credit, teacher_tokens):
     skipped = {row["uid"] for row in rows if row.get("skipped")}
     teachers = {}
     for row, (_, weight) in zip(rows, credit):
-        if row["role"] in TEACHER_ROLES and row["valid"]:
+        if row["role"] == "continuation" and row["valid"]:
             entry = teachers.setdefault((row["uid"], row["teacher"]), {"rewards": [], "weight": 0.0})
             entry["rewards"].append(row["reward"])
             entry["weight"] = max(entry["weight"], weight)

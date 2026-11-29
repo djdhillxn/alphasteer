@@ -73,8 +73,7 @@ def validate_config(config):
     counts(inference, "inference", ("max_tokens_per_turn", "max_generated_tokens", "max_tool_calls", "max_assistant_turns"))
     require(0 < inference.get("context_budget", inference["max_model_len"]) <= inference["max_model_len"],
             "inference.context_budget must be in (0, max_model_len]")
-    require(0 <= inference.get("top_logprobs", 0) <= 20, "inference.top_logprobs must be 0–20 (vLLM's limit)")
-    counts(tools, "tools", ("search_results", "max_queries", "reader_max_tokens", "reader_chunk_tokens",
+    counts(tools, "tools", ("search_results", "reader_max_tokens", "reader_chunk_tokens",
                             "search_timeout_seconds", "browse_timeout_seconds"))
     require(0 <= tools["reader_overlap_tokens"] < tools["reader_chunk_tokens"], "Reader overlap must be smaller than its chunk")
     if "baseline" in config:
@@ -94,11 +93,9 @@ def validate_config(config):
                 require(teacher[key] == judge[key], f"teacher and judge share one server but differ in {key}")
     if "steering" in config:
         steering = config["steering"]
-        require(steering["estimator"] in ("sampled", "topk"), "steering.estimator must be sampled or topk")
+        require(steering["estimator"] in ("k1", "topk"), "steering.estimator must be k1 or topk")
         require(steering["selection_method"] in ("drift_onset", "max"), "steering.selection_method must be drift_onset or max")
         require(0 <= steering["action_weight"] <= 1, "steering.action_weight must be in [0, 1]")
-        require(0 <= steering["trim"] < 0.5, "steering.trim must be in [0, 0.5)")
-        require(type(steering["exclude_final_answer_turn"]) is bool, "steering.exclude_final_answer_turn must be true/false")
         counts(steering, "steering", ("continuations", "workers"))
         require(0 < steering["acceptance_threshold"] <= 1, "steering.acceptance_threshold must be in (0, 1]")
 
@@ -204,6 +201,12 @@ def load_tokenizer(directory):
 # Endpoints
 # ---------------------------------------------------------------------------
 
+def logprob_tables(entries):
+    """vLLM `prompt_logprobs` entries -> one {token id: log-probability} table per position."""
+    return [{int(token): value["logprob"] if isinstance(value, dict) else value for token, value in (entry or {}).items()}
+            for entry in entries]
+
+
 def connect(factory):
     """A client for an online server, or None when nothing is listening there."""
     try:
@@ -243,6 +246,22 @@ class Endpoint:
         self.client.close()
         self.http.close()
 
+    def prompt_logprobs(self, prompt_ids, generated_ids, k):
+        """Top-k log-probabilities (plus the actual token's) at every generated position.
+
+        One prefill request on exactly this token sequence: the turn's saved prompt followed by
+        the tokens generated in it. vLLM returns log-probabilities for every prompt position; the
+        prompt part is dropped, so only generated tokens are scored.
+        """
+        body = {"model": self.settings["served_model"], "prompt": list(prompt_ids) + list(generated_ids),
+                "max_tokens": 1, "temperature": 0.0, "prompt_logprobs": k}
+        response = request_with_retries("prompt_logprobs", lambda: self.http.post(
+            self.root_url + "/v1/completions", json=body), self.retries)[0]
+        tables = logprob_tables(response.json()["choices"][0]["prompt_logprobs"][len(prompt_ids):])
+        if len(tables) != len(generated_ids) or any(token not in table for token, table in zip(generated_ids, tables)):
+            raise InfrastructureError("prompt_logprobs", "Log-probabilities are missing for generated tokens")
+        return tables
+
     def chat(self, messages, seed, max_tokens, final_turn=False, required_reasoning=None):
         """Generate one assistant turn within the same budget in both trace modes.
 
@@ -266,15 +285,13 @@ class Endpoint:
         if room < 1:
             return {"context_exhausted": True, "prompt_token_count": prompt["count"],
                     "tokenization_attempts": tokenization_attempts}
-        top = settings.get("top_logprobs", 0)
         options = {"model": settings["served_model"], "tools": TOOL_SCHEMAS, "tool_choice": "none" if final_turn else "auto",
                    "temperature": settings["temperature"], "top_p": settings["top_p"], "max_tokens": min(room, max_tokens),
-                   "seed": seed, "logprobs": True, "top_logprobs": top, "stream": False}
+                   "seed": seed, "logprobs": True, "stream": False}
         extras = {"top_k": settings["top_k"], "return_token_ids": True, "return_prompt_text": True,
-                  "chat_template_kwargs": template, "return_tokens_as_token_ids": bool(top)}
+                  "chat_template_kwargs": template}
         compact = settings.get("compact_trace", False)
         if compact:
-            options.pop("top_logprobs")
             options["logprobs"] = False
             extras = {"top_k": settings["top_k"], "chat_template_kwargs": template}
         response, attempts = request_with_retries("generate", lambda: self.client.chat.completions.create(
@@ -290,15 +307,9 @@ class Endpoint:
         ids, content = choice.get("token_ids"), (choice.get("logprobs") or {}).get("content")
         if not ids or not content or len(ids) != len(content) or raw.get("prompt_token_ids") != prompt["tokens"]:
             raise InfrastructureError("generate", "Server did not return aligned prompt/generated token IDs and log-probabilities")
-        step = {"request_options": {**options, **extras}, "response": raw,
+        return {"request_options": {**options, **extras}, "response": raw,
                 "raw_assistant_text": self.tokenizer.decode(ids, skip_special_tokens=False),
                 "tokenization_attempts": tokenization_attempts, "generation_attempts": attempts}
-        if top:
-            # vLLM spells each candidate as "token_id:N"; keep k ids and log-probs per position.
-            lists = [entry.pop("top_logprobs") or [] for entry in content]
-            step["top_logprobs"] = {"ids": [[int(item["token"].split(":", 1)[1]) for item in top_k] for top_k in lists],
-                                    "logprobs": [[round(item["logprob"], 5) for item in top_k] for top_k in lists]}
-        return step
 
 
 class Student(Endpoint):
@@ -371,6 +382,9 @@ def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None,
 
     `first_turn` numbers the first new turn: 0 for a fresh episode, s*+1 after a teacher turn.
     Budgets (generated tokens, tool calls, turns) count the whole trajectory, prefix included.
+    `required_reasoning` (the teacher's, after a teacher turn) is checked only in the first new
+    turn's prompt: a later FINAL_STEP message is a new user turn, and Qwen3's chat template then
+    drops the reasoning of every earlier assistant turn, as it does for any new question.
     """
     settings, started = config["inference"], time.monotonic()
     record["status"] = "running"
@@ -388,7 +402,8 @@ def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None,
                 record["messages"].append({"role": "user", "content": FINAL_STEP})
             before, call_started = len(record["messages"]), time.monotonic()
             result = model.chat(record["messages"], episode_seed(config["seed"], seed_key, record["attempt"], turn),
-                                min(remaining, settings["max_tokens_per_turn"]), final_turn, required_reasoning)
+                                min(remaining, settings["max_tokens_per_turn"]), final_turn,
+                                required_reasoning if turn == first_turn and not final_turn else None)
             if result.get("context_exhausted"):
                 record.update(status="context_budget_exhausted", next_prompt_token_count=result["prompt_token_count"])
                 break
@@ -429,18 +444,17 @@ def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None,
 
 
 def new_episode(config, task, attempt, retry=0):
-    """A fresh episode record: the student's system prompt (with its budgets) and the question.
+    """A fresh episode record: the system prompt and the bare question, as in WebExplorer.
 
-    Baseline collection and RL start every trajectory from this same state.
+    The chat template adds the tool definitions to the system message. Budgets are not announced;
+    when the tools run out, FINAL_STEP asks for the answer. Baseline collection, steering (student
+    and teacher) and RL all start from this state.
     """
-    settings = config["inference"]
-    system = (settings["system_prompt"] + f"\nYou have at most {settings['max_tool_calls']} tool calls. "
-              f"A search call may contain up to {config['tools']['max_queries']} queries. "
-              "When tools are exhausted, answer using the information already available.")
     # Reference answers stay in the artifact; only the question enters the prompt.
     return {"question_id": task["id"], "attempt": attempt, "retry": retry, "task": task,
             "created_at_utc": utc_now(), "final_answer": None, "turns": [],
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": task["question"]}],
+            "messages": [{"role": "system", "content": config["inference"]["system_prompt"]},
+                         {"role": "user", "content": task["question"]}],
             "tool_calls": 0, "generated_tokens": 0, "search_queries": 0}
 
 

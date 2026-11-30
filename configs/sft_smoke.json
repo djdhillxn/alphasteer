@@ -1,0 +1,30 @@
+{
+  "experiment": "deepforge_8b_sft_smoke",
+  "seed": 42,
+  "base_config": "configs/deepforge.json",
+  "sources": [
+    {
+      "alias": "smoke",
+      "kind": "interventions",
+      "run": "runs/deepforge-8b-smoke-steering"
+    }
+  ],
+  "heldout": {
+    "run": "runs/deepforge-8b-smoke-steering",
+    "size": 1
+  },
+  "data_output": "runs/deepforge-8b-sft-smoke",
+  "checkpoint_output": "checkpoints/deepforge-8b-sft-smoke",
+  "batch_size": 4,
+  "epochs": 1,
+  "learning_rate": 1e-05,
+  "weight_decay": 0.0,
+  "clip_grad": 1.0,
+  "lr_warmup_ratio": 0.05,
+  "lr_scheduler_type": "cosine",
+  "max_sequence_tokens": 32768,
+  "cpu_offload": true,
+  "save_every": 0,
+  "max_checkpoints": 2,
+  "keep_resume_checkpoints": false
+}

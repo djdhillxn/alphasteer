@@ -98,19 +98,21 @@ def verl_loss(model_output, data, dp_group=None):
 
 
 def group_batches(records, batch_size, seed, epoch):
-    """One epoch's optimizer steps: `batch_size` groups per step, in a seeded order.
+    """One epoch's optimizer steps: ceil(groups / batch_size) steps of about `batch_size` groups each.
 
     A group is a rescued branch, a candidate or an episode (training.py). The matched arms share
     their groups, so the same seed gives them the same steps over the same branches: the dense arm
-    supervises more turns per step, not more steps.
+    supervises more turns per step, not more steps. Step sizes differ by at most one group, so no
+    step is a small remainder that Adam would turn into a full-size update.
     """
     groups = {}
     for record in records:
         groups.setdefault(record["group"], []).append(record)
     keys = sorted(groups)
     order = torch.randperm(len(keys), generator=torch.Generator().manual_seed(seed + epoch)).tolist()
-    return [[record for i in order[start:start + batch_size] for record in groups[keys[i]]]
-            for start in range(0, len(keys), batch_size)]
+    steps = math.ceil(len(keys) / batch_size)
+    bounds = [step * len(keys) // steps for step in range(steps + 1)]
+    return [[record for i in order[bounds[step]:bounds[step + 1]] for record in groups[keys[i]]] for step in range(steps)]
 
 
 def make_batch(records, **meta):
@@ -186,6 +188,8 @@ def export_final_model(module, local_model, path, lineage):
             state[key] = state[key].to(torch.bfloat16)
         save_torch_state_dict(state, partial, max_shard_size="5GB")
         save_json(partial / "training_lineage.json", lineage)
+        if path.exists():  # an export from before a resume; this one supersedes it
+            shutil.rmtree(path)
         partial.rename(path)
     del state
     torch.distributed.barrier()
@@ -242,8 +246,13 @@ def run_training(config, resume_from=None):
         # Linear warmup over a share of the steps, at least one whenever the share is positive.
         warmup = math.ceil(config.get("lr_warmup_ratio", 0.0) * total_steps)
         save_every = config.get("save_every", 0)
+        # Fused log-probabilities (verl's torch backend) project the hidden states onto the vocabulary
+        # in 512-token float32 chunks. verl's unfused path without flash-attn (not installed) copies
+        # the full [tokens, 151,936] logits and runs a bf16 log-softmax one token row at a time in
+        # Python: tens of thousands of calls for a long turn, forward and backward.
         model = HFModelConfig(path=local_model, use_remove_padding=False, enable_gradient_checkpointing=True,
-                              override_config={"attn_implementation": "sdpa"})
+                              override_config={"attn_implementation": "sdpa"},
+                              use_fused_kernels=True, fused_kernel_options={"impl_backend": "torch"})
         # Native FSDP2 CPU offload keeps parameters, gradients, and Adam updates
         # on the CPU between GPU computations. Merely moving optimizer state
         # between batches still allocates Adam's moments on the GPU at step().

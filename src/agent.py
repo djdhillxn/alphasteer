@@ -22,7 +22,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from data import json_sha256, weights_identity, load_dataset, load_json, save_bytes, save_json, save_provenance
-from tools import InfrastructureError, REQUIRED_ENV, READER_PROMPT, TOOL_SCHEMAS, WebTools, request_with_retries, tool_environment
+from tools import (InfrastructureError, REQUIRED_ENV, READER_PROMPT, TOOL_SCHEMAS, WebTools, parse_call, request_with_retries,
+                   tool_environment)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,7 +74,7 @@ def validate_config(config):
     counts(inference, "inference", ("max_tokens_per_turn", "max_generated_tokens", "max_tool_calls", "max_assistant_turns"))
     require(0 < inference.get("context_budget", inference["max_model_len"]) <= inference["max_model_len"],
             "inference.context_budget must be in (0, max_model_len]")
-    counts(tools, "tools", ("search_results", "reader_max_tokens", "reader_chunk_tokens",
+    counts(tools, "tools", ("search_results", "reader_max_tokens", "reader_chunk_tokens", "reader_max_chunks",
                             "search_timeout_seconds", "browse_timeout_seconds"))
     require(0 <= tools["reader_overlap_tokens"] < tools["reader_chunk_tokens"], "Reader overlap must be smaller than its chunk")
     if "baseline" in config:
@@ -98,6 +99,15 @@ def validate_config(config):
         require(0 <= steering["action_weight"] <= 1, "steering.action_weight must be in [0, 1]")
         counts(steering, "steering", ("continuations", "workers"))
         require(0 < steering["acceptance_threshold"] <= 1, "steering.acceptance_threshold must be in (0, 1]")
+        # Top-k re-scores each turn's whole sequence on the student server, and vLLM rejects a prompt
+        # that fills its context (it needs room for one output token). A turn cut off at the agent's
+        # budget therefore needs a server limit above that budget.
+        require(steering["estimator"] != "topk" or inference.get("context_budget", inference["max_model_len"]) < inference["max_model_len"],
+                "steering.estimator topk needs inference.context_budget below max_model_len (full-context turns are re-scored)")
+    if "map" in config:
+        counts(config["map"], "map", ("trajectories", "teacher_turns", "continuations", "student_rollouts", "workers"))
+        require(type(config["map"]["turn_cap"]) is int and config["map"]["turn_cap"] >= 5,
+                "map.turn_cap must be an integer of at least 5 (the first three and last two eligible turns)")
 
 
 # ---------------------------------------------------------------------------
@@ -314,13 +324,15 @@ class Endpoint:
 
 
 class Student(Endpoint):
-    def __init__(self, config, directory):
+    def __init__(self, config, directory, tokenizer=None):
+        """`tokenizer` is the one a baseline already saved (steering); otherwise it is saved beside the run."""
         from huggingface_hub import snapshot_download
 
         models = config["models"]
         # vLLM reports what it loaded as the model's root: the checkpoint directory or the base model.
-        super().__init__(config["inference"], checkpoint_path(models) or models["student"], model_api_key(config, "student"))
-        if config["inference"].get("compact_trace"):
+        super().__init__(config["inference"], checkpoint_path(models) or models["student"], model_api_key(config, "student"),
+                         tokenizer)
+        if config["inference"].get("compact_trace") or tokenizer is not None:
             return
         try:
             snapshot_download(repo_id=models["student"], revision=models["student_revision"],
@@ -364,12 +376,8 @@ def run_tools(record, step, calls, web, max_tool_calls, stop):
             output = {"observation": {"error": "tool_budget_exhausted"}, "cache": [], "blocked": 0}
         else:
             record["tool_calls"] += 1
-            try:
-                arguments = json.loads(function["arguments"]) if isinstance(function["arguments"], str) else function["arguments"]
-            except (ValueError, TypeError):
-                output = {"observation": {"error": "invalid_arguments", "message": "Arguments must be valid JSON"}, "cache": [], "blocked": 0}
-            else:
-                output = web.execute(function["name"], arguments)
+            arguments, error = parse_call(function)
+            output = web.execute(function["name"], arguments) if error is None else {"observation": error, "cache": [], "blocked": 0}
         record["search_queries"] += output.get("search_queries", 0)
         step["tool_results"].append({"tool_call_id": call["id"], "name": function["name"],
                                      "seconds": time.monotonic() - started, **output})

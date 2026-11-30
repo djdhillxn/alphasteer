@@ -43,7 +43,8 @@ def run_chain(root, name):
         chain[run["stage"]] = directory
         if run["stage"] == "baseline":
             return chain
-        directory = inside(root, directory / (run["grades_directory"] if run["stage"] == "steering" else run["source_run"]))
+        # Steering and rescue-map runs point at their grading run; grading runs at their baseline.
+        directory = inside(root, directory / (run["grades_directory"] if "grades_directory" in run else run["source_run"]))
 
 
 def catalog(root):
@@ -83,7 +84,7 @@ def experiment(root, name):
             task = tasks.get(question_id, {})
             questions.append({"id": question_id, "attempt": attempt, "question": task.get("question", ""),
                               "category": f"{task['depth']}-hop" if task.get("depth") else None, "outcome": outcome,
-                              "selected_turn": candidate.get("selected_turn"), "turns": candidate.get("turns"),
+                              "selected_turn": candidate.get("steered_turn", candidate.get("selected_turn")), "turns": candidate.get("turns"),
                               "correct": candidate.get("correct"), "total": candidate.get("total")})
     return {"id": name, "questions": questions, "counts": dict(Counter(q["outcome"] for q in questions)),
             "paths": {stage: p.relative_to(root).as_posix() if p else None for stage, p in chain.items()},
@@ -168,6 +169,8 @@ def trajectory(root, name, question_id, attempt):
             "original_turns": transcript_turns(episode.get("turns", []), episode.get("messages", [])),
             "initial_prompt": (episode.get("turns") or [{}])[0].get("response", {}).get("prompt_text"),
             "grade": loaded["grade"], "selection": selection or None, "teacher": teacher,
+            # The turn the teacher wrote: s*, or the next-ranked turn when its turn at s* was rejected.
+            "steered_turn": (candidate.get("teacher_intervention") or {}).get("turn", selection.get("selected_turn")),
             "teacher_prompt": (candidate.get("teacher_intervention") or {}).get("response", {}).get("prompt_text"),
             "continuations": continuations, "validation": candidate.get("validation"), "candidate_status": candidate.get("status")}
 

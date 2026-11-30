@@ -1,5 +1,6 @@
 """Serper search and Jina + reader-model browsing, following WebExplorer/SSPO."""
 
+import json
 import os
 import time
 from datetime import datetime, timezone
@@ -91,6 +92,39 @@ def request_with_retries(service, operation, retries):
                 suffix = f": {attempt_info['detail']}" if detail else ""
                 raise InfrastructureError(service, f"{service} request failed (HTTP {status_code or 'unavailable'}){suffix}", attempts) from None
             time.sleep(min(2 ** index, 8))
+
+
+def argument_error(name, arguments):
+    """The observation for a call the tools reject before running it (a format error by the model), or None."""
+    if not isinstance(arguments, dict):
+        return {"error": "invalid_arguments", "message": "Arguments must be an object"}
+    if name == "search":
+        queries = arguments.get("queries")
+        if (set(arguments) != {"queries"} or not isinstance(queries, list) or not 1 <= len(queries) <= MAX_QUERIES
+                or not all(isinstance(query, str) and query.strip() for query in queries)):
+            return {"error": "invalid_arguments", "message": f"Supply 1–{MAX_QUERIES} nonempty queries"}
+        return None
+    if name == "browse":
+        url, query = arguments.get("url"), arguments.get("query")
+        if (set(arguments) != {"url", "query"} or not isinstance(url, str) or not public_url(url)
+                or not isinstance(query, str) or not query.strip()):
+            return {"error": "invalid_arguments", "message": "Supply an HTTP(S) URL and a nonempty query"}
+        return None
+    return {"error": "unknown_tool", "name": name}
+
+
+def parse_call(function):
+    """(arguments, None) for a tool call the tools accept, or (None, observation) for a format error.
+
+    `function` is a tool call's name and arguments as the server parsed them (a JSON string). The
+    rollout runs a call with it, and steering checks the teacher's calls with it before running them.
+    """
+    try:
+        arguments = json.loads(function["arguments"]) if isinstance(function["arguments"], str) else function["arguments"]
+    except (ValueError, TypeError):
+        return None, {"error": "invalid_arguments", "message": "Arguments must be valid JSON"}
+    error = argument_error(function["name"], arguments)
+    return (None, error) if error else (arguments, None)
 
 
 def blocked_source(rules, url, text=""):
@@ -215,8 +249,11 @@ class WebTools:
         tokens = encoding.encode(page["text"], disallowed_special=())
         size = self.settings["reader_chunk_tokens"]
         overlap = self.settings["reader_overlap_tokens"]
+        # A page beyond `reader_max_chunks` chunks is read only that far: a huge PDF or data dump
+        # would otherwise take one reader call per 95K tokens (no cached page needed more than 3).
+        read = min(len(tokens), size * self.settings["reader_max_chunks"])
         answers, references = [], [page_reference]
-        for start in range(0, len(tokens), size):
+        for start in range(0, read, size):
             text = encoding.decode(tokens[max(0, start - overlap):start + size])
             reader_request = {
                 **self.identity, "system_prompt": READER_PROMPT, "url": url, "query": query,
@@ -256,28 +293,15 @@ class WebTools:
             answers.append(result["answer"])
             references.append(reference)
         observation = {"url": url, "query": query, "excerpts": answers}
-        return {"observation": observation, "cache": references, "reader_chunks": len(answers), "blocked": 0}
+        return {"observation": observation, "cache": references, "reader_chunks": len(answers),
+                "page_truncated": read < len(tokens), "blocked": 0}
 
     def execute(self, name, arguments):
         """Run one tool call. Every output counts the sources withheld by the blocklist (`blocked`)."""
-        if not isinstance(arguments, dict):
-            return {"observation": {"error": "invalid_arguments", "message": "Arguments must be an object"}, "cache": [], "blocked": 0}
-        if name == "search":
-            queries = arguments.get("queries")
-            if (set(arguments) != {"queries"} or not isinstance(queries, list)
-                    or not 1 <= len(queries) <= MAX_QUERIES
-                    or not all(isinstance(query, str) and query.strip() for query in queries)):
-                return {"observation": {"error": "invalid_arguments", "message": f"Supply 1–{MAX_QUERIES} nonempty queries"},
-                        "cache": [], "blocked": 0}
-            return self.search(queries)
-        if name == "browse":
-            url, query = arguments.get("url"), arguments.get("query")
-            if (set(arguments) != {"url", "query"} or not isinstance(url, str) or not public_url(url)
-                    or not isinstance(query, str) or not query.strip()):
-                return {"observation": {"error": "invalid_arguments", "message": "Supply an HTTP(S) URL and a nonempty query"},
-                        "cache": [], "blocked": 0}
-            return self.browse(url, query)
-        return {"observation": {"error": "unknown_tool", "name": name}, "cache": [], "blocked": 0}
+        error = argument_error(name, arguments)
+        if error:
+            return {"observation": error, "cache": [], "blocked": 0}
+        return self.search(arguments["queries"]) if name == "search" else self.browse(arguments["url"], arguments["query"])
 
 
 def check_tools(config, directory, dry_run=False):

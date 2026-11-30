@@ -26,10 +26,12 @@ contested positions (0 if it has tokens but none are contested), which puts reas
 and answers on one scale without per-trajectory floors or hand-written masks.
 
 Turn divergence (slide 8): d_s = (1 − η)·d_reasoning + η·d_action when both segments exist,
-otherwise the segment that exists. Drift onset (slide 9), with floor b = min over candidate turns
-of d_s and d_0 = b:
-  δ_s = max(0, d_s − d_{s−1}),  w_s = 1 / (1 + Σ_{k<s} max(0, d_k − b)),  σ_s = w_s·δ_s,
-  s* = argmax_{s ∈ candidates} σ_s   (argmax d_s if every σ_s is zero).
+otherwise the segment that exists. Drift onset (slide 9) runs over the candidate turns C, with
+floor b = min_{k ∈ C} d_k and d_{s−1} the previous candidate's d (b before the first):
+  δ_s = max(0, d_s − d_{s−1}),  w_s = 1 / (1 + Σ_{k ∈ C, k<s} max(0, d_k − b)),  σ_s = w_s·δ_s,
+  s* = argmax_{s ∈ C} σ_s   (argmax d_s if every σ_s is zero).
+The other candidates, ranked after s*, are where steering falls back when the teacher's turn at s*
+is rejected.
 """
 
 import math
@@ -103,6 +105,17 @@ def token_roles(token_ids):
     return roles
 
 
+def well_formed(token_ids):
+    """A whole Qwen3 turn: one think block opened and closed, then the end of the turn.
+
+    A teacher turn must be one to steer (steering.py), and a turn must be one to be trained on
+    (training.py). A turn that is not, such as a tool call opened inside an unclosed think block, is
+    left out rather than taught.
+    """
+    ids = list(token_ids)
+    return bool(ids) and ids[0] == THINK_START and ids.count(THINK_START) == 1 and ids.count(THINK_END) == 1 and ids[-1] == IM_END
+
+
 def turn_divergence(scores, token_ids, student_logprobs, teacher_logprobs, action_weight):
     """d_s for one turn, with each segment's contested mean, plain mean and token counts."""
     roles = token_roles(token_ids)
@@ -133,26 +146,38 @@ def eligible_turns(turns, max_tool_calls, max_assistant_turns):
 
 
 def drift_onset(d, candidates):
-    """Turn drift δ, prefix trust w, and score σ for every turn (slide 9)."""
+    """Turn drift δ, prefix trust w, and score σ for every turn (slide 9).
+
+    Only candidate turns move the running previous d and the excess. A turn that is not a candidate
+    has no divergence of its own (no scored token, or the forced final step): it gets δ = σ = 0.
+    """
     d = [max(0.0, value) for value in d]
+    eligible = set(candidates)
     floor = min(d[i] for i in candidates) if len(candidates) > 1 else 0.0
     delta, w, sigma = [], [], []
     previous, excess = floor, 0.0
-    for value in d:
-        delta.append(max(0.0, value - previous))
+    for index, value in enumerate(d):
+        delta.append(max(0.0, value - previous) if index in eligible else 0.0)
         w.append(1.0 / (1.0 + excess))
         sigma.append(w[-1] * delta[-1])
-        excess += max(0.0, value - floor)
-        previous = value
+        if index in eligible:
+            excess += max(0.0, value - floor)
+            previous = value
     return {"floor": floor, "delta": delta, "w": w, "sigma": sigma}
 
 
 def select_turn(d, candidates, method):
-    """Pick s*: the drift-onset turn, or the most divergent turn for method "max"."""
+    """Pick s*: the drift-onset turn, or the most divergent turn for method "max".
+
+    `ranked` lists every candidate, s* first and then the others by the same rule (σ, then d, for
+    drift onset; d for "max"): the order in which steering falls back.
+    """
     scores = drift_onset(d, candidates)
     sigma = scores["sigma"]
     if method == "drift_onset" and max(sigma[i] for i in candidates) > 0:
         selected = max(candidates, key=lambda i: sigma[i])
     else:
         selected = max(candidates, key=lambda i: d[i])
-    return {"method": method, "candidates": candidates, "selected_turn": selected, "d": list(d), **scores}
+    key = (lambda i: (sigma[i], d[i])) if method == "drift_onset" else (lambda i: d[i])
+    ranked = [selected] + sorted((i for i in candidates if i != selected), key=key, reverse=True)
+    return {"method": method, "candidates": candidates, "selected_turn": selected, "ranked": ranked, "d": list(d), **scores}

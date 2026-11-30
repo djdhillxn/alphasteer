@@ -99,7 +99,7 @@ async function loadQuestion(q) {
   try {
     const data = await getJSON(`/api/trajectory?${params()}`);
     if (request !== state.request) return;
-    state.data = data; state.turn = data.selection?.selected_turn ?? 0;
+    state.data = data; state.turn = data.steered_turn ?? 0;
     renderDetail(); saveLocation();
   } catch (error) { if (request === state.request) $("#detail").innerHTML = notice(error.message); }
 }
@@ -122,7 +122,7 @@ function turnCard(t, kind="", note="") {
     ${rawCode((t.generation_prefix || "") + t.raw_text, "assistant-transcript")}</article>${following}`;
 }
 function timeline() {
-  const d = state.data, selected = d.selection?.selected_turn;
+  const d = state.data, selected = d.steered_turn;
   return `<nav class="timeline">${d.original_turns.map(t => `<button class="turn-button ${t.turn === selected ? "selected" : ""} ${t.turn === state.turn ? "inspected" : ""}" data-turn="${t.turn}">Turn ${t.turn + 1}${t.turn === selected ? " · teacher" : ""}</button>`).join('<span class="muted small">→</span>')}</nav>`;
 }
 function renderDetail() {
@@ -139,7 +139,7 @@ function renderDetail() {
   if (state.tab === "selection" && d.selection) loadTokens();
 }
 function renderTrajectories() {
-  const d = state.data, s = d.selection?.selected_turn;
+  const d = state.data, s = d.steered_turn;
   const context = d.initial_prompt ? rawDisclosure("Initial request · system prompt, tool definitions, question", d.initial_prompt) : "";
   if (s == null) return `${context}<section>${d.original_turns.map(t => turnCard(t)).join("")}${gradeSummary(d.grade, d.baseline?.status)}</section>`;
   const c = d.continuations[state.continuation], v = d.validation;
@@ -195,7 +195,7 @@ function renderSelection() {
   return `<p class="small muted">Estimator <strong>${escapeHTML(sel.estimator)}</strong> · method <strong>${escapeHTML(sel.method)}</strong> · action weight η = ${sel.action_weight} · floor b = ${num(sel.floor)}. Segment means are over contested tokens (either model below 0.99 on the generated token); d = (1−η)·reasoning + η·action; δ = max(0, d − previous d); w = prefix trust; σ = w·δ.</p>
     ${runSummary()}${chartSVG(sel)}
     <div class="scroll-table"><table id="metrics-table"><thead><tr><th>Turn</th><th>Eligible</th><th>Reasoning tokens (contested/all)</th><th>Action tokens (contested/all)</th><th>d reasoning</th><th>d action</th><th>d</th><th>δ</th><th>w</th><th>σ</th></tr></thead><tbody>${rows}</tbody></table></div>
-    <h3 style="margin-top:18px">Tokens of turn ${state.turn + 1}</h3><p class="small muted">Red: the teacher finds the student's token less likely than the student did; blue: more likely. Uncolored: uncontested, not in the turn's mean. Gray: control tokens (think tags, end of turn), not scored.</p>
+    <h3 style="margin-top:18px">Tokens of turn ${state.turn + 1}</h3><p class="small muted">${sel.estimator === "topk" ? "Red: the top-k reverse KL at the token's position (darker is larger; it is never negative)." : "Red: the teacher finds the student's token less likely than the student did; blue: more likely."} Uncolored: uncontested, not in the turn's mean. Gray: control tokens (think tags, end of turn), not scored.</p>
     <div id="token-info" class="token-info">Hover a token.</div><div id="tokens" class="token-text">Loading…</div>`;
 }
 async function loadTokens() {

@@ -26,13 +26,15 @@ class Teacher(Endpoint):
         super().__init__(teacher, teacher["model"], model_api_key(config, "teacher"), tokenizer)
 
 
-def score_turns(episode, teacher, student, estimator):
+def score_turns(episode, teacher, student, estimator, tables=False):
     """Per-token divergence of every turn of a saved episode, on exactly the student's context.
 
     Each turn is its saved prompt token IDs followed by the tokens the student generated, scored in
     one prefill request per model. k1 is always computed: it needs the student's saved log-probability
     of each generated token and the teacher's. "topk" also asks the student server for its own top-k
-    at the same positions (re-scoring the saved tokens, so generation never stores top-k).
+    at the same positions (re-scoring the saved tokens, so generation never stores top-k). `tables`
+    keeps both models' top-k tables as [token, log-probability] pairs, for estimators computed offline
+    (the rescue map's forward KL).
     """
     turns = []
     for turn in episode["turns"]:
@@ -50,5 +52,8 @@ def score_turns(episode, teacher, student, estimator):
             # Same model, same context: the re-scored log-probability of the generated token should
             # equal the one saved at generation (a check on the alignment of the two requests).
             scored["rescore_gap"] = max(abs(table[token] - lp) for token, table, lp in zip(ids, student_tables, student_logprobs))
+            if tables:
+                pairs = lambda rows: [[[token, round(value, 6)] for token, value in row.items()] for row in rows]
+                scored["tables"] = {"student": pairs(student_tables), "teacher": pairs(teacher_tables)}
         turns.append(scored)
     return turns

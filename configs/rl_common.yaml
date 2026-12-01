@@ -15,7 +15,7 @@ alphasteer:
   guided:                               # teacher-guided groups (src/guided.py); off for plain RLOO
     enable: false
     student_branches: 4                 # n_s retries from the restart state
-    teacher_turns: 1                    # m; 0 is the no-teacher restart control
+    teacher_turns: 1                    # m teacher turns per guided group
     continuations: 4                    # K per teacher turn; n_s + m * K = rollout.n
     teacher_coef: 1.0                   # beta on the teacher-imitation term; 0 = teacher turn as context only
     record_dir: null                    # one JSON per all-fail question and step
@@ -40,6 +40,12 @@ actor_rollout_ref:
     use_remove_padding: false
     override_config:
       attn_implementation: sdpa
+    # Log-probabilities and entropy in 512-token float32 chunks, as in SFT. Without flash-attn, verl's
+    # unfused path runs a bf16 log-softmax one token row at a time in Python, and its log-probs feed
+    # the PPO ratio and the importance weights against vLLM's.
+    use_fused_kernels: true
+    fused_kernel_options:
+      impl_backend: torch
   actor:
     strategy: fsdp2
     fsdp_config:

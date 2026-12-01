@@ -29,6 +29,7 @@ from uuid import uuid4
 from agent import FINAL_STEP, final_answer, new_episode, utc_now
 from data import load_dataset, load_json, save_json, save_provenance
 from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict, reference_answer
+from steering import teacher_problem
 from tools import TOOL_SCHEMAS, InfrastructureError, WebTools
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
@@ -184,8 +185,9 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
                 self.state.update(status="infrastructure_error", error=json.dumps(error.details, default=str))
                 continue
             if self.state["status"] is None:
-                # verl stopped the loop on its response-length cap (rollout.response_length).
-                self.state["status"] = "context_budget_exhausted"
+                # verl stopped the loop on its response-length cap (rollout.response_length): a turn
+                # that ended exactly there, or tool observations that did not fit.
+                self.state["status"] = "response_cap"
             output.extra_fields.update(self.state)
             # Restart points for guided groups. The guided worker removes them before the
             # trajectory is stored (the chat holds every tool observation).
@@ -221,18 +223,24 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
         self.restore(agent_data, self.restart)
         return AgentState.GENERATING
 
-    async def teacher_turn(self, restart, token_ids):
+    async def teacher_turn(self, restart, token_ids, finish_reason):
         """Append a teacher's turn (its exact tokens) to a restart state and run its tool calls.
 
-        Restart points always have tools available (`selection.eligible_turns`). The calls run
-        here, once, and the returned state ends after their observations, so every student
-        continuation of the teacher turn sees the same observations. The teacher's tokens are
-        context (mask 0); `teacher_span` gives their response positions so the trainer can find
-        them. A turn that calls no tool, or whose observations do not fit in the response budget,
-        returns {"dropped": "answered" | "response_budget"} instead. Tool-provider failures raise
-        InfrastructureError.
+        Restart points always have tools available (`selection.eligible_turns`). The turn must pass
+        collection's acceptance rule (`steering.teacher_problem`: complete, well formed, and valid
+        calls that fit the remaining budget); otherwise {"dropped": reason} comes back before any
+        tool runs. The calls run here, once, and the returned state ends after their observations,
+        so every student continuation of the teacher turn sees the same observations. The teacher's
+        tokens are context (mask 0); `teacher_span` gives their response positions so the trainer
+        can find them. A turn whose observations do not fit in the response budget returns
+        {"dropped": "response_budget"}. Tool-provider failures raise InfrastructureError.
         """
         self.state = self.new_state()
+        content, calls = await self.tool_parser.extract_tool_calls(token_ids, [tool.tool_schema for tool in self.tools.values()])
+        problem = teacher_problem(token_ids, finish_reason, [{"name": call.name, "arguments": call.arguments} for call in calls],
+                                  restart["budget"]["tool_calls"], self.max_tool_calls)
+        if problem:
+            return {"dropped": problem}
         agent_data = AgentData(messages=[], image_data=None, video_data=None, audio_data=None,
                                mm_processor_kwargs=None, metrics={}, request_id=uuid4().hex, tools_kwargs={})
         self.restore(agent_data, restart)
@@ -245,10 +253,7 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
         agent_data.assistant_turns += 1
         self.state["generated_tokens"] += len(token_ids)
         span = [start, len(agent_data.response_mask)]
-        content, agent_data.tool_calls = await self.tool_parser.extract_tool_calls(
-            token_ids, [tool.tool_schema for tool in self.tools.values()])
-        if not agent_data.tool_calls:
-            return {"dropped": "answered"}
+        agent_data.tool_calls = calls
         agent_data.messages.append(self._build_assistant_message(content, agent_data))
         if await self._handle_processing_tools_state(agent_data) == AgentState.TERMINATED:
             return {"dropped": "response_budget"}
@@ -274,20 +279,26 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
                 agent_data.response_logprobs = logprobs or []
             agent_data.user_turns += 1
             state["final_step"] = True
+        # verl checks its response cap only after a turn, so a turn could otherwise run past it.
+        room = self.response_length - len(agent_data.response_mask)
+        if room < 1:
+            state["status"] = "response_cap"
+            return AgentState.TERMINATED
         messages_before = len(agent_data.messages)
         # Where this turn starts: enough to rebuild the restart state before it (restart_state).
         turn = {"start": len(agent_data.response_mask), "messages": messages_before,
                 "user_turns": agent_data.user_turns, "assistant_turns": agent_data.assistant_turns,
                 "budget": {key: state[key] for key in BUDGET_KEYS}}
         self.turns.append(turn)
-        params = {**sampling_params, "max_tokens": min(self.turn_tokens, remaining)}
+        params = {**sampling_params, "max_tokens": min(self.turn_tokens, remaining, room)}
         next_state = await super()._handle_generating_state(agent_data, params, ignore_termination)
         turn.update(end=len(agent_data.response_mask), tool_call=next_state == AgentState.PROCESSING_TOOLS)
         generated = agent_data.response_ids
         state["generated_tokens"] += len(generated)
         if not generated or generated[-1] not in self.eos_ids:
-            # The turn hit its token limit before the end-of-turn token.
-            state["status"] = "response_length_limit"
+            # The turn hit its token limit before the end-of-turn token: verl's response cap when that
+            # was the tightest limit, else the per-turn or per-trajectory budget (as in collection).
+            state["status"] = "response_cap" if room < min(self.turn_tokens, remaining) else "response_length_limit"
             return AgentState.TERMINATED
         if len(agent_data.messages) == messages_before:
             # verl stopped before parsing the turn (its response-length cap); run() records it.

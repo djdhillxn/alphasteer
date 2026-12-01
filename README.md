@@ -39,7 +39,7 @@ Source pins and official split definitions are in [DATASETS.md](DATASETS.md).
 The DeepForge pool is one fixed order: 35,278 strict-English questions, one per seed entity,
 shuffled within each depth and interleaved so that every 20 rows hold depths 1–4 as 3/7/7/3
 (15/35/35/15). Each use reads its own range. Collection reads rows 0–1,499 (`--limit 1500`), and
-RL reads rows 3,000–9,999 in order (`configs/rl_data.json`), so the two share no question or seed
+RL reads rows 3,000–3,999 in order (`configs/rl_data.json`), so the two share no question or seed
 entity. [DATASETS.md](DATASETS.md#training-versus-evaluation-in-this-project) lists every range.
 
 ## Collect: baseline → grade → steer
@@ -213,14 +213,24 @@ state before s*:
 - 4 student branches;
 - 1 teacher turn, followed by 4 student continuations.
 
-Student tokens get leave-one-out advantages within their branch set. The teacher turn gets
-w = max(0, Q_teacher − V_student) and adds β · w · (its mean token NLL) to the loss, averaged over
-the questions of a mini-batch: SFT's loss, applied online. The teacher's tokens stay out of the
-student loss. The module docstring has the full method.
+The teacher turn must pass collection's acceptance rule: a complete, well-formed turn whose tool
+calls are valid and fit the remaining budget. A turn that fails it is resampled once, then dropped,
+and its slots become student branches.
 
-Two run configs share [configs/rl_common.yaml](configs/rl_common.yaml), which sets 8 rollouts per
-question, token-mean loss with truncated importance weights, lr 2e-6, 30 steps of 32 questions read
-in file order (the same questions for every arm), and the 2-GPU layout:
+Student tokens get leave-one-out advantages within their branch set. The teacher turn gets
+w = max(0, Q_teacher − V_student), set only when every continuation and every student branch has a
+valid outcome. It adds β · w · (its mean token NLL) to the loss, averaged over the questions of a
+mini-batch: SFT's loss, applied online. The teacher's tokens stay out of the student loss. The
+module docstring has the full method.
+
+Two run configs share [configs/rl_common.yaml](configs/rl_common.yaml). It sets:
+- 8 rollouts per question;
+- token-mean loss with truncated importance weights, and fused log-probabilities (as in SFT);
+- lr 2e-6;
+- 30 steps of 32 questions, read in file order (the same questions for every arm);
+- the 2-GPU layout.
+
+The two configs:
 - [configs/rl_rloo.yaml](configs/rl_rloo.yaml): plain RLOO (the baseline);
 - [configs/rl_guided.yaml](configs/rl_guided.yaml): RLOO plus guided groups.
 
@@ -236,45 +246,64 @@ The arms, in run order. Each is a config plus overrides, with its own `trainer.e
 | --- | --- | --- |
 | Plain RLOO | `rl_rloo` | `deepforge-8b-rloo` |
 | Guided (teacher turns imitated) | `rl_guided` | `deepforge-8b-guided` |
-| Student-only restarts | `rl_guided alphasteer.guided.teacher_turns=0 alphasteer.guided.student_branches=8` | `deepforge-8b-no-teacher` |
-| Teacher turns as context only | `rl_guided alphasteer.guided.teacher_coef=0` | `deepforge-8b-guided-context` |
-| RLOO at the guided arm's rollouts | `rl_rloo trainer.total_training_steps=N` (resumes plain RLOO) | `deepforge-8b-rloo` |
-| DAPO dynamic sampling | `rl_rloo algorithm.filter_groups.enable=true` | `deepforge-8b-dapo` |
+| Teacher turns as context only (β = 0) | `rl_guided alphasteer.guided.teacher_coef=0` | `deepforge-8b-guided-context` |
 
-**Matched rollouts.** The guided arm generates extra rollouts on its all-fail questions. After it
-finishes, sum `alphasteer/student_trajectories` over its steps and divide by 256 (one plain step),
-rounding up. That gives N. Rerun the plain RLOO command with `trainer.total_training_steps=N`: verl
-resumes from step 30 and continues in the same question order. Merge step 30 to `hf` first. The
-step-30 checkpoint stays on disk, because verl's retention list belongs to the process that wrote
-it. Then set `rl-rloo-ext` in `configs/eval.json` to step N.
+There is no separate student-only-restart arm. Each guided group already holds 4 student retries
+next to the teacher's 4 continuations from the same state, so the guided run measures teacher turn
+against retry itself (the signed lift Q − V).
 
-**DAPO.** verl evicts groups whose rewards are all equal and refills the batch with new
-questions, so this arm reads more questions per step. The RL file (DeepForge rows 3,000–9,999,
-7,000 questions) leaves room for that; the 30-step arms read its first 960.
+**Smoke test.** It runs on the base model, so it can run before the SFT checkpoint exists. Run one
+step of each config, then delete `checkpoints/smoke-*` and `runs/smoke-*`:
 
-**Budget.** Measure the time of plain RLOO's first three steps. If plain RLOO, guided and
-student-only restarts would together take more than 60 hours, every arm uses
-`trainer.total_training_steps=20`.
+```bash
+base=$HOME/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
+smoke="actor_rollout_ref.model.path=$base trainer.total_training_steps=1 data.train_batch_size=4 actor_rollout_ref.actor.ppo_mini_batch_size=4"
+PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_rloo $smoke trainer.experiment_name=smoke-rloo
+PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_guided $smoke trainer.experiment_name=smoke-guided
+```
+
+Expect `actor/teacher_loss` = 0 in the plain step and above 0 in the guided step, once a group was
+guided and its teacher turn steered. Record both steps' stage times and peak memory on both GPUs
+(the budget rule needs both arms), and the guided step's teacher drops and cap hits.
+[RL_PLAN](../markdowns/RL_PLAN.md) R1 lists the rest of the smoke checks.
+
+**Budget.** Time the first three steps of plain RLOO and of the guided arm. If the three arms
+would together take more than 60 hours, every arm uses `trainer.total_training_steps=20`.
 
 Metrics, besides verl's:
 - `alphasteer/root_accuracy` is the policy's unassisted accuracy on each step's new questions. It
-  counts its first rollouts, including the guided groups' failures and DAPO's evicted groups, so
-  every arm reports the same quantity.
-- `alphasteer/student_trajectories`, `answered`, `response_cap` (rollouts stopped at verl's
-  16,384-token response cap), `infrastructure_errors` and `tool_calls`.
-- `guided/*`: the all-fail and guided questions, the skips, teacher value Q and retry value V, their
-  signed lift, the teacher weight, and the share of guided groups with any gradient.
+  counts the policy's first rollouts, including the ones a guided group replaced, so every arm
+  reports the same quantity. `alphasteer/answered`, `response_cap` (stopped by verl's
+  16,384-token response cap), `infrastructure_errors`, `tool_calls` and `generated_tokens` describe
+  the same rollouts. `alphasteer/invalid_rows` is the share of the update's rows without a valid
+  outcome (a tool-provider or judge failure); they carry no gradient.
+- `compute/*`, for the compute table:
+  - student trajectories;
+  - freshly generated student tokens;
+  - judge calls;
+  - the teacher's scoring prefill and generated tokens.
+- `guided/*`:
+  - the all-fail and guided questions, and the skips by reason;
+  - the teacher turns dropped, by reason;
+  - comparisons left incomplete by an invalid rollout;
+  - teacher value Q, retry value V, and their signed lift;
+  - the applied teacher weight β·w, and the trained teacher tokens;
+  - cap hits of retries and of continuations;
+  - the share of guided groups with an active loss.
 - `actor/teacher_loss`. Each guided group is also saved as one JSON under `runs/<experiment>/guided/`.
 
 Before launching:
 - Launch from the repository root with `PYTHONPATH="$PWD/src"`; the configs resolve repository
   paths with `$PWD`, and verl's processes import our modules from there.
-- Export the tool credentials as for collection; rollouts search and browse live.
+- Export the tool credentials as for collection; rollouts search and browse live. If
+  `alphasteer/invalid_rows` exceeds 0.25, a provider or the judge is failing: stop the run, fix
+  the cause, and rerun the same command. verl resumes from the newest recovery checkpoint.
 - Two GPUs: the 8B policy trains and generates on one (FSDP2 keeps its training state in CPU
   memory), and the Qwen3-32B judge and teacher has the other.
-- Disk: each recovery checkpoint is ~98 GB, and verl keeps the newest two. Once an arm's final step
-  is merged to `hf`, delete its `global_step_*/actor` directories. Keep plain RLOO's until its
-  extension has run.
+- Disk: each recovery checkpoint is ~98 GB, and verl keeps the newest two, so the three arms
+  would keep ~590 GB of the 1,000 GB disk. After each arm, merge its final step to `hf` (see
+  Evaluation), check that it loads, and delete its `global_step_*/actor` directories before the
+  next arm starts.
 
 Every RL arm initializes from the intervention-only SFT export and records its weight digest in
 `checkpoints/<experiment>/lineage.json`. Training uses DeepForge only. verl's required validation
@@ -298,40 +327,53 @@ python src/main.py download --dataset frames
 python src/main.py evaluate --model qwen3-8b --dry-run
 ```
 
-| Paper column | Population | Attempts per row |
-| --- | --- | ---: |
-| BrowseComp-EN | 1,266 English test questions | 5,064 |
-| GAIA-103 | 103 pinned text-only validation questions | 412 |
-| FRAMES | 824 test questions, open web | 3,296 |
+| Paper column | Population | Draws per question | Attempts per row |
+| --- | --- | ---: | ---: |
+| BrowseComp-EN | 1,266 English test questions | 1 | 1,266 |
+| GAIA-103 | 103 pinned text-only validation questions | 4 | 412 |
+| FRAMES | 824 test questions, open web | 2 | 1,648 |
+
+A row is 3,326 attempts. On a hard set, more questions narrow the interval more than more draws do
+at the same cost, so BrowseComp runs every question once. GAIA, the smallest set, gets four draws.
 
 The dry run marks each local release as prepared or missing. Each policy sees the question
 and the same search, browse and reader tools. The budget is 32,768 context tokens, 24,576
-generated tokens, 4,096 per turn, 64 turns and 40 tool calls. Four draws use thinking enabled,
+generated tokens, 4,096 per turn, 64 turns and 40 tool calls. Every draw uses thinking enabled,
 temperature 0.6, top-p 0.95, top-k 20 and common seeds per question, attempt and turn.
 Qwen3-32B grades the final answer with BrowseComp's official grader template (simple-evals), on every
 benchmark, at temperature zero with thinking off.
 
 **Development.** Start the policy and shared judge in separate terminals, then run the fixed
-50-question FRAMES panel from a third. Substitute the same row name in both policy commands.
+50-question panels from a third. Substitute the same row name in every policy command.
 
 ```bash
-python src/main.py serve --model qwen3-8b                     # GPU 0, terminal 1
-python src/main.py serve-teacher                              # GPU 1, terminal 2
-python src/main.py evaluate --model qwen3-8b --set frames-dev # terminal 3
+python src/main.py serve --model qwen3-8b                          # GPU 0, terminal 1
+python src/main.py serve-teacher                                   # GPU 1, terminal 2
+python src/main.py evaluate --model qwen3-8b --set frames-dev      # terminal 3
+python src/main.py evaluate --model qwen3-8b --set browsecomp-dev
 python src/main.py eval-report --set frames-dev
+python src/main.py eval-report --set browsecomp-dev
 ```
 
-The panel uses one attempt on the 50 previously explored IDs. Its outputs and tool cache live in
-`runs/eval-dev/`. A row's `profile.json` records elapsed time, newly graded attempts/hour, disk
-growth, provider failures and peak sampled GPU memory. The report includes search queries,
-reader chunks and cache usage per attempt. For a first cost estimate, divide 8,772 by measured
-graded attempts/hour and budget separately for API calls. Full BrowseComp may run longer than
-the development panel.
+Each panel uses one attempt per question:
+- `frames-dev`: the 50 previously explored FRAMES IDs.
+- `browsecomp-dev`: 50 BrowseComp test questions, seeded and stratified by topic. It is a timing
+  panel only. It prices the costliest set and decides nothing about the method.
+
+Their outputs and tool cache live in `runs/eval-dev/`. A row's `profile.json` records elapsed
+time, newly graded attempts/hour, disk growth, provider failures and peak sampled GPU memory. The
+report includes search queries, reader chunks and cache usage per attempt.
+
+For a first cost estimate of a row, divide its 1,266 BrowseComp attempts by the BrowseComp
+panel's graded attempts/hour, and its other 2,060 attempts by the FRAMES panel's rate. Budget API
+calls separately. If BrowseComp proves cheap enough for more draws, raise its `attempts` in
+[configs/eval.json](configs/eval.json) before the first paper row runs: every row must use the
+same draws.
 
 **Paper run.** Select a checkpoint row in [configs/eval.json](configs/eval.json). SFT uses its
-`final/` export. Every RL arm uses its final step: 30 under the default budget (20 if the budget
-rule applied), and N for `rl-rloo-ext` (RL, matched rollouts). Export each chosen actor once, for
-example:
+`final/` export. Every RL arm uses its final step: 30 under the default budget, or 20 if the
+budget rule applied (then change the RL rows' `global_step_30`). Export each chosen actor once,
+for example:
 
 ```bash
 step=checkpoints/deepforge-8b-guided/global_step_30
@@ -351,10 +393,10 @@ Finished attempts and their grades persist on disk. An interrupted generation re
 same seed. For smaller smoke runs supply a separate `--output`.
 
 **Paper output.** `runs/eval/paper_main.csv` has one row per completed checkpoint and three
-numeric accuracy percentages, ready to import into an ACL table. Avg@4 averages four binary
-correctness verdicts per question, then averages questions. A budget-exhausted answerless
-attempt earns zero. A pending retry or judge error leaves the cell incomplete. `report.md`
-shows progress. `report.json` includes Pass@4, question-bootstrap 95% intervals, paired
+numeric accuracy percentages, ready to import into an ACL table. Avg@k averages a question's k
+binary correctness verdicts (k is the set's draws), then averages questions; at k = 1 it is plain
+accuracy. A budget-exhausted answerless attempt earns zero. A pending retry or judge error leaves
+the cell incomplete. `report.md` shows progress. `report.json` includes Pass@k, question-bootstrap 95% intervals, paired
 differences, group breakdowns, the 774-question FRAMES sensitivity result, and provenance.
 The CSV requires all three complete populations and comparable protocols. Paired differences
 use the same IDs, reader and settings. The dense comparison also checks the rescued-branch digest.

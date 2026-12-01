@@ -28,7 +28,20 @@
       "expected_rows": 1266,
       "url": "https://openaipublic.blob.core.windows.net/simple-evals/browse_comp_test_set.csv",
       "source_sha256": "7b24471cd5b3eb2a46830a14802b5c029ea62f488ff75a0f88af7923d1454abf",
-      "decoder_reference": "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py"
+      "decoder_reference": "https://github.com/openai/simple-evals/blob/652c89d0ca9df547706735883097e9537d40dc47/browsecomp_eval.py",
+      "subsets": {
+        "dev50": {"split": "test", "ids": [
+          "browsecomp:4", "browsecomp:13", "browsecomp:51", "browsecomp:110", "browsecomp:112", "browsecomp:122",
+          "browsecomp:130", "browsecomp:153", "browsecomp:177", "browsecomp:189", "browsecomp:296", "browsecomp:317",
+          "browsecomp:333", "browsecomp:406", "browsecomp:412", "browsecomp:455", "browsecomp:496", "browsecomp:504",
+          "browsecomp:584", "browsecomp:588", "browsecomp:618", "browsecomp:624", "browsecomp:663", "browsecomp:691",
+          "browsecomp:707", "browsecomp:758", "browsecomp:763", "browsecomp:771", "browsecomp:773", "browsecomp:786",
+          "browsecomp:850", "browsecomp:862", "browsecomp:864", "browsecomp:885", "browsecomp:887", "browsecomp:894",
+          "browsecomp:912", "browsecomp:929", "browsecomp:935", "browsecomp:960", "browsecomp:1037", "browsecomp:1085",
+          "browsecomp:1109", "browsecomp:1127", "browsecomp:1163", "browsecomp:1165", "browsecomp:1203", "browsecomp:1208",
+          "browsecomp:1248", "browsecomp:1257"
+        ]}
+      }
     },
     "gaia": {
       "name": "gaia",

@@ -2,7 +2,7 @@
   "base_config": "configs/deepforge.json",
   "train": {
     "offset": 3000,
-    "limit": 7000
+    "limit": 1000
   },
   "output": "runs/rl-data/deepforge-rl"
 }

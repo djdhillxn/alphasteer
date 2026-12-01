@@ -40,7 +40,7 @@ own range of it, and the SFT and RL ranges share no question or seed entity:
 | SFT collection | 0–1,499 | 225/525/525/225 |
 | SFT collection extension, if needed | 1,500–1,999 | 75/175/175/75 |
 | Unused | 2,000–2,999 | 150/350/350/150 |
-| RL file (`configs/rl_data.json`), read in order; each 30-step arm uses rows 3,000–3,959 | 3,000–9,999 | 1,050/2,450/2,450/1,050 |
+| RL file (`configs/rl_data.json`), read in order; each 30-step arm uses rows 3,000–3,959 | 3,000–3,999 | 150/350/350/150 |
 
 Every range has the same depth mix. No stage selects questions by depth or difficulty: depth
 labels the length of the synthesis path, not how hard a question is for a given model.

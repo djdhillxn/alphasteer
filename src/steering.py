@@ -31,7 +31,7 @@ from agent import (UNFINISHED, Student, assistant_message, attempt_key, connect,
                    run_tools, utc_now, validate_config)
 from data import load_json, read_jsonl, save_bytes, save_json, save_provenance
 from grading import Judge, grade
-from selection import eligible_turns, select_turn, turn_divergence, well_formed
+from selection import TOOL_CALL, eligible_turns, select_turn, turn_divergence, well_formed
 from teacher import Teacher, score_turns
 from tools import InfrastructureError, WebTools, parse_call
 
@@ -112,24 +112,25 @@ def score_and_select(config, episode, teacher, student, tables=False):
     return cost, selection
 
 
-def teacher_problem(choice, message, tool_calls_before, max_tool_calls):
-    """Why a teacher turn cannot steer, or None.
+def teacher_problem(token_ids, finish_reason, calls, tool_calls_before, max_tool_calls):
+    """Why a teacher turn cannot steer, or None. Collection and guided RL groups share this rule.
 
-    The turn must be complete and well formed, and call the tools validly within the student's
-    remaining budget. An answer or a cut-off turn gives the student nothing to continue from (in the
-    midterm runs, direct teacher answers were accepted 2 times out of 90). A malformed or over-budget
-    call would run its continuations only to be left out of SFT (training.target_problem).
+    `calls` are the turn's parsed tool calls as {"name", "arguments"}. The turn must be complete and
+    well formed, every <tool_call> in it must have parsed, and its calls must be valid and fit the
+    student's remaining budget. An answer or a cut-off turn gives the student nothing to continue
+    from (in the midterm runs, direct teacher answers were accepted 2 times out of 90). A malformed or
+    over-budget call would run its continuations only to be left out of SFT (training.target_problem),
+    or in RL earn imitation weight for a call the tools rejected.
     """
-    if choice["finish_reason"] == "length":
+    if finish_reason == "length":
         return "cut_off"
-    calls = message.get("tool_calls") or []
     if not calls:
         return "no_tool_call"
-    if not well_formed(choice["token_ids"]):
+    if not well_formed(token_ids) or list(token_ids).count(TOOL_CALL) != len(calls):
         return "malformed_turn"
     if tool_calls_before + len(calls) > max_tool_calls:
         return "tool_budget_exhausted"
-    errors = [parse_call(call["function"])[1] for call in calls]
+    errors = [parse_call(call)[1] for call in calls]
     return next((error["error"] for error in errors if error), None)
 
 
@@ -151,7 +152,8 @@ def teacher_attempt(config, teacher, prefix, turn, seed):
     if result["response"]["prompt_token_ids"] != prefix["prompt_token_ids"]:
         raise ValueError(f"Turn {turn}: the teacher's rendered prompt differs from the student's saved prompt")
     choice = result["response"]["choices"][0]
-    problem = teacher_problem(choice, assistant_message(choice["message"]), prefix["tool_calls"], settings["max_tool_calls"])
+    calls = [call["function"] for call in choice["message"].get("tool_calls") or []]
+    problem = teacher_problem(choice["token_ids"], choice["finish_reason"], calls, prefix["tool_calls"], settings["max_tool_calls"])
     if problem:
         return None, {"turn": turn, "reason": problem, "finish_reason": choice["finish_reason"],
                       "raw_assistant_text": result["raw_assistant_text"], "usage": result["response"].get("usage")}

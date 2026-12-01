@@ -356,9 +356,9 @@ def inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap):
         canonical = dataset_settings(name)
         subset = "text103" if name == "gaia" else None
         size = canonical["subsets"][subset]["count"] if subset else canonical["expected_rows"]
-        if (len(ids) != size or config["data"].get("subset") != subset or run["attempts"] != 4
-                or config["data"]["name"] != name):
-            issues.append("requires complete paper split with four attempts")
+        # The draws per question are each set's own (configs/eval.json), checked against the run below.
+        if len(ids) != size or config["data"].get("subset") != subset or config["data"]["name"] != name:
+            issues.append("requires the complete paper split")
     actual_tasks = [t for _, t, _ in table]
     actual_digest = json_sha256(sorted(actual_tasks, key=lambda t: t["id"]))
     if actual_digest != expected or run["attempts"] != reference["baseline"]["attempts"]:

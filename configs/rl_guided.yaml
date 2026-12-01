@@ -7,8 +7,6 @@
 # Variants, as command-line overrides (give each its own trainer.experiment_name):
 #   teacher turns imitated (default)   alphasteer.guided.teacher_coef=1.0
 #   teacher turns as context only      alphasteer.guided.teacher_coef=0 trainer.experiment_name=deepforge-8b-guided-context
-#   student-only restarts              alphasteer.guided.teacher_turns=0 alphasteer.guided.student_branches=8
-#                                      trainer.experiment_name=deepforge-8b-no-teacher
 
 hydra:
   searchpath:

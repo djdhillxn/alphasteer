@@ -5,21 +5,22 @@ Such a group is replaced by a guided group, built where the student went wrong. 
 real outcomes is guided: a tool-provider failure or a judge error is no outcome, and the question
 may well be solvable, so such a group keeps its rollouts (the invalid ones train nothing).
 
-1. Restart point. One failed rollout τ is picked at random among those with a candidate turn.
-   The Qwen3-32B teacher scores every token the student generated in τ, on exactly the student's
-   context (one prompt-logprobs request), and the steering rule of SFT collection picks the turn
-   s* (`selection.py`: per-turn divergence, then drift onset, with the collection config's
-   `steering` settings). The restart state h is τ before turn s*: its tokens, chat, turn
-   counters and the budgets it used.
+1. Restart point. One failed rollout τ is drawn among those with a candidate turn (a draw seeded
+   by the question and step). The Qwen3-32B teacher scores every token the student generated in
+   τ, on exactly the student's context (one prompt-logprobs request), and the steering rule of SFT
+   collection picks the turn s* (`selection.py`: per-turn divergence, then drift onset, with the
+   collection config's `steering` settings). The restart state h is τ before turn s*: its tokens,
+   chat, turn counters and the budgets it used.
 
 2. Group: n = n_s + m·K rollouts from h replace the n failed ones (the configs use 4 + 1·4). τ
    itself is not a member: it was picked because it failed, so its reward would bias every baseline.
    - n_s student branches: the student writes turn s* itself and continues.
    - m teacher turns, sampled at h on exactly the student's context (its own system prompt and
-     history), as in collection. Restart points are turns with tools still available, and a
-     teacher turn must call a tool: its tools run once and K student continuations start after
-     its observations. A teacher turn that answers or is cut off is resampled once (collection's
-     rule); if it still does not call a tool, or its tools fail, or its observations overflow the
+     history), as in collection. Restart points are turns with tools still available. A teacher
+     turn must pass collection's acceptance rule (`steering.teacher_problem`: a complete, well-formed
+     turn whose tool calls are valid and fit the remaining budget); its tools then run once and K
+     student continuations start after its observations. A turn that fails the rule is resampled
+     once, as in collection; if it fails again, or its tools fail, or its observations overflow the
      response budget, it is dropped and its K slots become student branches.
 
 3. Credit, with rewards R in {0, 1} (the restored prefix and the teacher's turn are context, mask 0):
@@ -28,7 +29,9 @@ may well be solvable, so such a group keeps its rollouts (the invalid ones train
    - teacher turn j        w_j  = max(0, Q_j − V_S)
      Q_j is the mean reward of teacher turn j's continuations and V_S the mean over the student
      branches: the advantage of the teacher's move over the student's own at h, never negative.
-     In all-fail groups the branches rarely succeed, so w_j is mostly Q_j.
+     In all-fail groups the branches rarely succeed, so w_j is mostly Q_j. It is set only when
+     every continuation of j and every student branch has an outcome (no provider or judge
+     failure): otherwise one success against one failure could give a full weight.
 
 4. Loss. The student's own tokens get verl's clipped RLOO loss (token mean over student tokens).
    Each teacher turn adds SFT's loss on that turn, weighted by w_j:
@@ -66,7 +69,6 @@ from tools import InfrastructureError
 from verl.experimental.agent_loop.agent_loop import DictConfigWrap, ToolListWrap
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ, AgentLoopWorkerTQ, PPOTrainerSync
 from verl.trainer.ppo.v1.agent_loop_tq import apply_greedy_sampling_params
-from verl.trainer.ppo.v1.replay_buffer import DAPO_FILTERED_REWARD_COUNTS_KEY
 from verl.utils.metric import AggregationType, Metric
 from verl.workers import engine_workers
 from verl.workers.utils.losses import ppo_loss
@@ -74,6 +76,9 @@ from verl.workers.utils.padding import no_padding_2_padding
 
 
 logger = logging.getLogger(__name__)
+# A dropped teacher turn is resampled once unless its tools failed or its observations overflowed
+# the response budget: every other reason is steering.teacher_problem's, which collection resamples.
+NOT_RESAMPLED = {"tools_failed", "response_budget"}
 
 
 def check_settings(config):
@@ -84,13 +89,14 @@ def check_settings(config):
     # so verl's own pass must be the same estimator; any other name would be silently overridden.
     if config.algorithm.adv_estimator != "rloo":
         raise ValueError("AlphaSteerTrainer's credit is RLOO: set algorithm.adv_estimator to rloo")
+    # step_metrics counts every question's first rollouts, which dynamic group filtering would evict.
+    if (config.algorithm.get("filter_groups") or {}).get("enable", False):
+        raise ValueError("Dynamic group filtering (DAPO) is not part of these runs")
     if not guided.enable:
         return settings
     reward_model = config.reward.reward_model
     if not (reward_model.enable and reward_model.enable_resource_pool):
         raise ValueError("The teacher is the judge's Qwen3-32B server: serve the reward model on its own GPU")
-    if (config.algorithm.get("filter_groups") or {}).get("enable", False):
-        raise ValueError("Guided groups and DAPO dynamic sampling are separate arms")
     n_s, m, k = guided.student_branches, guided.teacher_turns, guided.continuations
     if n_s < 2 or m < 0 or (m > 0 and k < 2) or guided.teacher_coef < 0:
         raise ValueError("Guided groups need at least 2 student branches, at least 2 continuations per teacher turn, "
@@ -131,8 +137,7 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         self.guided = settings.guided
         collection = load_json(ROOT / settings.base_config)
         self.steering, self.teacher, self.inference = collection["steering"], collection["teacher"], collection["inference"]
-        self.generated_budget = self.inference["max_generated_tokens"]
-        self.eos_ids = {self.tokenizer.convert_tokens_to_ids(token) for token in ("<|im_end|>", "<|endoftext|>")}
+        self.seed, self.generated_budget = collection["seed"], self.inference["max_generated_tokens"]
 
     async def _agent_loop_postprocess(self, output, validate, **kwargs):
         """Judge a finished training trajectory and return it to `_run_prompt` instead of storing it."""
@@ -201,7 +206,8 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         if any(output.reward_score for output in outputs):
             return sessions
         uid, settings = prompt["uid"], self.guided
-        record = {"uid": uid, "question_id": prompt["extra_info"]["question_id"], "step": int(trajectory["step"]),
+        question_id, step = prompt["extra_info"]["question_id"], int(trajectory["step"])
+        record = {"uid": uid, "question_id": question_id, "step": step,
                   "standard": [{"status": output.extra_fields["status"], "final_answer": output.extra_fields["final_answer"]}
                                for output in outputs]}
         if any(output.extra_fields["status"] == "infrastructure_error"
@@ -212,7 +218,8 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                                       self.inference["max_assistant_turns"])]
         if not sources:
             return self._skip(sessions, record, "no_candidate_turn")
-        record["source"] = random.Random(uid).choice(sources)
+        # Seeded by the question and step (verl's uid is new in every run), so a rerun draws the same source.
+        record["source"] = random.Random(f"{self.seed}:{question_id}:{step}").choice(sources)
         source = sessions[record["source"]]
         try:
             selection = await self._select(source)
@@ -227,14 +234,14 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         # branches, so the group keeps its n rollouts.
         turns = await asyncio.gather(*[self._teacher_members(restart, token_ids, finish_reason, j)
                                        for j, (token_ids, finish_reason) in enumerate(samples)])
-        # A teacher turn without a tool call (an answer, or cut off) is resampled once, as in collection.
-        retry = [j for j, (entry, _) in enumerate(turns) if entry.get("dropped") in ("answered", "cut_off")]
+        # A teacher turn that collection would reject is resampled once, as in collection.
+        retry = [j for j, (entry, _) in enumerate(turns) if entry.get("dropped") and entry["dropped"] not in NOT_RESAMPLED]
+        again = []
         if retry:
             try:
                 again = await self._teacher_samples(restart, len(retry))
             except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as error:
                 logger.warning(f"Teacher resample for uid={uid} failed: {error!r}")
-                again = []
             redone = await asyncio.gather(*[self._teacher_members(restart, token_ids, finish_reason, j)
                                             for j, (token_ids, finish_reason) in zip(retry, again)])
             for j, (entry, added) in zip(retry, redone):
@@ -244,10 +251,19 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         members = [(restart, {"role": "student"})] * (len(sessions) - len(members)) + members
 
         guided = await self._sessions(prompt, params, trajectory, trace, [state for state, _ in members])
+        # The group's accounting for step_metrics, carried by its first member: the replaced roots
+        # (the policy's own unassisted rollouts), the teacher's tokens, and why teacher turns dropped.
+        output = source["output"]
+        accounting = {"roots": [{key: root.extra_fields.get(key) for key in ("status", "tool_calls", "generated_tokens")}
+                                for root in outputs],
+                      "teacher_prefill": len(output.prompt_ids) + len(output.response_ids),
+                      "teacher_generated": sum(len(token_ids) for token_ids, _ in samples + again),
+                      "teacher_drops": [entry["dropped"] for entry in record["teacher"] if "dropped" in entry]}
+        record.update({key: value for key, value in accounting.items() if key != "roots"})
         record["members"] = []
-        for session, (_, role) in zip(guided, members):
+        for index, (session, (_, role)) in enumerate(zip(guided, members)):
             extra = session["output"].extra_fields
-            extra["guided"] = {**role, "turn": selection["selected_turn"]}
+            extra["guided"] = {**role, "turn": selection["selected_turn"], **(accounting if index == 0 else {})}
             record["members"].append({**role, "status": extra["status"], "final_answer": extra["final_answer"],
                                       "reward": session["output"].reward_score,
                                       "judge_error": extra.get("reward_extra_info", {}).get("judge_error")})
@@ -256,19 +272,16 @@ class GuidedAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
 
     async def _teacher_members(self, restart, token_ids, finish_reason, j):
         """(record entry, trajectories) of teacher turn j: K continuations, or none if it is dropped."""
-        settings = self.guided
         entry = {"text": self.tokenizer.decode(token_ids, skip_special_tokens=False), "tokens": len(token_ids)}
-        if finish_reason != "stop" or not token_ids or token_ids[-1] not in self.eos_ids:
-            return {**entry, "dropped": "cut_off"}, []
         try:
             # Its own agent loop: teacher_turn keeps the trajectory's budgets on the loop object.
-            after = await self._agent_loop().teacher_turn(restart, token_ids)
+            after = await self._agent_loop().teacher_turn(restart, token_ids, finish_reason)
         except InfrastructureError as error:
             return {**entry, "dropped": "tools_failed", "error": str(error)}, []
         if "dropped" in after:
             return {**entry, **after}, []
         role = {"teacher": j, "teacher_span": after["teacher_span"]}
-        return entry, [(after, {"role": "continuation", **role})] * settings.continuations
+        return entry, [(after, {"role": "continuation", **role})] * self.guided.continuations
 
     def _skip(self, sessions, record, reason):
         """Keep an all-fail group as it is (it trains nothing) and record why it was not guided."""
@@ -379,7 +392,8 @@ def assign_credit(rows):
     A row's advantage is its reward minus the mean of the other valid rows of its set
     (leave-one-out, as RLOO); it is 0 if the row is invalid or alone. Invalid rows (a failed
     tool provider or judge) are no outcome at all, so they are left out of every mean.
-    Teacher turn j gets w_j = max(0, Q_j − V_S), once, on its first valid trajectory.
+    Teacher turn j gets w_j = max(0, Q_j − V_S), once, on its first trajectory, and only when
+    every trajectory of both sets is valid: imitation weight needs the full comparison.
     """
     credit = [(0.0, 0.0)] * len(rows)
     questions = {}
@@ -399,10 +413,10 @@ def assign_credit(rows):
             if len(valid) > 1:
                 for index in valid:
                     credit[index] = (rows[index]["reward"] - (total - rows[index]["reward"]) / (len(valid) - 1), 0.0)
+        complete = lambda key: key in sets and all(rows[index]["valid"] for index in sets[key])
         for key, members in sets.items():
-            valid = [index for index in members if rows[index]["valid"]]
-            if key[0] == "teacher" and valid and means.get("student") is not None:
-                credit[valid[0]] = (credit[valid[0]][0], max(0.0, means[key] - means["student"]))
+            if key[0] == "teacher" and complete(key) and complete("student"):
+                credit[members[0]] = (credit[members[0]][0], max(0.0, means[key] - means["student"]))
     return credit
 
 
@@ -462,10 +476,12 @@ class AlphaSteerTrainer(PPOTrainerSync):
                                                          data["rm_scores"].unbind())):
             padding = batch.tags[index].get("is_padding", False)
             role = {"role": "padding"} if padding else (extra.get("guided") or {"role": "standard"})
-            valid = not padding and extra.get("status") != "infrastructure_error" and not (
-                extra.get("reward_extra_info") or {}).get("judge_error")
+            judge_error = bool((extra.get("reward_extra_info") or {}).get("judge_error"))
+            valid = not padding and extra.get("status") != "infrastructure_error" and not judge_error
             rows.append({"uid": uid, "reward": float(scores.sum()), "valid": valid, "status": extra.get("status"),
-                         "tool_calls": extra.get("tool_calls") or 0, **role})
+                         "judge_error": judge_error, "tool_calls": extra.get("tool_calls") or 0,
+                         "generated_tokens": extra.get("generated_tokens") or 0,
+                         "fresh_tokens": int(masks[index].sum()), **role})
         credit = assign_credit(rows)
 
         # β · w_j / (|turn j| · Q) on teacher turn j's tokens: see alphasteer_ppo_loss.
@@ -477,7 +493,7 @@ class AlphaSteerTrainer(PPOTrainerSync):
             advantages.append(advantage * mask.to(torch.float32))
             new_masks.append(mask)
             turn = torch.zeros(len(mask), dtype=torch.float32)
-            if weight > 0:
+            if scale * weight > 0:
                 start, end = row["teacher_span"][0], min(row["teacher_span"][1], len(mask))
                 turn[start:end] = scale * weight / (end - start)
                 teacher_tokens += end - start
@@ -488,29 +504,36 @@ class AlphaSteerTrainer(PPOTrainerSync):
 
         output = {"advantages": nested(advantages), "returns": nested(advantages), "response_mask": nested(new_masks),
                   "loss_mask": nested(new_masks), "teacher_weights": nested(teacher_weights)}
-        tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id,
-                        fields=TensorDict(output, batch_size=len(batch.keys)))
-        metrics.update(step_metrics(rows, credit, teacher_tokens, self.config.actor_rollout_ref.rollout.n,
-                                    guided.teacher_turns if guided.enable else 0,
-                                    metrics.get(DAPO_FILTERED_REWARD_COUNTS_KEY) or {}))
+        # Return this write's metadata, as verl's own _compute_advantage does: the actor fetches only
+        # the fields the metadata lists (verl's tqbridge), and `teacher_weights` is new here.
+        batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id,
+                                fields=TensorDict(output, batch_size=len(batch.keys)))
+        metrics.update(step_metrics(rows, credit, guided.teacher_coef if guided.enable else 0.0,
+                                    self.config.actor_rollout_ref.rollout.n, teacher_tokens))
         return batch
 
 
-def step_metrics(rows, credit, teacher_tokens, n, teacher_turns, dapo_counts):
+def step_metrics(rows, credit, coef, n, teacher_tokens):
     """Per-step metrics of every arm (details per guided group: record_dir).
 
-    alphasteer/ (every arm):
-      root_accuracy         unassisted accuracy on this step's fresh questions: the policy's own
-                            first rollouts, i.e. the valid standard rows, n failures per guided group
-                            (guided only when all n are valid failures) and the groups DAPO evicted
-      student_trajectories  trajectories the student generated: stored rows, plus the replaced
-                            first rollouts of guided groups and the evicted DAPO groups
-      answered, response_cap, infrastructure_errors, tool_calls: over the stored trajectories
-                            (response_cap: stopped by verl's response-length cap)
-    guided/ (guided arms): all-fail questions; guided ones; skips by reason; teacher turns kept and
-      dropped; the mean of Q (continuations) and V (student branches); the signed lift Q − V (mean,
-      share above 0); the teacher weight w; trained teacher tokens; and the share of guided groups
-      with any gradient (a nonzero advantage or w > 0).
+    The roots are the policy's own first rollouts of this step's questions: the stored rows of
+    ordinary groups, and the n rollouts each guided group replaced (its first member carries them).
+    alphasteer/ (every arm), over the roots:
+      root_accuracy          unassisted accuracy: the valid ordinary rows, plus n failures per guided
+                             group (a group is guided only when all n are valid failures)
+      answered, response_cap, infrastructure_errors, tool_calls, generated_tokens
+                             (response_cap: stopped by verl's response-length cap)
+      invalid_rows           over the update's rows instead: the share without a valid outcome
+                             (a tool-provider or judge failure), which carry no gradient
+    compute/ (every arm): student trajectories and freshly generated student tokens (roots and
+      guided members, restored prefixes excluded), judge calls (answered trajectories), and the
+      teacher's scoring prefill and generated tokens.
+    guided/ (guided arms): all-fail questions (skips for invalid rollouts apart); guided ones;
+      skips by reason; teacher turns kept and dropped, by reason; teacher turns whose comparison
+      was incomplete (no imitation weight); the mean of Q (continuations) and V (student
+      branches); the signed lift Q − V (mean, share above 0); the applied teacher weight β·w;
+      trained teacher tokens; cap hits of retries and of continuations; and the share of guided
+      groups with an active loss (a nonzero student advantage, or an applied teacher weight).
     """
     def mean(values):
         values = list(values)
@@ -522,45 +545,59 @@ def step_metrics(rows, credit, teacher_tokens, n, teacher_turns, dapo_counts):
             groups.setdefault(row["uid"], []).append((row, advantage, weight))
     guided = [members for members in groups.values() if members[0][0]["role"] in ("student", "continuation")]
     skipped = Counter(members[0][0]["skipped"] for members in groups.values() if members[0][0].get("skipped"))
-    real = [row for members in groups.values() for row, _, _ in members]
-    standard = [row for row in real if row["role"] == "standard" and row["valid"]]
-    evicted = sum(dapo_counts.values())
-    root = ((sum(row["reward"] for row in standard) + n * sum(value * count for value, count in dapo_counts.items()))
-            / max(len(standard) + n * (len(guided) + evicted), 1))
-    teachers, retries, lifts, signal = [], [], [], 0
+    stored = [row for members in groups.values() for row, _, _ in members]
+    accounting = [next((row for row, _, _ in members if "roots" in row), {}) for members in guided]
+    replaced = [root for entry in accounting for root in entry.get("roots", [])]
+    roots = [row for row in stored if row["role"] == "standard"] + replaced
+    standard = [row for row in stored if row["role"] == "standard" and row["valid"]]
+    metrics = {"alphasteer/root_accuracy": sum(row["reward"] for row in standard) / max(len(standard) + n * len(guided), 1),
+               "alphasteer/answered": mean(root["status"] == "answered" for root in roots),
+               "alphasteer/response_cap": mean(root["status"] == "response_cap" for root in roots),
+               "alphasteer/infrastructure_errors": mean(root["status"] == "infrastructure_error" for root in roots),
+               "alphasteer/tool_calls": mean(root["tool_calls"] or 0 for root in roots),
+               "alphasteer/generated_tokens": mean(root["generated_tokens"] or 0 for root in roots),
+               "alphasteer/invalid_rows": mean(not row["valid"] for row in stored),
+               "compute/student_trajectories": len(stored) + len(replaced),
+               "compute/student_tokens": sum(row["fresh_tokens"] for row in stored) + sum(root["generated_tokens"] or 0 for root in replaced),
+               "compute/judge_calls": sum(row["status"] == "answered" for row in stored + replaced),
+               "compute/teacher_prefill_tokens": sum(entry.get("teacher_prefill", 0) for entry in accounting),
+               "compute/teacher_generated_tokens": sum(entry.get("teacher_generated", 0) for entry in accounting)}
+    if not (guided or skipped):
+        return metrics
+    teachers, retries, lifts, incomplete, active = [], [], [], 0, 0
     for members in guided:
-        branches = [row["reward"] for row, _, _ in members if row["role"] == "student" and row["valid"]]
+        student = [row for row, _, _ in members if row["role"] == "student"]
+        branches = [row["reward"] for row in student if row["valid"]]
         if branches:
             retries.append(mean(branches))
         turns = {}
         for row, _, weight in members:
-            if row["role"] == "continuation" and row["valid"]:
-                entry = turns.setdefault(row["teacher"], {"rewards": [], "weight": 0.0})
-                entry["rewards"].append(row["reward"])
-                entry["weight"] = max(entry["weight"], weight)
-        for entry in turns.values():
-            value = mean(entry["rewards"])
-            teachers.append((value, entry["weight"]))
+            if row["role"] == "continuation":
+                turns.setdefault(row["teacher"], []).append((row, weight))
+        for entries in turns.values():
+            rewards = [row["reward"] for row, _ in entries if row["valid"]]
+            if not rewards:
+                continue
+            teachers.append((mean(rewards), coef * max(weight for _, weight in entries)))
             if branches:
-                lifts.append(value - mean(branches))
-        signal += any(advantage != 0 or weight > 0 for _, advantage, weight in members)
-    dropped = sum(not any(row["role"] == "continuation" for row, _, _ in members) for members in guided) if teacher_turns else 0
-    metrics = {"alphasteer/root_accuracy": root,
-               "alphasteer/student_trajectories": len(real) + n * (len(guided) + evicted),
-               "alphasteer/answered": mean(row["status"] == "answered" for row in real),
-               "alphasteer/response_cap": mean(row["status"] == "context_budget_exhausted" for row in real),
-               "alphasteer/infrastructure_errors": mean(row["status"] == "infrastructure_error" for row in real),
-               "alphasteer/tool_calls": mean(row["tool_calls"] for row in real)}
-    if guided or skipped:
-        metrics.update({"guided/all_fail_questions": len(guided) + sum(skipped.values()),
-                        "guided/guided_questions": len(guided),
-                        **{f"guided/skipped_{reason}": count for reason, count in skipped.items()},
-                        "guided/teacher_turns": len(teachers), "guided/teacher_dropped": dropped,
-                        "guided/teacher_value": mean(value for value, _ in teachers), "guided/retry_value": mean(retries),
-                        "guided/lift": mean(lifts), "guided/lift_positive": mean(lift > 0 for lift in lifts),
-                        "guided/teacher_weight": mean(weight for _, weight in teachers),
-                        "guided/teacher_tokens": teacher_tokens,
-                        "guided/groups_with_signal": signal / len(guided) if guided else 0.0})
+                lifts.append(mean(rewards) - mean(branches))
+            incomplete += not all(row["valid"] for row in [row for row, _ in entries] + student)
+        active += any(advantage != 0 or coef * weight > 0 for _, advantage, weight in members)
+    drops = Counter(reason for entry in accounting for reason in entry.get("teacher_drops", []))
+    capped = lambda role: mean(row["status"] == "response_cap" for members in guided for row, _, _ in members if row["role"] == role)
+    metrics.update({"guided/all_fail_questions": len(guided) + sum(count for reason, count in skipped.items() if reason != "invalid_rollouts"),
+                    "guided/guided_questions": len(guided),
+                    **{f"guided/skipped_{reason}": count for reason, count in skipped.items()},
+                    "guided/teacher_turns": len(teachers), "guided/teacher_dropped": sum(drops.values()),
+                    **{f"guided/teacher_dropped_{reason}": count for reason, count in drops.items()},
+                    "guided/incomplete_comparisons": incomplete,
+                    "guided/teacher_value": mean(value for value, _ in teachers), "guided/retry_value": mean(retries),
+                    "guided/lift": mean(lifts), "guided/lift_positive": mean(lift > 0 for lift in lifts),
+                    "guided/teacher_weight": mean(weight for _, weight in teachers),
+                    "guided/teacher_tokens": teacher_tokens,
+                    "guided/response_cap_retries": capped("student"),
+                    "guided/response_cap_continuations": capped("continuation"),
+                    "guided/groups_with_active_loss": active / len(guided) if guided else 0.0})
     return metrics
 
 

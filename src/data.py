@@ -635,7 +635,8 @@ def download_dataset(settings, directory):
 def load_dataset(settings, directory, split=None, subset=None):
     """Verify local source and normalized checksums before returning a named split (or subset of it).
 
-    A subset is defined in the dataset registry: a published GAIA task list or the fixed FRAMES development IDs.
+    A subset is defined in the dataset registry: a published GAIA task list, or the fixed IDs of a
+    development panel (FRAMES and BrowseComp `dev50`).
     """
     # Merge canonical registry pins so experiment configs do not need to duplicate every split constant.
     settings = {**dataset_settings(settings["name"]), **settings}

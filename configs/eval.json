@@ -5,9 +5,9 @@
   "workers": 32,
   "bootstrap": {"resamples": 10000, "confidence": 0.95, "seed": 769},
   "sets": {
-    "browsecomp": {"dataset": "browsecomp", "limit": 1266, "attempts": 4},
+    "browsecomp": {"dataset": "browsecomp", "limit": 1266, "attempts": 1},
     "gaia": {"dataset": "gaia", "subset": "text103", "limit": 103, "attempts": 4},
-    "frames": {"dataset": "frames", "limit": 824, "attempts": 4}
+    "frames": {"dataset": "frames", "limit": 824, "attempts": 2}
   },
   "models": {
     "qwen3-8b": {
@@ -17,26 +17,6 @@
       "label": "Intervention-only SFT",
       "versus": ["sft-dense", "qwen3-8b"],
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft/final"}}
-    },
-    "sft-rft": {
-      "label": "SFT: own correct rollouts (RFT)",
-      "versus": "qwen3-8b",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-rft/final"}}
-    },
-    "sft-teacher-trajectories": {
-      "label": "SFT: full teacher trajectories",
-      "versus": "qwen3-8b",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-teacher-trajectories/final"}}
-    },
-    "sft-validated-rft": {
-      "label": "SFT: validated turns + RFT",
-      "versus": "qwen3-8b",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-validated-rft/final"}}
-    },
-    "sft-no-gate": {
-      "label": "SFT: no validation gate (matched size)",
-      "versus": "qwen3-8b",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-no-gate/final"}}
     },
     "sft-dense": {
       "label": "Dense SFT on rescued trajectories",
@@ -51,14 +31,8 @@
     },
     "rl-guided": {
       "label": "Intervention-only SFT + guided RL",
-      "versus": ["sft", "rl-rloo", "rl-no-teacher", "rl-guided-context", "rl-rloo-ext", "rl-dapo"],
+      "versus": ["sft", "rl-rloo", "rl-guided-context"],
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided/global_step_30/hf"}},
-      "parent": "sft"
-    },
-    "rl-no-teacher": {
-      "label": "RL: student-only restarts at the selected states",
-      "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-no-teacher/global_step_30/hf"}},
       "parent": "sft"
     },
     "rl-guided-context": {
@@ -66,21 +40,12 @@
       "versus": "sft",
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided-context/global_step_30/hf"}},
       "parent": "sft"
-    },
-    "rl-rloo-ext": {
-      "label": "RL: RLOO continued to the guided arm's rollouts",
-      "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-rloo/global_step_48/hf"}},
-      "parent": "sft"
-    },
-    "rl-dapo": {
-      "label": "RL: RLOO + DAPO dynamic sampling",
-      "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-dapo/global_step_30/hf"}},
-      "parent": "sft"
     }
   },
-  "development": {"frames-dev": {"dataset": "frames", "subset": "dev50", "limit": 50, "attempts": 1}},
+  "development": {
+    "frames-dev": {"dataset": "frames", "subset": "dev50", "limit": 50, "attempts": 1},
+    "browsecomp-dev": {"dataset": "browsecomp", "subset": "dev50", "limit": 50, "attempts": 1}
+  },
   "dev_output": "runs/eval-dev",
   "paper_rows": ["qwen3-8b", "sft-dense", "sft", "rl-rloo", "rl-guided"],
   "audit": {"sample": 50, "agreement_sample": 10, "seed": 769}

@@ -89,9 +89,6 @@ def check_settings(config):
     # so verl's own pass must be the same estimator; any other name would be silently overridden.
     if config.algorithm.adv_estimator != "rloo":
         raise ValueError("AlphaSteerTrainer's credit is RLOO: set algorithm.adv_estimator to rloo")
-    # step_metrics counts every question's first rollouts, which dynamic group filtering would evict.
-    if (config.algorithm.get("filter_groups") or {}).get("enable", False):
-        raise ValueError("Dynamic group filtering (DAPO) is not part of these runs")
     if not guided.enable:
         return settings
     reward_model = config.reward.reward_model
@@ -452,12 +449,10 @@ class AlphaSteerTrainer(PPOTrainerSync):
         parent = Path(self.config.actor_rollout_ref.model.path).resolve()
         directory = Path(self.config.trainer.default_local_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        lineage = {"parent_checkpoint": os.path.relpath(parent, ROOT),
-                   "parent_sha256": weights_identity(parent)}
-        path = directory / "lineage.json"
-        if path.exists() and load_json(path) != lineage:
-            raise ValueError("RL output already belongs to a different parent checkpoint")
-        save_json(path, lineage)
+        # The initialization, recorded for evaluation reports (a record, never a gate: a resume from
+        # a different parent simply records the new one).
+        save_json(directory / "lineage.json", {"parent_checkpoint": os.path.relpath(parent, ROOT),
+                                               "parent_sha256": weights_identity(parent)})
         super()._setup()
         # Guided groups send teacher requests to the judge's server through verl's reward router.
         # The workers are created after this, from this same config object.

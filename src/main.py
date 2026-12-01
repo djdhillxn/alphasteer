@@ -38,8 +38,6 @@ def main():
     parser.add_argument("--output", type=Path, help="New output directory for baseline, grade, steer, or check-tools; "
                                                     "the runs folder for evaluate and eval-report")
     parser.add_argument("--resume", action="store_true", help="Continue an existing --output run with its saved config")
-    parser.add_argument("--map", action="store_true", help="steer: build the rescue map (every eligible turn of the first "
-                                                           "map.trajectories failed trajectories) instead of steering s*")
     parser.add_argument("--dry-run", action="store_true", help="Show the plan or server command without running it")
     for name in ("limit", "offset", "attempts", "workers"):
         parser.add_argument("--" + name, type=int, help=f"Override baseline.{name}")
@@ -119,8 +117,6 @@ def main():
                 return show_trajectory(run, args.question_id, args.attempt, args.chatml, args.turn)
             if stage == "steering":
                 from steering import steering_summary as summarize
-            elif stage == "map":
-                from steering import map_summary as summarize
             elif stage == "grading":
                 from grading import grading_summary as summarize
             else:
@@ -188,20 +184,20 @@ def main():
             if not summary["grading_complete"]:
                 parser.exit(2, "Some attempts could not be graded; rerun with --resume.\n")
         elif args.action == "steer":
-            from steering import run_map, run_steering, steering_plan
+            from steering import run_steering, steering_plan
 
             if args.dry_run:
                 if run is None:
                     raise ValueError("Supply steer --run GRADES")
-                return show(steering_plan(config, run, args.map))
+                return show(steering_plan(config, run))
             if output is None or (run is None and not args.resume):
                 raise ValueError("Supply steer --run GRADES --output STEERING (or --output STEERING --resume)")
             grades = run or (output / load_json(output / "run.json")["grades_directory"]).resolve()
-            summary = (run_map if args.map else run_steering)(config, grades, output, args.resume)
+            summary = run_steering(config, grades, output, args.resume)
             show(summary)
-            if not summary["map_complete" if args.map else "steering_complete"]:
+            if not summary["steering_complete"]:
                 parser.exit(2, f"Pending work remains {summary['statuses']}; restore the servers (serve, serve-teacher) "
-                               f"and rerun with --resume{' --map' if args.map else ''}.\n")
+                               "and rerun with --resume.\n")
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         parser.exit(1, f"Error: {error}\n")
 

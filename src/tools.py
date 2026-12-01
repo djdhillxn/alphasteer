@@ -40,6 +40,25 @@ class InfrastructureError(RuntimeError):
         self.details = {"service": service, "message": message, "attempts": attempts or []}
 
 
+# HTTP statuses that mean our account or the provider is failing (key, balance, rate limit), like a
+# server error or no HTTP answer at all: the episode stops as an infrastructure error and resumes
+# later. Any other status after the retries is the request's own answer (a query Serper rejects, a
+# page Jina cannot read): the agent sees it as an observation and moves on. Raising those would
+# stop the same trajectory again at every resume, since a resumed episode reuses its seed.
+OUTAGE = {401, 402, 403, 429}
+
+
+def http_status(error):
+    attempts = error.details["attempts"]
+    return attempts[-1].get("http_status") if attempts else None
+
+
+def outage(error):
+    """Whether a failed provider request stops the episode (see OUTAGE) rather than answering it."""
+    status = http_status(error)
+    return status is None or status in OUTAGE or status >= 500
+
+
 def public_url(value):
     parsed = urlparse(value)
     return parsed.scheme in ("http", "https") and bool(parsed.hostname) and not parsed.username and not parsed.password
@@ -163,8 +182,6 @@ class WebTools:
             hit = path.is_file()
             if hit:
                 entry = load_json(path)
-                if entry["key"] != key or entry["request"] != request:
-                    raise ValueError("Tool cache entry differs from its request")
             else:
                 try:
                     result = produce()
@@ -184,10 +201,15 @@ class WebTools:
                        "results": self.settings["search_results"]}
 
             def produce():
-                response, attempts = request_with_retries("serper", lambda: self.http.post(
-                    request["endpoint"], headers={"X-API-KEY": os.environ["SERPER_API_KEY"]},
-                    json={"q": query, "num": request["results"]}, timeout=self.settings["search_timeout_seconds"],
-                ), self.settings["retries"])
+                try:
+                    response, attempts = request_with_retries("serper", lambda: self.http.post(
+                        request["endpoint"], headers={"X-API-KEY": os.environ["SERPER_API_KEY"]},
+                        json={"q": query, "num": request["results"]}, timeout=self.settings["search_timeout_seconds"],
+                    ), self.settings["retries"])
+                except InfrastructureError as error:
+                    if outage(error):
+                        raise
+                    return {"failed": http_status(error), "attempts": error.details["attempts"]}
                 try:
                     raw = response.json()
                     hits = raw.get("organic", [])
@@ -204,10 +226,13 @@ class WebTools:
             except InfrastructureError as error:
                 error.details.update(search_queries_attempted=index + 1, completed_cache=references)
                 raise
+            references.append(reference)
+            if "failed" in result:
+                results.append({"query": query, "error": "search_failed"})
+                continue
             hits = [hit for hit in result["hits"] if not blocked_source(self.settings["blocked"], hit["url"], f"{hit['title']}\n{hit['snippet']}")]
             blocked += len(result["hits"]) - len(hits)
             results.append({"query": query, "results": hits})
-            references.append(reference)
         return {"observation": results, "cache": references, "search_queries": len(queries), "blocked": blocked}
 
     def browse(self, url, query):
@@ -216,21 +241,21 @@ class WebTools:
         request = {"endpoint": self.settings["jina_url"], "url": url}
 
         def read_page():
-            response, attempts = request_with_retries("jina", lambda: self.http.get(
-                self.settings["jina_url"].rstrip("/") + "/" + url,
-                headers={"Authorization": "Bearer " + os.environ["JINA_API_KEY"]},
-                timeout=self.settings["browse_timeout_seconds"],
-            ), self.settings["retries"])
+            try:
+                response, attempts = request_with_retries("jina", lambda: self.http.get(
+                    self.settings["jina_url"].rstrip("/") + "/" + url,
+                    headers={"Authorization": "Bearer " + os.environ["JINA_API_KEY"]},
+                    timeout=self.settings["browse_timeout_seconds"],
+                ), self.settings["retries"])
+            except InfrastructureError as error:
+                if outage(error):
+                    raise
+                return {"text": None, "failed": http_status(error), "attempts": error.details["attempts"]}
             return {"text": response.text, "attempts": attempts}
 
-        try:
-            page, page_reference = self.cached("page", request, read_page)
-        except InfrastructureError as error:
-            statuses = [attempt.get("http_status") for attempt in error.details["attempts"]]
-            if statuses and statuses[-1] in (404, 410, 422):
-                return {"observation": {"error": "page_unavailable", "url": url}, "cache": [],
-                        "provider_attempts": error.details, "blocked": 0}
-            raise
+        page, page_reference = self.cached("page", request, read_page)
+        if page["text"] is None:
+            return {"observation": {"error": "page_unavailable", "url": url}, "cache": [page_reference], "blocked": 0}
         if blocked_source(self.settings["blocked"], url, page["text"]):
             return {"observation": {"error": "blocked_source", "url": url}, "cache": [page_reference], "blocked": 1}
         if not page["text"].strip():
@@ -262,13 +287,18 @@ class WebTools:
             }
 
             def summarize():
-                response, attempts = request_with_retries("reader", lambda: self.reader.chat.completions.create(
-                    model=self.identity["reader_model"], temperature=reader_request["temperature"],
-                    max_tokens=reader_request["max_tokens"], messages=[
-                        {"role": "system", "content": READER_PROMPT},
-                        {"role": "user", "content": f"URL: {url}\nQuery: {query}\n\nWebpage:\n{text}"},
-                    ],
-                ), self.settings["retries"])
+                try:
+                    response, attempts = request_with_retries("reader", lambda: self.reader.chat.completions.create(
+                        model=self.identity["reader_model"], temperature=reader_request["temperature"],
+                        max_tokens=reader_request["max_tokens"], messages=[
+                            {"role": "system", "content": READER_PROMPT},
+                            {"role": "user", "content": f"URL: {url}\nQuery: {query}\n\nWebpage:\n{text}"},
+                        ],
+                    ), self.settings["retries"])
+                except InfrastructureError as error:
+                    if outage(error):
+                        raise
+                    return {"answer": None, "failed": http_status(error), "attempts": error.details["attempts"]}
                 raw = response.model_dump(mode="json")
                 try:
                     choice = raw["choices"][0]
@@ -279,9 +309,8 @@ class WebTools:
                 except (KeyError, IndexError, TypeError, AttributeError):
                     valid = False
                 if not valid:
-                    error = InfrastructureError("reader", "Reader returned an invalid, empty, or unfinished extraction", attempts)
-                    error.details["raw_response"] = raw
-                    raise error
+                    # Empty, refused or filtered: an answer about this page, not an outage.
+                    return {"answer": None, "failed": "invalid_extraction", "raw_response": raw, "attempts": attempts}
                 return {"answer": answer, "raw_response": raw, "attempts": attempts}
 
             try:
@@ -290,10 +319,11 @@ class WebTools:
                 # Retain the already fetched page and earlier chunks when reader generation fails.
                 error.details.update(completed_cache=references, reader_chunks_completed=len(answers))
                 raise
-            answers.append(result["answer"])
             references.append(reference)
-        observation = {"url": url, "query": query, "excerpts": answers}
-        return {"observation": observation, "cache": references, "reader_chunks": len(answers),
+            if result["answer"] is not None:
+                answers.append(result["answer"])
+        observation = {"url": url, "query": query, "excerpts": answers} if answers else {"error": "unreadable_page", "url": url}
+        return {"observation": observation, "cache": references, "reader_chunks": len(references) - 1,
                 "page_truncated": read < len(tokens), "blocked": 0}
 
     def execute(self, name, arguments):
@@ -333,7 +363,7 @@ def check_tools(config, directory, dry_run=False):
                 else:
                     expected = probe["expected_answer_contains"].casefold()
                     pages = [load_json(directory / ref["file"]) for ref in result["cache"]]
-                    source_matches = any(entry["kind"] == "page" and expected in entry["result"]["text"].casefold() for entry in pages)
+                    source_matches = any(entry["kind"] == "page" and expected in (entry["result"]["text"] or "").casefold() for entry in pages)
                     passed = (source_matches and bool(observation.get("excerpts"))
                               and expected in "\n".join(observation["excerpts"]).casefold())
                     result["source_contains_expected"] = source_matches

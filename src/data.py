@@ -633,76 +633,38 @@ def download_dataset(settings, directory):
 
 
 def load_dataset(settings, directory, split=None, subset=None):
-    """Verify local source and normalized checksums before returning a named split (or subset of it).
+    """A prepared split (or a subset of it), checked against the configured release.
 
-    A subset is defined in the dataset registry: a published GAIA task list, or the fixed IDs of a
-    development panel (FRAMES and BrowseComp `dev50`).
+    `download` verifies every source against its pinned checksum, and the prepared counts against
+    their pins, once. Loading compares the prepared manifest with the configured release (and
+    DeepForge's stratification settings), which catches a stale preparation without re-hashing the
+    sources on every run. A subset is defined in the dataset registry: a published GAIA task list,
+    or the fixed IDs of a development panel (FRAMES and BrowseComp `dev50`).
     """
     # Merge canonical registry pins so experiment configs do not need to duplicate every split constant.
     settings = {**dataset_settings(settings["name"]), **settings}
-    split = split or settings["split"]
+    name, split = settings["name"], split or settings["split"]
     spec = settings.get("subsets", {}).get(subset) if subset else None
     if subset and (spec is None or spec.get("split", split) != split):
-        raise ValueError(f"{settings['name']} has no subset {subset!r} of its {split} split")
+        raise ValueError(f"{name} has no subset {subset!r} of its {split} split")
     directory = Path(directory)
-    manifest_path = directory / "manifest.json"
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"{settings['name']} is not prepared; run: python src/main.py download --dataset {settings['name']}")
-    manifest = load_json(manifest_path)
-    if manifest.get("format_version") != 2 or manifest.get("name") != settings["name"]:
-        raise ValueError(f"Prepared {settings['name']} identity/format differs from settings; download it again")
-    if settings["name"] == "frames":
-        if split != "test" or manifest.get("repo_id") != settings["repo_id"] or manifest.get("revision") != settings["revision"]:
-            raise ValueError("FRAMES supplies only the pinned official test split")
-        entry, expected_count = manifest, settings["expected_rows"]
-    elif settings["name"] == "gaia":
-        if manifest.get("repo_id") != settings["repo_id"] or manifest.get("revision") != settings["revision"] or manifest.get("release") != settings["release"]:
-            raise ValueError("Prepared GAIA release differs from configured source")
-        if split not in settings["split_counts"] or split not in manifest["splits"]:
-            raise ValueError("GAIA split must be validation or test; there is no official train split")
-        entry = manifest["splits"][split]
-        expected_count = settings["split_counts"][split]
-    elif settings["name"] == "browsecomp":
-        if (split != "test" or manifest.get("source_revision") != settings["source_sha256"]
-                or manifest.get("source_files", {}).get("browse_comp_test_set.csv") != settings["source_sha256"]):
-            raise ValueError("BrowseComp supplies only the pinned official test release")
-        entry, expected_count = manifest, settings["expected_rows"]
-    elif settings["name"] == "deepforge":
-        if (manifest.get("repo_id") != settings["repo_id"]
-                or manifest.get("revision") != settings["revision"]
-                or manifest.get("source_files", {}).get(settings["filename"]) != settings["source_sha256"]
-                or manifest.get("depth_counts") != settings["depth_counts"]
-                or manifest.get("stratification_seed") != settings["stratification_seed"]
-                or manifest.get("depth_schedule") != list(settings["depth_schedule"])
-                or manifest.get("stratified_prefix_rows") != settings["stratified_prefix_rows"]):
-            raise ValueError("Prepared DeepForge release or stratification differs from the configuration; download it again")
-        if split not in ("train", "all") or split not in manifest.get("splits", {}):
-            raise ValueError("DeepForge split must be train (strict-English stratified) or all (full release)")
-        entry = manifest["splits"][split]
-        expected_count = settings["expected_rows"] if split == "train" else settings["raw_expected_rows"]
-    else:
-        raise ValueError("Unsupported prepared dataset")
-    for filename, expected in manifest["source_files"].items():
-        path = (directory / filename).resolve()
-        if not path.is_relative_to(directory.resolve()) or file_sha256(path) != expected:
-            raise ValueError(f"Dataset source checksum/path mismatch: {filename}")
-    filename = entry["records_file"]
-    if Path(filename).name != filename or file_sha256(directory / filename) != entry["records_sha256"]:
-        raise ValueError("Prepared question records checksum/path mismatch")
-    records = read_jsonl(directory / filename)
-    if len(records) != expected_count or entry["record_count"] != expected_count:
-        raise ValueError("Prepared question count differs from the pinned official split")
-    if len({row["id"] for row in records}) != len(records) or any(row.get("source_split") != split for row in records):
-        raise ValueError("Prepared questions have duplicate IDs or incorrect source splits")
-    if settings["name"] == "deepforge" and split == "train":
-        schedule = settings["depth_schedule"]
-        if any(records[index].get("depth") != schedule[index % len(schedule)] for index in range(settings["stratified_prefix_rows"])):
-            raise ValueError("Prepared DeepForge train split violates the configured depth schedule")
+    if not (directory / "manifest.json").is_file():
+        raise FileNotFoundError(f"{name} is not prepared; run: python src/main.py download --dataset {name}")
+    manifest = load_json(directory / "manifest.json")
+    release = {"frames": {"revision": settings.get("revision")},
+               "gaia": {"revision": settings.get("revision"), "release": settings.get("release")},
+               "browsecomp": {"source_revision": settings.get("source_sha256")},
+               "deepforge": {"revision": settings.get("revision"), "stratification_seed": settings.get("stratification_seed"),
+                             "depth_schedule": list(settings.get("depth_schedule", []))}}[name]
+    if manifest.get("format_version") != 2 or manifest.get("name") != name or any(manifest.get(k) != v for k, v in release.items()):
+        raise ValueError(f"Prepared {name} differs from the configured release; download it again")
+    entry = manifest["splits"].get(split) if "splits" in manifest else (manifest if split == manifest["split"] else None)
+    if entry is None:
+        raise ValueError(f"{name} has no prepared {split} split")
+    records = read_jsonl(directory / entry["records_file"])
     if spec and "ids" in spec:
         by_id = {r["id"]: r for r in records}
         records = [by_id[q] for q in spec["ids"]]
-        if len(set(spec["ids"])) != len(records):
-            raise ValueError("Duplicate development IDs")
     elif spec:
         records = gaia_subset(records, directory / f"{subset}.json", spec)
     return records, manifest

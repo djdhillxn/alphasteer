@@ -1,4 +1,4 @@
-"""Run checkpoints through the search agent and export complete, protocol-matched benchmark scores."""
+"""Run checkpoints through the search agent and export complete benchmark scores, noting any run that differs from configs/eval.json."""
 
 import csv
 import io
@@ -13,7 +13,7 @@ from pathlib import Path
 
 import torch
 
-from agent import UNFINISHED, attempt_key, retry_files, Endpoint, checkpoint_path, connect, model_api_key, plan, run_baseline, selected_records, summarize, utc_now
+from agent import UNFINISHED, retry_files, Endpoint, checkpoint_path, connect, model_api_key, plan, run_baseline, selected_records, summarize, utc_now
 from data import dataset_settings, json_sha256, load_json, read_jsonl, save_bytes, save_json
 from grading import MODEL_FAILURES, SCORER, Judge, grade_run, grading_summary, baseline_entries, latest_grade
 
@@ -343,79 +343,47 @@ def select_sets(evaluation, name):
 
 
 def inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap):
-    """Only a fully graded, matching population contributes scores."""
+    """Scores of one (row, set) run, once every planned attempt has a verdict.
+
+    Whatever differs from configs/eval.json (questions, draws, model, protocol, grader version, tool
+    environment, the checkpoint between sessions) is listed in `notes` for the report. It never
+    withholds the scores: provenance is a record, not a gate (AGENTS.md).
+    """
     config = load_json(baseline / "config.json")
     reference = set_config(evaluation, row, name)
     table = run_table(baseline, grades)
     run = load_json(baseline / "run.json")
-    result = {"row": row, "set": name, "questions": len(table), "k": run["attempts"],
-              "run": str(baseline), "complete": False}
-    issues = []
-    ids = [q for q, _, _ in table]
-    if name not in evaluation["development"]:
-        canonical = dataset_settings(name)
-        subset = "text103" if name == "gaia" else None
-        size = canonical["subsets"][subset]["count"] if subset else canonical["expected_rows"]
-        # The draws per question are each set's own (configs/eval.json), checked against the run below.
-        if len(ids) != size or config["data"].get("subset") != subset or config["data"]["name"] != name:
-            issues.append("requires the complete paper split")
-    actual_tasks = [t for _, t, _ in table]
-    actual_digest = json_sha256(sorted(actual_tasks, key=lambda t: t["id"]))
-    if actual_digest != expected or run["attempts"] != reference["baseline"]["attempts"]:
-        issues.append("population or attempt count differs")
-    if (any(config.get("evaluation", {}).get(k) != reference["evaluation"].get(k) for k in ("row", "set", "parent")) or config["models"] != reference["models"]
-            or config["data"] != reference["data"] or protocol(config) != protocol(reference)):
-        issues.append("model or protocol differs")
     flat = [r for _, _, slots in table for r in slots]
-    result["unfinished"] = sum(r["status"] in UNFINISHED for r in flat)
-    result["ungraded"] = sum(r["correct"] is None and r["status"] not in UNFINISHED for r in flat)
-    if result["unfinished"] or result["ungraded"]:
-        issues.append("pending generation or grading")
+    ids = [q for q, _, _ in table]
+    digest = json_sha256(sorted((t for _, t, _ in table), key=lambda t: t["id"]))
     sessions = load_json(baseline / "provenance.json") if (baseline / "provenance.json").exists() else []
     graders = load_json(grades / "provenance.json") if (grades / "provenance.json").exists() else []
-    if not sessions or not graders or not (grades / "config.json").exists():
-        issues.append("missing serving or grading provenance")
-    elif (protocol(load_json(grades / "config.json")) != protocol(reference)
-          or (grades / load_json(grades / "run.json")["source_run"]).resolve() != baseline.resolve()):
-        issues.append("grading source or scorer differs")
     environments = [{"reader": s.get("reader"), "cache": s.get("tool_cache"), "harness": s.get("harness_sha256")}
                     for s in sessions]
-    if not environments or not all(environments[0].values()) or any(x != environments[0] for x in environments):
-        issues.append("missing or mixed tool environment")
     identities = [s.get("weights_sha256", config["models"]["student_revision"]) for s in sessions]
     parents = [s.get("lineage") for s in sessions]
-    if (len(set(identities)) != 1 or any(p != parents[0] for p in parents)
-            or config["models"].get("checkpoint") and any(not s.get("weights_sha256") for s in sessions)
-            or reference["evaluation"]["parent"] and not all(parents)):
-        issues.append("missing or mixed checkpoint lineage")
-    kinds = {"sft": ["accepted"], "sft-dense": ["rescued_trajectories"]}
-    if row in kinds and (not all(parents) or not parents or parents[0].get("source_kinds") != kinds[row]
-                         or not parents[0].get("branches_sha256") or not parents[0].get("schedule")):
-        issues.append("missing matched SFT source lineage")
-    if graders and any(s.get("scorer_sha256") != SCORER for s in graders):
-        issues.append("grader implementation differs")
-    result.update(scorer_sha256=SCORER, issues=issues, question_ids_sha256=json_sha256(sorted(ids)), data_sha256=actual_digest,
-                  model=config["models"], weights=identities[0] if identities else None,
-                  parent=parents[0] if parents else None, protocol=protocol(config),
-                  environment=environments[0] if environments else None,
-                  sessions=[s["started_at_utc"] for s in sessions + graders])
-    result["verdicts_sha256"] = json_sha256([(r["question_id"], r["attempt"], r["retry"], r["correct"]) for r in flat])
-    if not issues:
-        # Indexes are derived summaries. Spot recovery may have left newer artifacts on disk.
-        episodes = retry_files(baseline / "episodes", "-r")
-        verdicts = retry_files(grades / "records", "-g")
-        grades_index = read_jsonl(grades / "index.jsonl")
-        actual_grades = {(r["question_id"], r["attempt"]): r for r in grades_index}
-        for r in flat:
-            key = attempt_key(r["question_id"], r["attempt"])
-            g = actual_grades[r["question_id"], r["attempt"]]
-            episode = baseline / "episodes" / f"{key}-r{r['retry']}.json.gz"
-            if (episodes.get(key) != episode or not g.get("grade_file")
-                    or verdicts.get(key) != grades / g["grade_file"]
-                    or (grades / g["episode_file"]).resolve() != episode.resolve()):
-                issues.append("indexes differ from durable attempts or verdicts; resume to rebuild")
-                break
-    if issues:
+    notes = []
+    if digest != expected or run["attempts"] != reference["baseline"]["attempts"]:
+        notes.append("questions or draws differ from configs/eval.json")
+    if config["models"] != reference["models"] or config["data"] != reference["data"] or protocol(config) != protocol(reference):
+        notes.append("model or protocol differs from configs/eval.json")
+    if any(s.get("scorer_sha256") != SCORER for s in graders):
+        notes.append("graded with a different grader version")
+    if any(environment != environments[0] for environment in environments):
+        notes.append("tool environment changed between sessions")
+    if len(set(identities)) > 1 or any(parent != parents[0] for parent in parents):
+        notes.append("checkpoint changed between sessions")
+    result = {"row": row, "set": name, "questions": len(table), "k": run["attempts"], "run": str(baseline),
+              "complete": False, "notes": notes,
+              "unfinished": sum(r["status"] in UNFINISHED for r in flat),
+              "ungraded": sum(r["correct"] is None and r["status"] not in UNFINISHED for r in flat),
+              "scorer_sha256": SCORER, "question_ids_sha256": json_sha256(sorted(ids)), "data_sha256": digest,
+              "model": config["models"], "weights": identities[-1] if identities else None,
+              "parent": parents[-1] if parents else None, "protocol": protocol(config),
+              "environment": environments[-1] if environments else None,
+              "sessions": [s["started_at_utc"] for s in sessions + graders],
+              "verdicts_sha256": json_sha256([(r["question_id"], r["attempt"], r["retry"], r["correct"]) for r in flat])}
+    if result["unfinished"] or result["ungraded"]:
         return result, {}
     summary, scores = measure(table, range(run["attempts"]), bootstrap)
     result.update(**summary, complete=True, breakdown=breakdown(table, scores, config["data"]["name"]))
@@ -427,23 +395,12 @@ def inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap):
 
 
 def compare(evaluation, cells, scores, bootstrap):
+    """Paired differences against each row's `versus` rows, on the same questions."""
     for (row, name), cell in cells.items():
         refs = evaluation["models"][row].get("versus", [])
         for other in [refs] if isinstance(refs, str) else refs:
             reference = cells.get((other, name))
             if not cell["complete"] or not reference or not reference["complete"]:
-                continue
-            if cell["protocol"] != reference["protocol"] or cell["environment"] != reference["environment"]:
-                continue
-            if (evaluation["models"][row].get("parent") and evaluation["models"][other].get("parent")
-                    and cell["parent"]["parent_sha256"] != reference["parent"]["parent_sha256"]):
-                cell.setdefault("unpaired", {})[other] = "different RL initialization"
-                continue
-            if {row, other} == {"sft", "sft-dense"} and cell["parent"]["branches_sha256"] != reference["parent"]["branches_sha256"]:
-                cell.setdefault("unpaired", {})[other] = "different rescued branches"
-                continue
-            if {row, other} == {"sft", "sft-dense"} and cell["parent"]["schedule"] != reference["parent"]["schedule"]:
-                cell.setdefault("unpaired", {})[other] = "different training schedule"
                 continue
             left, right = scores[row, name], scores[other, name]
             if left.keys() == right.keys():
@@ -468,34 +425,29 @@ def eval_report(evaluation):
                     expected = json_sha256(sorted(tasks, key=lambda t: t["id"]))
                 cell, scores[row, name] = inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap)
             except (ValueError, OSError, KeyError, IndexError) as error:
-                cell["issues"] = [str(error)]
+                cell["notes"] = [f"unreadable run: {error}"]
             cells[row, name] = cell
+    # The lineage the method contrasts rest on, noted where it differs: RL arms start from the
+    # evaluated SFT export, and the matched SFT arms share rescued branches and training schedule.
     for (row, name), cell in cells.items():
         parent = evaluation["models"][row].get("parent")
-        if parent and cell["complete"]:
-            ref = cells.get((parent, name), {})
-            expected_parent = row_config(evaluation, parent)["models"]["checkpoint"]
-            lineage = cell["parent"]
-            if (Path(lineage.get("parent_checkpoint", "")) != Path(expected_parent)
-                    or not lineage.get("parent_sha256") or ref.get("complete") and lineage["parent_sha256"] != ref["weights"]):
-                cell.update(complete=False, issues=["RL initialization differs from the designated SFT checkpoint"])
-    # The two primary method contrasts require matched training data, training schedule and RL
-    # initialization.
+        reference = cells.get((parent, name), {}) if parent else {}
+        if cell["complete"] and reference.get("complete") and (cell["parent"] or {}).get("parent_sha256") != reference["weights"]:
+            cell["notes"].append(f"RL initialization differs from the evaluated {parent} weights")
     for name in evaluation["sets"]:
         for arm, control, field in (("sft-dense", "sft", "branches_sha256"), ("sft-dense", "sft", "schedule"),
                                     ("rl-guided", "rl-rloo", "parent_sha256")):
             left, right = cells.get((arm, name), {}), cells.get((control, name), {})
-            if left.get("complete") and right.get("complete") and left["parent"][field] != right["parent"][field]:
+            if (left.get("complete") and right.get("complete")
+                    and (left["parent"] or {}).get(field) != (right["parent"] or {}).get(field)):
                 for entry in (left, right):
-                    entry.setdefault("paper_issues", []).append(f"{arm} and {control} differ in {field}")
+                    entry["notes"].append(f"{arm} and {control} differ in {field}")
     compare(evaluation, cells, scores, bootstrap)
     paper_sets = ("browsecomp", "gaia", "frames")
-    candidates = [c for (r, n), c in cells.items() if r in evaluation["paper_rows"] and n in paper_sets and c["complete"]]
-    compatible = len({json_sha256([c["environment"], c["protocol"]]) for c in candidates}) <= 1
     rows = []
     for row in evaluation["paper_rows"]:
         entries = [cells.get((row, n), {}) for n in paper_sets]
-        if compatible and all(c.get("complete") and not c.get("paper_issues") for c in entries) and len({c["weights"] for c in entries}) == 1:
+        if all(c.get("complete") for c in entries):
             rows.append([evaluation["models"][row]["label"], *[f"{100*c['avg']:.3f}" for c in entries]])
     development = all(n in evaluation["development"] for n in evaluation["sets"])
     if not development:
@@ -504,8 +456,7 @@ def eval_report(evaluation):
         writer.writerow(["Model", "BrowseComp-EN", "GAIA-103", "FRAMES"])
         writer.writerows(rows)
         save_bytes(root / "paper_main.csv", stream.getvalue().encode())
-    report = {"generated_at_utc": utc_now(), "bootstrap": bootstrap, "results": list(cells.values()),
-              "paper_rows": len(rows), "compatible_protocols": compatible}
+    report = {"generated_at_utc": utc_now(), "bootstrap": bootstrap, "results": list(cells.values()), "paper_rows": len(rows)}
     audit = root / "audit.json"
     if audit.exists():
         report["audit"] = [a for a in load_json(audit) if
@@ -513,10 +464,12 @@ def eval_report(evaluation):
                            and c["weights"] == a["weights"] and c["verdicts_sha256"] == a["verdicts_sha256"]]
 
     save_json(root / "report.json", report)
-    lines = ["| Model | Set | Avg (%) | Pass (%) | Status |", "|---|---|---:|---:|---|"]
+    lines = ["| Model | Set | Avg (%) | Pass (%) | Status | Notes |", "|---|---|---:|---:|---|---|"]
     for c in cells.values():
         numbers = [f"{100*c[k]:.2f}" if c["complete"] else "" for k in ("avg", "pass")]
-        lines.append("| " + " | ".join([c["row"], c["set"], *numbers, ", ".join(c["issues"] + c.get("paper_issues", [])) or "complete"]) + " |")
+        status = "complete" if c["complete"] else f"{c.get('unfinished', '?')} to generate, {c.get('ungraded', '?')} to grade"
+        lines.append("| " + " | ".join([c["row"], c["set"], *numbers, status, "; ".join(c["notes"])]) + " |")
     save_bytes(root / "report.md", ("\n".join(lines) + "\n").encode())
-    return {"report": str(root / "report.json"), "paper_rows": len(rows), "compatible_protocols": compatible,
-            "incomplete": [f"{r}/{n}" for (r, n), c in cells.items() if not c["complete"]]}
+    return {"report": str(root / "report.json"), "paper_rows": len(rows),
+            "incomplete": [f"{r}/{n}" for (r, n), c in cells.items() if not c["complete"]],
+            "notes": {f"{r}/{n}": c["notes"] for (r, n), c in cells.items() if c["notes"]}}

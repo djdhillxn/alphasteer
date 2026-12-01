@@ -4,18 +4,15 @@ Every failed baseline trajectory becomes one candidate file that moves through f
   score    both servers score every turn; the selection rule ranks the eligible turns, s* first
   teacher  the teacher writes s* (a turn that calls the tools validly; resampled once, and tried at
            the next-ranked turn if s* is still rejected), and its tools run
-  student  M student continuations from the spliced state h⁺ = (h_{s*}, ã, õ)
-  judge    grade every continuation; accept the teacher turn if the rescue rate (correct
-           continuations / M) reaches the acceptance threshold
+  student  the student continues from the spliced state h⁺ = (h_{s*}, ã, õ): `continuations`
+           rollouts, one in the configs
+  judge    grade the continuations; the teacher turn is accepted when one of them is correct
 With the student on GPU 0 and the teacher/judge on GPU 1, one `steer` command runs every phase. If
 a server is down, each candidate stops at the phase it needs and `steer --resume` continues it.
 
-`steer --map` builds the rescue map instead (STEERING_PLAN Phase C): at each of up to `turn_cap`
-eligible turns of a failed trajectory, K teacher turns with M continuations each (the teacher arm),
-and R rollouts in which the student writes that turn itself (the student arm).
-
-Both read a complete grading run, and use its baseline's tokenizer and tool cache: a query the
-original trajectory issued gets the same results again, so every arm sees one snapshot of the web.
+Steering takes the failed trajectories its grading run has graded so far (`steer --resume` picks up
+any graded later), and uses their baseline's tokenizer and tool cache: a query the original
+trajectory issued gets the same results again, so the continuation sees the same snapshot of the web.
 """
 
 import copy
@@ -52,15 +49,6 @@ def candidate_path(directory, row):
     return Path(directory) / "candidates" / f"{attempt_key(row['question_id'], row['attempt'])}.json.gz"
 
 
-def complete_grading(grades_dir):
-    """Steering reads finished grading only: a partial run would silently steer part of the cohort."""
-    summary = load_json(Path(grades_dir) / "summary.json")
-    unfinished = summary["statuses"].get("excluded", 0)
-    if not summary["grading_complete"] or unfinished:
-        raise ValueError(f"{grades_dir} is incomplete ({unfinished} unfinished baseline attempts; grading complete: "
-                         f"{summary['grading_complete']}). Finish `baseline --resume` and `grade --resume` first")
-
-
 def prefix_state(episode, turn):
     """The clean history h_{s*} before `turn`: messages, the student's exact prompt, and budgets used."""
     step, earlier = episode["turns"][turn], episode["turns"][:turn]
@@ -75,16 +63,16 @@ def rejected(reason):
     return {"accepted": False, "rescue_rate": 0.0, "correct": 0, "total": 0, "reason": reason}
 
 
-def score_and_select(config, episode, teacher, student, tables=False):
+def score_and_select(config, episode, teacher, student):
     """Score every turn on exactly the student's context, then rank the eligible turns.
 
     Returns the scoring cost (prefill tokens per server) and the selection, None when no turn is
     eligible. Per-turn features are kept under every computed estimator (k1 always, top-k when
-    selected), so estimators can be compared offline; `tables` also keeps both models' top-k tables.
+    selected), so estimators can be compared offline.
     """
     steering, settings = config["steering"], config["inference"]
     turns, key = episode["turns"], steering["estimator"]
-    scored = score_turns(episode, teacher, student, key, tables)
+    scored = score_turns(episode, teacher, student, key)
     prefill = sum(score["prefill_tokens"] for score in scored)
     cost = {"teacher": prefill, "student": prefill if key == "topk" else 0}
     choices = [turn["response"]["choices"][0] for turn in turns]
@@ -100,15 +88,13 @@ def score_and_select(config, episode, teacher, student, tables=False):
     selection = select_turn([turn["d"] for turn in stats[key]], candidates, steering["selection_method"])
     selection.update(
         estimator=key, action_weight=steering["action_weight"], turns=stats, tool_calls_before=before,
-        # What the student did at each turn: the turn types the map compares.
+        # What the student did at each turn, to compare which kinds of turns get steered and rescued.
         kinds=["cut_off" if choice["finish_reason"] == "length" else "answer" if not choice["message"].get("tool_calls")
                else "tool_after_reasoning" if turn["think_tokens"] else "tool_without_reasoning"
                for choice, turn in zip(choices, stats[key])],
         token_scores={name: [score[name] for score in scored] for name in estimators},
         teacher_logprobs=[score["teacher_logprobs"] for score in scored],
         rescore_gap=max(score.get("rescore_gap", 0.0) for score in scored))
-    if tables:
-        selection["tables"] = [score["tables"] for score in scored]
     return cost, selection
 
 
@@ -140,7 +126,8 @@ def teacher_attempt(config, teacher, prefix, turn, seed):
     The teacher continues the student's own conversation (same system prompt, history and budgets)
     with the room the student had at that state: the per-turn cap, the generated tokens left and the
     context left. Its rendered prompt must be the student's saved prompt at s, the context SFT trains
-    the turn in; a difference is a collection bug and stops the run.
+    the turn in. The 8B and 32B share Qwen3's chat template, so a difference means a collection bug;
+    the sample is rejected (`prompt_mismatch`, counted in the summary), not the run.
     """
     settings, started = config["inference"], time.monotonic()
     room = min(config["teacher"]["max_tokens_per_turn"], settings["max_tokens_per_turn"],
@@ -150,7 +137,7 @@ def teacher_attempt(config, teacher, prefix, turn, seed):
     if result.get("context_exhausted"):
         return None, {"turn": turn, "reason": "context_exhausted"}
     if result["response"]["prompt_token_ids"] != prefix["prompt_token_ids"]:
-        raise ValueError(f"Turn {turn}: the teacher's rendered prompt differs from the student's saved prompt")
+        return None, {"turn": turn, "reason": "prompt_mismatch", "usage": result["response"].get("usage")}
     choice = result["response"]["choices"][0]
     calls = [call["function"] for call in choice["message"].get("tool_calls") or []]
     problem = teacher_problem(choice["token_ids"], choice["finish_reason"], calls, prefix["tool_calls"], settings["max_tool_calls"])
@@ -175,12 +162,12 @@ def teacher_tools(step, prefix, web, max_tool_calls, stop):
     return spliced if run_tools(spliced, step, message["tool_calls"], web, max_tool_calls, stop) else None
 
 
-def branch(config, owner, state, student, web, stop, seed_key, first_turn, required_reasoning=None, **ids):
-    """One student rollout from a saved state: h⁺ after a teacher turn, or h_s itself (the map's student arm)."""
+def branch(config, owner, state, student, web, stop, seed_key, first_turn, teacher_reasoning, **ids):
+    """One student rollout from the spliced state h⁺ after the teacher's turn."""
     record = {**ids, "question_id": owner["question_id"], "attempt": owner["attempt"], "task": owner["task"],
               "final_answer": None, "turns": [],
               **{key: copy.deepcopy(state[key]) for key in ("messages", "tool_calls", "search_queries", "generated_tokens")}}
-    return rollout(config, record, student, web, stop, seed_key, first_turn, required_reasoning=required_reasoning)
+    return rollout(config, record, student, web, stop, seed_key, first_turn, teacher_reasoning=teacher_reasoning)
 
 
 def teacher_reasoning(step):
@@ -260,14 +247,13 @@ def grade_all(config, judge, rollouts):
 
 
 def judge_phase(config, candidate, judge):
-    """Grade ungraded continuations and decide acceptance."""
+    """Grade ungraded continuations; the teacher turn is accepted when one of them is correct."""
     if not grade_all(config, judge, candidate["continuations"]):
         candidate["status"] = "judge_error"
         return
     correct = sum(c["grade"]["verdict"]["correct"] for c in candidate["continuations"])
     total = len(candidate["continuations"])
-    candidate["validation"] = {"accepted": correct / total >= config["steering"]["acceptance_threshold"],
-                               "rescue_rate": correct / total, "correct": correct, "total": total}
+    candidate["validation"] = {"accepted": correct > 0, "rescue_rate": correct / total, "correct": correct, "total": total}
     candidate.update(phase="done", status="completed")
 
 
@@ -327,7 +313,7 @@ def steering_summary(directory):
     """Write candidates.jsonl (one row per failed trajectory) and summary.json."""
     directory = Path(directory)
     run = load_json(directory / "run.json")
-    rows, statuses, usage, completed, accepted = [], Counter(), Counter(), 0, 0
+    rows, statuses, usage, reasons, completed, accepted, unreasoned = [], Counter(), Counter(), Counter(), 0, 0, 0
     for row in failed_trajectories((directory / run["grades_directory"]).resolve()):
         path = candidate_path(directory, row)
         candidate = load_json(path) if path.is_file() else {}
@@ -344,6 +330,10 @@ def steering_summary(directory):
             entry["steered_turn"] = intervention["turn"]  # s*, or the next-ranked turn when s* was rejected
         rejections = candidate.get("teacher_rejected", [])
         usage["teacher_rejected_turns"] += len(rejections)
+        reasons.update(r["reason"] for r in rejections)
+        # Continuations whose first prompt lost the teacher's reasoning to the chat template.
+        unreasoned += sum(bool(c["turns"]) and c["turns"][0].get("teacher_reasoning_retained") is False
+                          for c in candidate.get("continuations", []))
         count_scoring(usage, candidate)
         count_usage(usage, [r.get("usage") for r in rejections] + ([intervention["response"].get("usage")] if intervention else []),
                     candidate.get("continuations", []))
@@ -354,37 +344,35 @@ def steering_summary(directory):
         rows.append(entry)
     summary = {"failed_trajectories": len(rows), "completed": completed, "accepted": accepted,
                "acceptance_rate": accepted / completed if completed else None,
-               "steering_complete": completed == len(rows), "statuses": dict(statuses), "usage": dict(usage),
-               "updated_at_utc": utc_now()}
+               "steering_complete": completed == len(rows), "statuses": dict(statuses),
+               "teacher_rejections": dict(reasons), "continuations_without_teacher_reasoning": unreasoned,
+               "usage": dict(usage), "updated_at_utc": utc_now()}
     save_bytes(directory / "candidates.jsonl", "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in rows).encode())
     save_json(directory / "summary.json", summary)
     return summary
 
 
-def steering_plan(config, grades_dir, rescue_map=False):
+def steering_plan(config, grades_dir):
     validate_config(config)
-    rows = failed_trajectories(grades_dir)
-    plan = {"grades": str(Path(grades_dir).resolve()), "failed_trajectories": len(rows),
+    grading = load_json(Path(grades_dir) / "summary.json")
+    return {"grades": str(Path(grades_dir).resolve()), "failed_trajectories": len(failed_trajectories(grades_dir)),
+            "grading_complete": grading["grading_complete"], "grading_statuses": grading["statuses"],
             "steering": config["steering"], "teacher_endpoint": config["teacher"]["base_url"],
             "student_endpoint": config["inference"]["base_url"], "judge_endpoint": config["judge"]["base_url"]}
-    if rescue_map:
-        plan.update(map=config["map"], map_trajectories=min(len(rows), config["map"]["trajectories"]))
-    return plan
 
 
-def open_run(config, grades_dir, directory, resume, stage):
-    """The resolved (grades, run) directories of a new or resumed `stage` run over complete grading."""
+def open_run(config, grades_dir, directory, resume):
+    """The resolved (grades, run) directories of a new or resumed steering run."""
     validate_config(config)
     grades_dir, directory = Path(grades_dir).resolve(), Path(directory).resolve()
-    complete_grading(grades_dir)
     if not resume:
         directory.mkdir(parents=True, exist_ok=False)
         (directory / "candidates").mkdir()
         save_json(directory / "config.json", config)
-        save_json(directory / "run.json", {"stage": stage, "created_at_utc": utc_now(),
+        save_json(directory / "run.json", {"stage": "steering", "created_at_utc": utc_now(),
                                            "grades_directory": os.path.relpath(grades_dir, directory)})
-    elif not (directory / "run.json").is_file() or load_json(directory / "run.json")["stage"] != stage:
-        raise ValueError(f"Resume requires an existing {stage} run")
+    elif not (directory / "run.json").is_file():
+        raise ValueError("Resume requires an existing steering run")
     return grades_dir, directory
 
 
@@ -400,7 +388,7 @@ def run_steering(config, grades_dir, directory, resume):
     """Create or resume a steering run and advance every candidate the online servers allow."""
     from filelock import FileLock
 
-    grades_dir, directory = open_run(config, grades_dir, directory, resume, "steering")
+    grades_dir, directory = open_run(config, grades_dir, directory, resume)
     with FileLock(str(directory / ".steering.lock"), timeout=0):
         rows = failed_trajectories(grades_dir)
         phases = {}
@@ -444,230 +432,3 @@ def run_steering(config, grades_dir, directory, resume):
             close(web, servers)
         return steering_summary(directory)
 
-
-# ---------------------------------------------------------------------------
-# Rescue map (STEERING_PLAN Phase C)
-# ---------------------------------------------------------------------------
-
-def map_turns(candidates, cap):
-    """The eligible turns a map measures: all of them, or past `cap` the first three, the last two and
-    `cap` − 5 more spaced evenly between them (STEERING_PLAN D5)."""
-    if len(candidates) <= cap:
-        return list(candidates)
-    count, gap = cap - 5, len(candidates) - 4  # list positions 2 and len − 2 bound the gap
-    return candidates[:3] + [candidates[2 + (j + 1) * gap // (count + 1)] for j in range(count)] + candidates[-2:]
-
-
-def state_path(directory, row, turn):
-    return Path(directory) / "states" / f"{attempt_key(row['question_id'], row['attempt'])}-t{turn}.json.gz"
-
-
-def map_score(config, row, directory, grades_dir, servers):
-    """Score one failed trajectory and lay out its states, one file per measured turn.
-
-    The trajectory file is written last: its presence marks the trajectory as scored.
-    """
-    path = candidate_path(directory, row)
-    if path.is_file():
-        return load_json(path)
-    episode = load_json(Path(grades_dir) / row["episode_file"])
-    try:
-        cost, selection = score_and_select(config, episode, servers["teacher"], servers["student"], tables=True)
-    except InfrastructureError as error:
-        return {"question_id": row["question_id"], "attempt": row["attempt"], "error": error.details}
-    turns = map_turns(selection["candidates"], config["map"]["turn_cap"]) if selection else []
-    for turn in turns:
-        if not state_path(directory, row, turn).is_file():
-            save_json(state_path(directory, row, turn), {
-                "question_id": row["question_id"], "attempt": row["attempt"], "task": episode["task"], "turn": turn,
-                "prefix": prefix_state(episode, turn), "phase": "teacher", "status": "awaiting_teacher", "slots": [], "student": []})
-    trajectory = {"question_id": row["question_id"], "attempt": row["attempt"], "task": episode["task"], "source": row,
-                  "created_at_utc": utc_now(), "scoring_tokens": cost, "selection": selection, "map_turns": turns}
-    save_json(path, trajectory)
-    return trajectory
-
-
-def map_teacher(config, state, teacher, web, stop, save):
-    """Fill the state's K teacher slots; False if stopped. A slot holds one teacher turn that steers
-    (with its tools' observations) or the rejected samples of one that did not."""
-    key = f"{state['question_id']}:map:t{state['turn']}"
-    for index in range(config["map"]["teacher_turns"]):
-        if stop.is_set():
-            return False
-        if index == len(state["slots"]):
-            state["slots"].append({"slot": index, "rejections": []})
-        slot = state["slots"][index]
-        if "spliced" in slot or ("step" not in slot and len(slot["rejections"]) == TEACHER_ATTEMPTS):
-            continue
-        for attempt in range(len(slot["rejections"]), TEACHER_ATTEMPTS if "step" not in slot else 0):
-            seed = episode_seed(config["seed"], f"{key}:teacher{index}:{attempt}", state["attempt"], state["turn"])
-            step, rejection = teacher_attempt(config, teacher, state["prefix"], state["turn"], seed)
-            if step is not None:
-                slot["step"] = step
-                save()
-                break
-            slot["rejections"].append(rejection)
-            save()
-        if "step" in slot:
-            spliced = teacher_tools(slot["step"], state["prefix"], web, config["inference"]["max_tool_calls"], stop)
-            if spliced is None:
-                return False
-            slot.update(spliced=spliced, continuations=[])
-            save()
-    return True
-
-
-def map_rollouts(config, state, student, web, stop, save):
-    """Run the missing rollouts one at a time: M continuations per steering teacher slot, then the
-    student arm's R rollouts from h_s. Returns the statuses of those left unfinished."""
-    spec, key, turn = config["map"], f"{state['question_id']}:map:t{state['turn']}", state["turn"]
-    jobs = [(slot["continuations"], m, lambda m=m, slot=slot: branch(
-                config, state, slot["spliced"], student, web, stop, f"{key}:teacher{slot['slot']}:c{m}", turn + 1,
-                teacher_reasoning(slot["step"]), continuation=m))
-            for slot in state["slots"] if "spliced" in slot for m in range(spec["continuations"])]
-    jobs += [(state["student"], r, lambda r=r: branch(config, state, state["prefix"], student, web, stop, f"{key}:student{r}", turn,
-                                                      rollout=r))
-             for r in range(spec["student_rollouts"])]
-    for records, index, run in jobs:
-        if index < len(records) and records[index]["status"] not in UNFINISHED:
-            continue
-        if stop.is_set():
-            return ["interrupted"]
-        record = run()
-        if index < len(records):
-            records[index] = record
-        else:
-            records.append(record)
-        save()
-    return [records[index]["status"] for records, index, _ in jobs if records[index]["status"] in UNFINISHED]
-
-
-def map_state(config, path, servers, web, stop):
-    """Advance one (trajectory, turn) state: teacher slots → rollouts → judge."""
-    state = load_json(path)
-    save = lambda: save_json(path, state)
-    try:
-        if state["phase"] == "teacher":
-            if not map_teacher(config, state, servers["teacher"], web, stop, save):
-                state["status"] = "interrupted"
-                save()
-                return state
-            state.update(phase="rollouts", status="awaiting_rollouts")
-        if state["phase"] == "rollouts":
-            unfinished = map_rollouts(config, state, servers["student"], web, stop, save)
-            if unfinished:
-                state["status"] = unfinished[0]
-                save()
-                return state
-            state.update(phase="judge", status="awaiting_judge")
-        if state["phase"] == "judge":
-            rollouts = [c for slot in state["slots"] for c in slot.get("continuations", [])] + state["student"]
-            if grade_all(config, servers["judge"], rollouts):
-                state.update(phase="done", status="completed")
-            else:
-                state["status"] = "judge_error"
-        state.pop("error", None)
-    except InfrastructureError as error:
-        state.update(status="infrastructure_error", error=error.details)
-    save()
-    return state
-
-
-def correct_count(rollouts):
-    return sum(bool(((r.get("grade") or {}).get("verdict") or {}).get("correct")) for r in rollouts)
-
-
-def map_summary(directory):
-    """Write map.jsonl (one row per measured state) and summary.json for a rescue map.
-
-    A row holds the turn's features under each estimator, its rank under the selection rule, and both
-    arms' outcomes: the teacher arm's continuations (Q_T) and the student arm's rollouts (V_S).
-    """
-    directory = Path(directory)
-    run, config = load_json(directory / "run.json"), load_json(directory / "config.json")
-    rows = failed_trajectories((directory / run["grades_directory"]).resolve())[:config["map"]["trajectories"]]
-    table, statuses, usage, scored = [], Counter(), Counter(), 0
-    for row in rows:
-        path = candidate_path(directory, row)
-        if not path.is_file():
-            statuses["unscored"] += 1
-            continue
-        scored += 1
-        trajectory = load_json(path)
-        count_scoring(usage, trajectory)
-        selection = trajectory["selection"]
-        if selection is None:
-            statuses["no_eligible_turn"] += 1
-            continue
-        for turn in trajectory["map_turns"]:
-            state = load_json(state_path(directory, row, turn))
-            statuses[state["status"]] += 1
-            slots, rejections = state["slots"], [r for slot in state["slots"] for r in slot["rejections"]]
-            continuations = [c for slot in slots for c in slot.get("continuations", [])]
-            usage["teacher_rejected_turns"] += len(rejections)
-            count_usage(usage, [r.get("usage") for r in rejections] + [s["step"]["response"].get("usage") for s in slots if "step" in s],
-                        continuations + state["student"])
-            table.append({
-                "question_id": row["question_id"], "attempt": row["attempt"], "depth": trajectory["task"].get("depth"),
-                "turn": turn, "turns": len(selection["d"]), "final": turn == len(selection["d"]) - 1, "kind": selection["kinds"][turn],
-                "tool_calls_before": selection["tool_calls_before"][turn], "rank": selection["ranked"].index(turn),
-                "rule_turn": selection["selected_turn"], "estimator": selection["estimator"],
-                **{name: selection[name][turn] for name in ("d", "delta", "w", "sigma")},
-                "features": {name: values[turn] for name, values in selection["turns"].items()},
-                "teacher": {"slots": len(slots), "steered": sum("spliced" in slot for slot in slots),
-                            "rejections": dict(Counter(r["reason"] for r in rejections)),
-                            "correct": correct_count(continuations), "total": len(continuations)},
-                "student": {"correct": correct_count(state["student"]), "total": len(state["student"])},
-                "status": state["status"]})
-    done = [entry for entry in table if entry["status"] == "completed"]
-    summary = {"trajectories": len(rows), "scored": scored, "states": len(table), "completed_states": len(done),
-               "map_complete": scored == len(rows) and len(done) == len(table),
-               "teacher": {key: sum(e["teacher"][key] for e in done) for key in ("slots", "steered", "correct", "total")},
-               "student": {key: sum(e["student"][key] for e in done) for key in ("correct", "total")},
-               "statuses": dict(statuses), "usage": dict(usage), "updated_at_utc": utc_now()}
-    save_bytes(directory / "map.jsonl", "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in table).encode())
-    save_json(directory / "summary.json", summary)
-    return summary
-
-
-def run_map(config, grades_dir, directory, resume):
-    """Create or resume a rescue map over the first `map.trajectories` failed trajectories.
-
-    Every phase runs in one session, so both servers must be online. Trajectories are scored first;
-    then one pool of `map.workers` threads advances the states, each running its rollouts in turn.
-    """
-    from filelock import FileLock
-
-    grades_dir, directory = open_run(config, grades_dir, directory, resume, "map")
-    if config["steering"]["estimator"] != "topk":
-        raise ValueError("The rescue map stores both models' top-k tables: use steering.estimator topk")
-    (directory / "states").mkdir(exist_ok=True)
-    with FileLock(str(directory / ".steering.lock"), timeout=0):
-        rows = failed_trajectories(grades_dir)[:config["map"]["trajectories"]]
-        baseline = baseline_directory(grades_dir)
-        tokenizer = load_tokenizer(baseline)
-        servers, web, stop = {}, None, threading.Event()
-        try:
-            servers = {"teacher": connect(lambda: Teacher(config, tokenizer)), "judge": connect(lambda: Judge(config)),
-                       "student": connect(lambda: Student(config, directory, tokenizer))}
-            if any(client is None for client in servers.values()):
-                raise ValueError("The rescue map needs both servers: start `serve` (student, GPU 0) and `serve-teacher` "
-                                 "(teacher and judge, GPU 1), then rerun with --resume")
-            web = WebTools(config["tools"], baseline / "tool_cache")
-            save_provenance(directory, "map", {"servers": {name: client.identity for name, client in servers.items()},
-                                               "reader": web.identity, "tool_cache": str(baseline / "tool_cache")})
-            with ThreadPoolExecutor(max_workers=config["map"]["workers"]) as pool:
-                try:
-                    for future in as_completed([pool.submit(map_score, config, row, directory, grades_dir, servers) for row in rows]):
-                        trajectory = future.result()
-                        print(f"{trajectory['question_id']} attempt {trajectory['attempt']}: "
-                              f"{'scoring failed' if 'error' in trajectory else 'turns ' + str(trajectory['map_turns'])}", flush=True)
-                    pending = [path for path in sorted((directory / "states").glob("*.json.gz")) if load_json(path)["phase"] != "done"]
-                    for future in as_completed([pool.submit(map_state, config, path, servers, web, stop) for path in pending]):
-                        state = future.result()
-                        print(f"{state['question_id']} attempt {state['attempt']} turn {state['turn']}: {state['status']}", flush=True)
-                finally:
-                    stop.set()
-        finally:
-            close(web, servers)
-        return map_summary(directory)

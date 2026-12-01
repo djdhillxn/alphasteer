@@ -12,7 +12,7 @@
   },
   "baseline": {
     "offset": 0,
-    "limit": 100,
+    "limit": 1000,
     "attempts": 1,
     "workers": 16
   },
@@ -102,17 +102,8 @@
     "estimator": "topk",
     "selection_method": "drift_onset",
     "action_weight": 0.5,
-    "continuations": 2,
-    "acceptance_threshold": 0.5,
+    "continuations": 1,
     "workers": 8
-  },
-  "map": {
-    "trajectories": 100,
-    "turn_cap": 8,
-    "teacher_turns": 2,
-    "continuations": 2,
-    "student_rollouts": 4,
-    "workers": 16
   },
   "judge": {
     "model": "Qwen/Qwen3-32B",

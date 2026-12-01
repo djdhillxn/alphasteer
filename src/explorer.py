@@ -43,7 +43,7 @@ def run_chain(root, name):
         chain[run["stage"]] = directory
         if run["stage"] == "baseline":
             return chain
-        # Steering and rescue-map runs point at their grading run; grading runs at their baseline.
+        # Steering runs point at their grading run; grading runs at their baseline.
         directory = inside(root, directory / (run["grades_directory"] if "grades_directory" in run else run["source_run"]))
 
 

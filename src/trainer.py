@@ -8,12 +8,11 @@ import platform
 import shutil
 import time
 from fnmatch import fnmatch
-from importlib.metadata import version
 from pathlib import Path
 
 import torch
 
-from data import json_sha256, load_json, read_jsonl, save_json, save_provenance
+from data import load_json, read_jsonl, save_json, save_provenance
 from main import ROOT, load_config
 
 
@@ -201,8 +200,6 @@ def run_training(config, resume_from=None):
     manifest, records, heldout = load_sft_data(config)
     if platform.system() != "Linux" or not torch.cuda.is_available():
         raise ValueError("Execution requires the Linux/CUDA environment in requirements-gpu.txt")
-    if version("verl") != "0.9.1":
-        raise ValueError("This engine integration targets verl==0.9.1")
     if int(os.environ.get("WORLD_SIZE", 0)) != 1:
         raise ValueError("Launch with torchrun --standalone --nproc-per-node=1")
     # This driver uses one GPU. NCCL's internal Socket transport avoids needing
@@ -217,15 +214,14 @@ def run_training(config, resume_from=None):
     from verl.workers.engine_workers import TrainingWorker
 
     output = (ROOT / Path(config["checkpoint_output"]).expanduser()).resolve()
-    state = {"global_step": 0, "epoch": 0, "batch": 0, "config_sha256": json_sha256(config), "data_sha256": manifest["turns_sha256"]}
+    state = {"global_step": 0, "epoch": 0, "batch": 0}
     if resume_from:
         resume_from = (ROOT / Path(resume_from).expanduser()).resolve()
         if resume_from.parent != output:
             raise ValueError("Resume checkpoint must belong to checkpoint_output")
-        previous = load_json(resume_from / "training_state.json")
-        if any(previous[k] != state[k] for k in ("config_sha256", "data_sha256")):
-            raise ValueError("Resume configuration or data changed")
-        state = previous
+        # The position to continue from. A config or buffer edited since is recorded by the new
+        # provenance session, not refused (AGENTS.md: provenance is a record, never a gate).
+        state = {key: load_json(resume_from / "training_state.json")[key] for key in ("global_step", "epoch", "batch")}
     torch.cuda.set_device(0)
     torch.manual_seed(config["seed"])
     initialize_global_process_group()

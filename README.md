@@ -38,7 +38,7 @@ Source pins and official split definitions are in [DATASETS.md](DATASETS.md).
 
 The DeepForge pool is one fixed order: 35,278 strict-English questions, one per seed entity,
 shuffled within each depth and interleaved so that every 20 rows hold depths 1–4 as 3/7/7/3
-(15/35/35/15). Each use reads its own range. Collection reads rows 0–1,499 (`--limit 1500`), and
+(15/35/35/15). Each use reads its own range. Collection reads rows 0–999 (`baseline.limit`), and
 RL reads rows 3,000–3,999 in order (`configs/rl_data.json`), so the two share no question or seed
 entity. [DATASETS.md](DATASETS.md#training-versus-evaluation-in-this-project) lists every range.
 
@@ -50,27 +50,29 @@ steering. `serve` starts the student (port 8000, GPU 0). `serve-teacher` starts 
 `cuda_visible_devices`. With both servers up (one terminal each), every command runs to the end:
 
 ```bash
-python src/main.py baseline --output runs/deepforge-8b --limit 100      # --offset/--attempts also work
+python src/main.py baseline --output runs/deepforge-8b      # 1,000 questions, one attempt each; --limit/--offset override
 python src/main.py grade --run runs/deepforge-8b --output runs/deepforge-8b-grades
 python src/main.py steer --run runs/deepforge-8b-grades --output runs/deepforge-8b-steering
 python src/main.py summary --run runs/deepforge-8b-steering
 ```
 
-`steer` reads a complete grading run only (every baseline attempt finished and graded); otherwise
-it asks you to resume the baseline and grading first. Each steering candidate (one per failed
-trajectory, in `candidates/`) moves through four phases:
+`steer` takes the failed trajectories graded so far; a later `steer --resume` picks up any graded
+since. Each steering candidate (one per failed trajectory, in `candidates/`) moves through four
+phases:
 
 1. **Score.** Both models score every turn of the failed trajectory, and the selection rule ranks
    the eligible turns, s\* first.
 2. **Teacher.** The teacher writes s\*.
    - Its turn must be complete, well formed and call the tools validly within the student's
      remaining budget, with no more room than the student had there.
-   - A turn that fails is resampled once.
+   - A turn that fails is resampled once. So is one whose rendered prompt differs from the
+     student's saved prompt (`prompt_mismatch`), which would mean a collection bug.
    - If both samples fail, the next-ranked turn gets the same two tries. After that the candidate
-     is `teacher_rejected`, with every rejected sample and its reason kept.
+     is `teacher_rejected`, with every rejected sample and its reason kept (counted in the
+     summary's `teacher_rejections`).
    - The accepted turn is saved, then its tool calls run.
-3. **Student.** The student continues `M` times from there.
-4. **Judge.** Each continuation is graded.
+3. **Student.** The student continues once from there (`continuations`).
+4. **Judge.** The continuation is graded; the teacher turn is accepted if it is correct.
 
 If a server goes down (a crash, or a preempted spot VM), candidates stop at the phase that needs it
 and `steer` exits with code 2: restore the servers and rerun with `--resume`. Interrupted or failed
@@ -78,32 +80,10 @@ steps are redone; a tool failure after the teacher's turn reruns only the tools.
 reuses the run's saved `config.json`. Steering uses the baseline's tokenizer and tool cache, so a
 query the original trajectory issued gets the same results again.
 
-### Rescue map
-
-`steer --map` measures every eligible turn instead of steering s\* (STEERING_PLAN Phase C).
-
-```bash
-python src/main.py baseline --output runs/deepforge-8b-map-cohort --limit 150
-python src/main.py grade --run runs/deepforge-8b-map-cohort --output runs/deepforge-8b-map-cohort-grades
-python src/main.py steer --map --run runs/deepforge-8b-map-cohort-grades --output runs/deepforge-8b-map
-```
-
-The `map` config section sets the measurement:
-- It covers the first `trajectories` failed trajectories, and at most `turn_cap` eligible turns of
-  each: the first three, the last two, and the rest spaced evenly between.
-- At each turn, `teacher_turns` teacher turns (each with the same two-sample rule) are each followed
-  by `continuations` student continuations.
-- Separately, `student_rollouts` rollouts start from the same state, with the student writing the
-  turn itself.
-
-The output:
-- Each state is one file in `states/`, advanced by a pool of `workers`.
-- `map.jsonl` has one row per (trajectory, turn): the turn's features under both estimators, its
-  rank under the selection rule, and both arms' successes and trials.
-- The trajectory files keep both models' top-k tables for estimators computed offline.
-
-The map needs both servers. Resume it with `steer --map --resume --output ...`. Its turns stay out
-of SFT.
+Only an outage stops an episode: a key, balance or rate-limit error (HTTP 401, 402, 403, 429), a
+server error, or no answer at all. A query Serper rejects, a page Jina cannot read, or an empty or
+filtered reader extraction is the request's own answer: the agent sees `search_failed`,
+`page_unavailable` or `unreadable_page` and goes on, and the cache keeps it.
 
 ### Steering settings (`steering` in the config)
 
@@ -112,7 +92,7 @@ of SFT.
 | `estimator` | Per-token divergence. `topk`: reverse KL over the student's top-20 tokens, from both servers re-scoring the saved tokens (`prompt_logprobs`). `k1`: log π_student − log π_teacher on the token the student sampled, which needs only the teacher's server. |
 | `selection_method` | `drift_onset` (the first upward jump in divergence, discounted by earlier drift) or `max` (most divergent turn). |
 | `action_weight` | η in d = (1 − η)·reasoning + η·action, where each part is the mean over its contested tokens. |
-| `continuations`, `acceptance_threshold` | M student continuations per teacher turn; accept when the correct fraction reaches the threshold. |
+| `continuations` | Student continuations per teacher turn (1). The teacher turn is accepted when one of them is correct. |
 
 A turn is eligible when it has a scored token and tools are still available (not the forced
 final step); the student's final answer turn is eligible. Guided RL groups use the same rules with
@@ -134,24 +114,20 @@ names the student to train. Each source has a `kind`:
 | --- | --- | --- |
 | `accepted` | steering | the accepted teacher turns (validated turns, ours) |
 | `rescued_trajectories` | steering | every assistant turn on the same accepted branch, including the original prefix and successful continuation |
-| `interventions` | steering | every teacher turn that completed the rescue check (the no-gate ablation) |
-| `correct_episodes` | grading | every turn of every correct episode: the student's own (RFT), or the Qwen3-32B agent's (full teacher trajectories) |
+| `interventions` | steering | every teacher turn that completed the rescue check, accepted or not |
 
-An optional `limit` keeps a fixed seeded subset (matched sizes, data-size sweeps). All sources
-must share one tokenizer (the 8B and 32B do). `configs/sft_smoke.json` builds a one-epoch smoke
-buffer from a small steering run (`runs/deepforge-8b-smoke-steering`), for the first VM check of
-memory and timing.
+`configs/sft_smoke.json` builds a one-epoch smoke buffer of `interventions` from a small steering
+run (`runs/deepforge-8b-smoke-steering`), for the first VM check of memory and timing.
 
 ```bash
 python src/main.py prepare-sft --config configs/sft.json
 CUDA_VISIBLE_DEVICES=0 torchrun --standalone --nproc-per-node=1 src/trainer.py --config configs/sft.json
 ```
 
-Preparation reads finished source runs only (`steering_complete`, or complete grading).
-- **It stops** if the teacher's prompt differs from the student's at s\* or if a saved turn was cut
-  off: both mean a collection bug.
+A steering run still in progress contributes the candidates it has finished; the output's
+`pending_candidates` says how many were left.
 - **It leaves out, and counts in `manifest.json`:**
-  - turns that are not one whole think block followed by `<|im_end|>`;
+  - turns that are not one whole think block followed by `<|im_end|>`, or were cut off;
   - turns whose tool call the tools rejected as malformed (grading's format errors);
   - sequences longer than `max_sequence_tokens`.
 - **A candidate whose teacher turn is left out is dropped whole.**
@@ -166,9 +142,9 @@ observations are masked. The trainer batches groups, not turns: each epoch has
 ceil(groups / `batch_size`) optimizer steps of rescued branches (or candidates, or episodes), with
 step sizes that differ by at most one group. Log-probabilities use verl's fused kernels (torch
 backend): float32, 512 tokens at a time, never the full vocabulary-by-sequence logits. For the matched dense control, use
-`configs/sft_dense.json` in both commands with the same steering sources, limits and seed. Both
-arms take the lowest-index successful continuation of each accepted intervention. They therefore
-share their groups and take the same optimizer steps over the same branches. Dense SFT supervises
+`configs/sft_dense.json` in both commands with the same steering sources and seed. Both arms use
+the successful continuation of each accepted intervention. They therefore share their groups and
+take the same optimizer steps over the same branches. Dense SFT supervises
 every assistant turn of a branch, the intervention-only arm only its teacher turn.
 
 `heldout` samples teacher turns that completed the rescue check without being accepted, the same
@@ -177,8 +153,7 @@ are left out of every source. The trainer reports their mean
 NLL before the first step and after each epoch. `checkpoint_output/metrics.jsonl` holds one row
 per optimizer step and one per held-out evaluation. Step rows have the loss, gradient norm, LR,
 turns, tokens, seconds, and peak GPU and CPU memory. The final bf16 export records its parent, data
-and schedule (`training_lineage.json`), and `eval-report` pairs the matched arms only when both
-agree.
+and schedule (`training_lineage.json`); `eval-report` notes it if the matched arms differ.
 
 `cpu_offload` keeps the fp32 weights, gradients and Adam states in CPU memory (FSDP2), so the 8B
 trains on one GPU. GPU 1 is free meanwhile: the dense control can train there at the same time
@@ -396,10 +371,12 @@ same seed. For smaller smoke runs supply a separate `--output`.
 numeric accuracy percentages, ready to import into an ACL table. Avg@k averages a question's k
 binary correctness verdicts (k is the set's draws), then averages questions; at k = 1 it is plain
 accuracy. A budget-exhausted answerless attempt earns zero. A pending retry or judge error leaves
-the cell incomplete. `report.md` shows progress. `report.json` includes Pass@k, question-bootstrap 95% intervals, paired
-differences, group breakdowns, the 774-question FRAMES sensitivity result, and provenance.
-The CSV requires all three complete populations and comparable protocols. Paired differences
-use the same IDs, reader and settings. The dense comparison also checks the rescued-branch digest.
+the cell incomplete, and a checkpoint enters the CSV once its three cells are complete.
+`report.md` shows progress. `report.json` includes Pass@k, question-bootstrap 95% intervals,
+paired differences on the same question IDs, group breakdowns, the 774-question FRAMES sensitivity
+result, and provenance. Anything that differs from `configs/eval.json` (questions, draws, model,
+protocol, grader version, tool environment, the matched arms' branches or schedule, an RL arm's
+initialization) is a note beside the scores in both reports; it never withholds them.
 
 **Audit.** Run `python src/main.py eval-audit` after grading, with DeepForge prepared and the
 32B judge online. This reads saved trajectories. GAIA gets a second score on every attempt

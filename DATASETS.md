@@ -36,10 +36,8 @@ own range of it, and the SFT and RL ranges share no question or seed entity:
 
 | Use | Rows | Depths 1/2/3/4 |
 | --- | --- | --- |
-| Steering rescue map (its own baseline run) | 0–149 | 23/53/52/22 |
-| SFT collection | 0–1,499 | 225/525/525/225 |
-| SFT collection extension, if needed | 1,500–1,999 | 75/175/175/75 |
-| Unused | 2,000–2,999 | 150/350/350/150 |
+| SFT collection (one attempt per question) | 0–999 | 150/350/350/150 |
+| Unused | 1,000–2,999 | 300/700/700/300 |
 | RL file (`configs/rl_data.json`), read in order; each 30-step arm uses rows 3,000–3,959 | 3,000–3,999 | 150/350/350/150 |
 
 Every range has the same depth mix. No stage selects questions by depth or difficulty: depth

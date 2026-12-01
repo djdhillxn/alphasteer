@@ -1,8 +1,8 @@
 """Group RL for the search agent on verl: training data, the agent loop, and the judge reward.
 
 verl runs the RL itself: its V1 trainer (`python -m verl.trainer.main_ppo`), configured by
-`configs/rl_rloo.yaml` and `configs/rl_guided.yaml`. This module supplies the project-specific
-pieces verl loads; `guided.py` adds the teacher-guided groups and their credit and loss on top.
+`configs/rl_mixed_rloo.yaml`. This module supplies the project-specific pieces verl loads;
+`mixed_rloo.py` adds the method on top: steered groups, their credit and the imitation loss.
 
   prepare_rl_data       DeepForge questions -> a training parquet file in verl's dataset format.
   AlphaSteerAgentLoop   The search agent as a verl agent loop. It has the same system prompt,
@@ -15,7 +15,7 @@ pieces verl loads; `guided.py` adds the teacher-guided groups and their credit a
                         correct, else 0. verl serves the judge as a generative reward model on
                         its own GPU, and this function sends it the same request as `grading.py`.
 
-Groups, advantages and the update are verl's (see the configs): n rollouts per question, RLOO
+Groups, advantages and the update are verl's (see the config): n rollouts per question, RLOO
 advantages, token-mean PPO loss, and truncated importance weights against the rollout
 log-probabilities. Prompt and tool-observation tokens have response_mask 0 and are never trained.
 """
@@ -63,9 +63,9 @@ def prepare_rl_data(config, output=None):
     """Prepare the DeepForge training slice for verl.
 
     The slice is one contiguous range of the prepared pool, an order that is already seeded and
-    depth-stratified, with one question per seed entity. verl reads it in file order, so every
-    arm trains on the same questions, and a range apart from the SFT collection's shares no
-    question or seed entity with it (DATASETS.md).
+    depth-stratified, with one question per seed entity. verl reads it in file order, so a rerun
+    trains on the same questions, and a range apart from the SFT collection's shares no question
+    or seed entity with it (DATASETS.md).
     """
     from collections import Counter
     import pyarrow as pa
@@ -136,7 +136,7 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
     collection re-renders the chat each turn. The tokens trained on are therefore exactly the
     tokens the model saw.
 
-    Restart states (for teacher-guided groups, `guided.py`). A restart state is a trajectory
+    Restart states (for steered groups, `mixed_rloo.py`). A restart state is a trajectory
     prefix: its tokens (prompt plus response so far), its chat messages, its turn counters and
     the budgets it used. `run(restart=...)` continues from one instead of from the question; the
     restored response tokens are context (mask 0). Each trajectory reports where every assistant
@@ -189,7 +189,7 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
                 # that ended exactly there, or tool observations that did not fit.
                 self.state["status"] = "response_cap"
             output.extra_fields.update(self.state)
-            # Restart points for guided groups. The guided worker removes them before the
+            # Restart points for steered groups. The mixed-policy worker removes them before the
             # trajectory is stored (the chat holds every tool observation).
             output.extra_fields["history"] = {"messages": self.agent_data.messages, "turns": self.turns}
             return output

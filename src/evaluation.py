@@ -427,7 +427,7 @@ def eval_report(evaluation):
             except (ValueError, OSError, KeyError, IndexError) as error:
                 cell["notes"] = [f"unreadable run: {error}"]
             cells[row, name] = cell
-    # The lineage the method contrasts rest on, noted where it differs: RL arms start from the
+    # The lineage the method contrasts rest on, noted where it differs: the RL run starts from the
     # evaluated SFT export, and the matched SFT arms share rescued branches and training schedule.
     for (row, name), cell in cells.items():
         parent = evaluation["models"][row].get("parent")
@@ -435,8 +435,7 @@ def eval_report(evaluation):
         if cell["complete"] and reference.get("complete") and (cell["parent"] or {}).get("parent_sha256") != reference["weights"]:
             cell["notes"].append(f"RL initialization differs from the evaluated {parent} weights")
     for name in evaluation["sets"]:
-        for arm, control, field in (("sft-dense", "sft", "branches_sha256"), ("sft-dense", "sft", "schedule"),
-                                    ("rl-guided", "rl-rloo", "parent_sha256")):
+        for arm, control, field in (("sft-dense", "sft", "branches_sha256"), ("sft-dense", "sft", "schedule")):
             left, right = cells.get((arm, name), {}), cells.get((control, name), {})
             if (left.get("complete") and right.get("complete")
                     and (left["parent"] or {}).get(field) != (right["parent"] or {}).get(field)):

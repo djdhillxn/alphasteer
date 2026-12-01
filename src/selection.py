@@ -166,18 +166,17 @@ def drift_onset(d, candidates):
     return {"floor": floor, "delta": delta, "w": w, "sigma": sigma}
 
 
-def select_turn(d, candidates, method):
-    """Pick s*: the drift-onset turn, or the most divergent turn for method "max".
+def select_turn(d, candidates):
+    """Pick s*, the drift-onset turn (the most divergent turn if every σ is zero).
 
-    `ranked` lists every candidate, s* first and then the others by the same rule (σ, then d, for
-    drift onset; d for "max"): the order in which steering falls back.
+    `ranked` lists every candidate, s* first and then the others by σ, then d: the order in which
+    steering falls back.
     """
     scores = drift_onset(d, candidates)
     sigma = scores["sigma"]
-    if method == "drift_onset" and max(sigma[i] for i in candidates) > 0:
+    if max(sigma[i] for i in candidates) > 0:
         selected = max(candidates, key=lambda i: sigma[i])
     else:
         selected = max(candidates, key=lambda i: d[i])
-    key = (lambda i: (sigma[i], d[i])) if method == "drift_onset" else (lambda i: d[i])
-    ranked = [selected] + sorted((i for i in candidates if i != selected), key=key, reverse=True)
-    return {"method": method, "candidates": candidates, "selected_turn": selected, "ranked": ranked, "d": list(d), **scores}
+    ranked = [selected] + sorted((i for i in candidates if i != selected), key=lambda i: (sigma[i], d[i]), reverse=True)
+    return {"method": "drift_onset", "candidates": candidates, "selected_turn": selected, "ranked": ranked, "d": list(d), **scores}

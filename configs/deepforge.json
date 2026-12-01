@@ -99,8 +99,6 @@
     "cuda_visible_devices": "1"
   },
   "steering": {
-    "estimator": "topk",
-    "selection_method": "drift_onset",
     "action_weight": 0.5,
     "continuations": 1,
     "workers": 8

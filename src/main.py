@@ -1,6 +1,6 @@
 """Command line for collection (baseline → grade → steer), SFT and RL data, evaluation, and the explorer.
 
-RL training itself runs through verl's trainer; see configs/rl_rloo.yaml.
+RL training itself runs through verl's trainer; see configs/rl_mixed_rloo.yaml.
 """
 
 import argparse

@@ -92,15 +92,13 @@ def validate_config(config):
                 require(teacher[key] == judge[key], f"teacher and judge share one server but differ in {key}")
     if "steering" in config:
         steering = config["steering"]
-        require(steering["estimator"] in ("k1", "topk"), "steering.estimator must be k1 or topk")
-        require(steering["selection_method"] in ("drift_onset", "max"), "steering.selection_method must be drift_onset or max")
         require(0 <= steering["action_weight"] <= 1, "steering.action_weight must be in [0, 1]")
         counts(steering, "steering", ("continuations", "workers"))
         # Top-k re-scores each turn's whole sequence on the student server, and vLLM rejects a prompt
         # that fills its context (it needs room for one output token). A turn cut off at the agent's
         # budget therefore needs a server limit above that budget.
-        require(steering["estimator"] != "topk" or inference.get("context_budget", inference["max_model_len"]) < inference["max_model_len"],
-                "steering.estimator topk needs inference.context_budget below max_model_len (full-context turns are re-scored)")
+        require(inference.get("context_budget", inference["max_model_len"]) < inference["max_model_len"],
+                "steering re-scores full-context turns: inference.context_budget must be below max_model_len")
 
 
 # ---------------------------------------------------------------------------

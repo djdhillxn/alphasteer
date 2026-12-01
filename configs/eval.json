@@ -5,9 +5,9 @@
   "workers": 32,
   "bootstrap": {"resamples": 10000, "confidence": 0.95, "seed": 769},
   "sets": {
-    "browsecomp": {"dataset": "browsecomp", "limit": 1266, "attempts": 1},
+    "browsecomp": {"dataset": "browsecomp", "limit": 1266, "attempts": 4},
     "gaia": {"dataset": "gaia", "subset": "text103", "limit": 103, "attempts": 4},
-    "frames": {"dataset": "frames", "limit": 824, "attempts": 2}
+    "frames": {"dataset": "frames", "limit": 824, "attempts": 4}
   },
   "models": {
     "qwen3-8b": {
@@ -23,22 +23,10 @@
       "versus": "qwen3-8b",
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-dense/final"}}
     },
-    "rl-rloo": {
-      "label": "Intervention-only SFT + RLOO",
+    "rl-mixed-rloo": {
+      "label": "Intervention-only SFT + mixed-policy RLOO",
       "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-rloo/global_step_30/hf"}},
-      "parent": "sft"
-    },
-    "rl-guided": {
-      "label": "Intervention-only SFT + guided RL",
-      "versus": ["sft", "rl-rloo", "rl-guided-context"],
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided/global_step_30/hf"}},
-      "parent": "sft"
-    },
-    "rl-guided-context": {
-      "label": "RL: guided, teacher turns as context only (β = 0)",
-      "versus": "sft",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-guided-context/global_step_30/hf"}},
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-mixed-rloo/global_step_30/hf"}},
       "parent": "sft"
     }
   },
@@ -47,6 +35,6 @@
     "browsecomp-dev": {"dataset": "browsecomp", "subset": "dev50", "limit": 50, "attempts": 1}
   },
   "dev_output": "runs/eval-dev",
-  "paper_rows": ["qwen3-8b", "sft-dense", "sft", "rl-rloo", "rl-guided"],
+  "paper_rows": ["qwen3-8b", "sft-dense", "sft", "rl-mixed-rloo"],
   "audit": {"sample": 50, "agreement_sample": 10, "seed": 769}
 }

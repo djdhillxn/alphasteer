@@ -67,16 +67,14 @@ def score_and_select(config, episode, teacher, student):
     """Score every turn on exactly the student's context, then rank the eligible turns.
 
     Returns the scoring cost (prefill tokens per server) and the selection, None when no turn is
-    eligible. Per-turn features are kept under every computed estimator (k1 always, top-k when
-    selected), so estimators can be compared offline.
+    eligible. The top-k reverse KL selects; per-turn features are also kept under k1, for comparison.
     """
-    steering, settings = config["steering"], config["inference"]
-    turns, key = episode["turns"], steering["estimator"]
-    scored = score_turns(episode, teacher, student, key)
+    steering, settings, turns = config["steering"], config["inference"], episode["turns"]
+    scored = score_turns(episode, teacher, student)
     prefill = sum(score["prefill_tokens"] for score in scored)
-    cost = {"teacher": prefill, "student": prefill if key == "topk" else 0}
+    cost = {"teacher": prefill, "student": prefill}
     choices = [turn["response"]["choices"][0] for turn in turns]
-    estimators = [name for name in ("k1", "topk") if name in scored[0]]
+    estimators = ("k1", "topk")
     stats = {name: [turn_divergence(score[name], choice["token_ids"], [entry["logprob"] for entry in choice["logprobs"]["content"]],
                                     score["teacher_logprobs"], steering["action_weight"]) for score, choice in zip(scored, choices)]
              for name in estimators}
@@ -85,21 +83,21 @@ def score_and_select(config, episode, teacher, student):
                                 settings["max_tool_calls"], settings["max_assistant_turns"])
     if not candidates:
         return cost, None
-    selection = select_turn([turn["d"] for turn in stats[key]], candidates, steering["selection_method"])
+    selection = select_turn([turn["d"] for turn in stats["topk"]], candidates)
     selection.update(
-        estimator=key, action_weight=steering["action_weight"], turns=stats, tool_calls_before=before,
+        estimator="topk", action_weight=steering["action_weight"], turns=stats, tool_calls_before=before,
         # What the student did at each turn, to compare which kinds of turns get steered and rescued.
         kinds=["cut_off" if choice["finish_reason"] == "length" else "answer" if not choice["message"].get("tool_calls")
                else "tool_after_reasoning" if turn["think_tokens"] else "tool_without_reasoning"
-               for choice, turn in zip(choices, stats[key])],
+               for choice, turn in zip(choices, stats["topk"])],
         token_scores={name: [score[name] for score in scored] for name in estimators},
         teacher_logprobs=[score["teacher_logprobs"] for score in scored],
-        rescore_gap=max(score.get("rescore_gap", 0.0) for score in scored))
+        rescore_gap=max(score["rescore_gap"] for score in scored))
     return cost, selection
 
 
 def teacher_problem(token_ids, finish_reason, calls, tool_calls_before, max_tool_calls):
-    """Why a teacher turn cannot steer, or None. Collection and guided RL groups share this rule.
+    """Why a teacher turn cannot steer, or None. Collection and RL's steered groups share this rule.
 
     `calls` are the turn's parsed tool calls as {"name", "arguments"}. The turn must be complete and
     well formed, every <tool_call> in it must have parsed, and its calls must be valid and fit the
@@ -257,10 +255,10 @@ def judge_phase(config, candidate, judge):
     candidate.update(phase="done", status="completed")
 
 
-def ready(config, servers, phase):
-    """Is every server this phase needs online? Top-k scoring needs the student's server too."""
+def ready(servers, phase):
+    """Is every server this phase needs online? Scoring needs both: top-k re-scores on each."""
     if phase == "score":
-        return servers.get("teacher") is not None and (config["steering"]["estimator"] != "topk" or servers.get("student") is not None)
+        return servers.get("teacher") is not None and servers.get("student") is not None
     return servers.get(phase) is not None
 
 
@@ -271,7 +269,7 @@ def advance(config, row, directory, grades_dir, servers, web, stop):
     save = lambda value: save_json(path, value)
     episode = None
     try:
-        while candidate["phase"] != "done" and ready(config, servers, candidate["phase"]) and not stop.is_set():
+        while candidate["phase"] != "done" and ready(servers, candidate["phase"]) and not stop.is_set():
             phase = candidate["phase"]
             if phase in ("score", "teacher") and episode is None:
                 episode = load_json(Path(grades_dir) / row["episode_file"])
@@ -407,7 +405,7 @@ def run_steering(config, grades_dir, directory, resume):
                 servers = {"teacher": connect(lambda: Teacher(config, tokenizer)), "judge": connect(lambda: Judge(config)),
                            "student": connect(lambda: Student(config, directory, tokenizer))}
             runnable = [row for row in rows if (row["question_id"], row["attempt"]) in phases
-                        and ready(config, servers, phases[(row["question_id"], row["attempt"])])]
+                        and ready(servers, phases[(row["question_id"], row["attempt"])])]
             if phases and not runnable:
                 raise ValueError("The servers for the pending phases are not online: start `serve` (student, GPU 0) and "
                                  "`serve-teacher` (teacher and judge, GPU 1), then rerun with --resume")

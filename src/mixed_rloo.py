@@ -7,15 +7,13 @@ from there, and those steered rollouts join the group. Only a group of n real ou
 a tool-provider failure or a judge error is no outcome, so such a group stays as it is (its invalid
 rollouts train nothing).
 
-1. Steering point. One failed rollout τ is drawn among those with a candidate turn (a draw seeded
-   by the question and step). The Qwen3-32B teacher scores every token the student generated in τ,
-   on exactly the student's context (one prompt-logprobs request), and collection's steering rule
-   picks the turn s* (`selection.py`: per-turn divergence, then drift onset). RL samples at
-   temperature 1, so k1 on the sampled token estimates the reverse KL without bias here.
+1. Steering point. The largest peak drift selects the source among eligible failed rollouts. The current rollout policy
+   supplies its top 20 IDs at each generated position. The teacher scores those exact IDs on the
+   same prefix. Collection and RL share the per-turn score and drift-onset ranking.
 
 2. Teacher turn. The teacher writes turn s* on exactly the student's context before it (τ up to s*:
    its system prompt, history and budgets), as in collection. The turn must pass collection's
-   acceptance rule (`steering.teacher_problem`: complete, well formed, valid tool calls within the
+   acceptance rule (`selection.teacher_problem`: complete, well formed, valid tool calls within the
    remaining budget), and is resampled once if it does not. Its tools then run once. If it is
    dropped (rejected twice, its tools fail, or its observations overflow the response budget), the
    group stays its n failures, which train nothing.
@@ -26,7 +24,7 @@ rollouts train nothing).
 4. Credit, with rewards R in {0, 1}: every member's advantage is its reward minus the mean reward
    of the group's other valid members (RLOO over the whole group). With all n on-policy rollouts
    failed and c steered rollouts correct, each on-policy rollout gets −c/(n + K − 1) and a correct
-   steered rollout 1 − (c − 1)/(n + K − 1): n = 4 and K = 2 give −0.2 and +1.0 for c = 1. Only
+   steered rollout 1 − (c − 1)/(n + K − 1): n = 4 and K = 1 give −0.25 and +1.0 for c = 1. Only
    tokens the student sampled get this credit: the steered rollouts' copied prefix and the
    teacher's turn are context (mask 0). τ's own turns before s* are that same prefix, so they are
    context too: the problem began at s*.
@@ -63,7 +61,7 @@ from tensordict import TensorDict
 from data import load_json, save_json, weights_identity
 from rl import ROOT, AlphaSteerAgentLoop, restart_state
 from agent import logprob_tables
-from selection import eligible_turns, k1_scores, select_turn, turn_divergence
+from selection import TOP_K, eligible_turns, scored_turn, select_turn, student_support, support_args
 from tools import InfrastructureError
 from verl.experimental.agent_loop.agent_loop import DictConfigWrap, ToolListWrap
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ, AgentLoopWorkerTQ, PPOTrainerSync
@@ -76,7 +74,7 @@ from verl.workers.utils.padding import no_padding_2_padding
 
 logger = logging.getLogger(__name__)
 # A dropped teacher turn is resampled once unless its tools failed or its observations overflowed
-# the response budget: every other reason is steering.teacher_problem's, which collection resamples.
+# the response budget: every other reason is selection.teacher_problem's, which collection resamples.
 NOT_RESAMPLED = {"tools_failed", "response_budget"}
 TEACHER_ERRORS = (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError)
 
@@ -209,11 +207,22 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                                       self.inference["max_assistant_turns"])]
         if not sources:
             return self._skip(sessions, record, "no_candidate_turn")
-        # Seeded by the question and step (verl's uid is new in every run), so a rerun draws the same source.
-        record["source"] = random.Random(f"{self.seed}:{question_id}:{step}").choice(sources)
-        source = sessions[record["source"]]
+        # Shuffle once to break exact ties reproducibly. Compare each rollout at its own
+        # best eligible turn; the peak drift is a heuristic for intervention opportunity.
+        random.Random(f"{self.seed}:{question_id}:{step}").shuffle(sources)
+        best = (-1.0, -1.0)
+        prefill = 0
+        record["source_scores"] = []
         try:
-            selection = await self._select(source)
+            for index in sources:
+                ranked = await self._select(sessions[index])
+                prefill += ranked["prefill_per_model"]
+                turn = ranked["selected_turn"]
+                score = (ranked["sigma"][turn], ranked["d"][turn])
+                record["source_scores"].append({"rollout": index, "turn": turn, "sigma": score[0], "d": score[1]})
+                if score > best:
+                    best, selection, record["source"] = score, ranked, index
+            source = sessions[record["source"]]
             restart = restart_state(source["output"], source["history"], selection["selected_turn"])
             token_ids, finish_reason = await self._teacher_sample(restart)
         except TEACHER_ERRORS as error:
@@ -236,9 +245,8 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                 drops += [second["dropped"]] if after is None else []
         record["teacher"] = entry
         # The group's accounting for step_metrics, carried by its first on-policy rollout.
-        output = source["output"]
-        accounting = {"teacher_prefill": len(output.prompt_ids) + len(output.response_ids),
-                      "teacher_generated": generated, "teacher_drops": drops}
+        accounting = {"teacher_prefill": prefill,
+                      "student_prefill": prefill, "teacher_generated": generated, "teacher_drops": drops}
         if after is None:
             return self._skip(sessions, {**record, **accounting}, "teacher_dropped", accounting)
         steered = await self._sessions(prompt, params, trajectory, trace, [after] * self.settings.continuations,
@@ -252,7 +260,8 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         for session in steered:
             extra = session["output"].extra_fields
             extra["mixed_rloo"] = {"role": "steered", "turn": turn, "teacher_span": after["teacher_span"]}
-            record["steered"].append({"status": extra["status"], "final_answer": extra["final_answer"],
+            record["steered"].append({"splice_check": extra.get("splice_check", {"reason": "no_student_turn"}),
+                                      "status": extra["status"], "final_answer": extra["final_answer"],
                                       "reward": session["output"].reward_score,
                                       "judge_error": extra.get("reward_extra_info", {}).get("judge_error")})
         self._save(record)
@@ -290,13 +299,15 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                                    dataset_cls=self.dataset_cls, data_config=DictConfigWrap(self.config.data),
                                    tools=ToolListWrap(self.tools))
 
-    async def _teacher_request(self, body):
+    async def _model_request(self, body, student=False):
         """POST to the Qwen3-32B server through verl's reward router, with the teacher's retries."""
-        url = f"http://{self.config.alphasteer.teacher_router}/v1/completions"
+        address = self.config.alphasteer.student_server if student else self.config.alphasteer.teacher_router
+        model = self.config.actor_rollout_ref.model.path if student else self.config.reward.reward_model.model_path
+        url = f"http://{address}/v1/completions"
         for attempt in range(self.teacher["retries"] + 1):
             try:
                 async with httpx.AsyncClient(timeout=self.config.alphasteer.teacher_timeout_seconds) as client:
-                    response = await client.post(url, json={"model": self.config.reward.reward_model.model_path, **body})
+                    response = await client.post(url, json={"model": model, **body})
                     response.raise_for_status()
                 return response.json()
             except httpx.HTTPError:
@@ -304,38 +315,32 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                     raise
                 await asyncio.sleep(2 ** attempt)
 
-    async def _teacher_logprobs(self, output):
-        """The teacher's log-probability of every response token of a trajectory.
-
-        One request returns it for every token (`prompt_logprobs`), on exactly the student's own
-        context. Context positions (tool observations, restored prefixes) come back too; callers
-        keep the student's generated tokens.
-        """
-        payload = await self._teacher_request({"prompt": list(output.prompt_ids) + list(output.response_ids),
-                                               "max_tokens": 1, "temperature": 0.0, "prompt_logprobs": 1})
-        tables = logprob_tables(payload["choices"][0]["prompt_logprobs"][len(output.prompt_ids):])
-        if len(tables) != len(output.response_ids):
-            raise ValueError("The teacher returned log-probabilities for a different number of tokens")
-        return [table[token] for token, table in zip(output.response_ids, tables)]
-
     async def _select(self, source):
-        """Score the source trajectory with the teacher and select s* by the steering rule.
-
-        Only the student's generated tokens are scored, turn by turn, against the student's rollout
-        log-probabilities. RL samples from the raw policy (temperature 1), so k1 on the sampled
-        token is an unbiased estimate of the reverse KL here; collection, which samples at
-        temperature 0.6, uses the top-k estimator instead (selection.py).
-        """
+        """Rescore the synchronized rollout policy and teacher on identical token prefixes."""
         output, history = source["output"], source["history"]
-        teacher = await self._teacher_logprobs(output)
-        turns = []
-        for turn in history["turns"]:
-            start, end = turn["start"], turn["end"]  # verl's response cap may cut the last turn short
-            student, teacher_turn = output.response_logprobs[start:end], teacher[start:end]
-            turns.append(turn_divergence(k1_scores(student, teacher_turn), output.response_ids[start:end],
-                                         student, teacher_turn, self.steering["action_weight"]))
         candidates = restart_points(output, history, self.inference["max_tool_calls"], self.inference["max_assistant_turns"])
-        return {**select_turn([turn["d"] for turn in turns], candidates), "turns": turns}
+        sequence = list(output.prompt_ids) + list(output.response_ids)
+        prefix_length = len(output.prompt_ids)
+        spans = [(prefix_length + turn["start"], min(len(sequence), prefix_length + turn["end"]))
+                 for turn in history["turns"]]
+        first, last = spans[candidates[0]][0], spans[candidates[-1]][1]
+        # RL history is append-only, so one prefill per model covers all eligible turns.
+        body = {"prompt": sequence[:last], "max_tokens": 1, "temperature": 0.0, "prompt_logprobs": TOP_K}
+        student = await self._model_request(body, student=True)
+        own = logprob_tables(student["choices"][0]["prompt_logprobs"][first:])
+        support = [student_support(row) for row in own]
+        teacher = await self._model_request({**body, "vllm_xargs": support_args(support)})
+        other = logprob_tables(teacher["choices"][0]["prompt_logprobs"][first:])
+        if len(own) != last - first or len(other) != last - first:
+            raise ValueError("Model score response is misaligned with the RL trajectory")
+        turns = [None] * len(spans)
+        for index in candidates:
+            start, end = spans[index]
+            segment = slice(start - first, end - first)
+            turns[index], _, _ = scored_turn(sequence[start:end], own[segment], other[segment],
+                                             support[segment], self.steering["action_weight"])
+        result = select_turn([turn["d"] if turn else 0.0 for turn in turns], candidates)
+        return {**result, "turns": turns, "estimator": "topk", "prefill_per_model": last}
 
     async def _teacher_sample(self, restart):
         """One teacher turn at the restart state: (generated token IDs, finish reason).
@@ -349,7 +354,7 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         if room < 1:
             raise ValueError("No token budget is left for a teacher turn")
         teacher = self.teacher
-        payload = await self._teacher_request({
+        payload = await self._model_request({
             "prompt": restart["token_ids"], "n": 1, "max_tokens": room,
             "temperature": teacher["temperature"], "top_p": teacher["top_p"], "top_k": teacher["top_k"],
             "return_token_ids": True})
@@ -436,6 +441,7 @@ class AlphaSteerTrainer(PPOTrainerSync):
         # Steered groups send teacher requests to the judge's server through verl's reward router.
         # The workers are created after this, from this same config object.
         self.config.alphasteer.teacher_router = self.reward_loop_manager.reward_router_address
+        self.config.alphasteer.student_server = self.llm_server_manager.server_addresses[0]
 
     def _compute_advantage(self, batch, metrics):
         batch = super()._compute_advantage(batch, metrics)
@@ -531,6 +537,7 @@ def step_metrics(rows, credit, coef, teacher_tokens):
             "compute/student_trajectories": len(stored),
             "compute/student_tokens": sum(row["fresh_tokens"] for row in stored),
             "compute/judge_calls": sum(row["status"] == "answered" for row in stored),
+            "compute/student_scoring_tokens": sum(info.get("student_prefill", 0) for info in infos),
             "compute/teacher_prefill_tokens": sum(info.get("teacher_prefill", 0) for info in infos),
             "compute/teacher_generated_tokens": sum(info.get("teacher_generated", 0) for info in infos),
             "steered/all_fail_questions": sum(info.get("skipped") != "invalid_rollouts" for info in infos),

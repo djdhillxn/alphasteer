@@ -29,7 +29,7 @@ from uuid import uuid4
 from agent import FINAL_STEP, final_answer, new_episode, utc_now
 from data import load_dataset, load_json, save_json, save_provenance
 from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict, reference_answer
-from steering import teacher_problem
+from selection import teacher_problem
 from tools import TOOL_SCHEMAS, InfrastructureError, WebTools
 from verl.experimental.agent_loop.agent_loop import AgentLoopOutput
 from verl.experimental.agent_loop.tool_agent_loop import AgentData, AgentState, ToolAgentLoop
@@ -227,7 +227,7 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
         """Append a teacher's turn (its exact tokens) to a restart state and run its tool calls.
 
         Restart points always have tools available (`selection.eligible_turns`). The turn must pass
-        collection's acceptance rule (`steering.teacher_problem`: complete, well formed, and valid
+        collection's acceptance rule (`selection.teacher_problem`: complete, well formed, and valid
         calls that fit the remaining budget); otherwise {"dropped": reason} comes back before any
         tool runs. The calls run here, once, and the returned state ends after their observations,
         so every student continuation of the teacher turn sees the same observations. The teacher's
@@ -284,6 +284,15 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
         if room < 1:
             state["status"] = "response_cap"
             return AgentState.TERMINATED
+        if not self.turns and self.restart and "teacher_span" in self.restart:
+            # Compare against the actual generation input after any forced-final message merge.
+            expected = self.restart["token_ids"]
+            base = len(expected) - self.restart["response_length"]
+            start, end = (base + offset for offset in self.restart["teacher_span"])
+            state["splice_check"] = {
+                "teacher_tokens_retained": agent_data.prompt_ids[start:end] == expected[start:end],
+                "observation_tokens_retained": agent_data.prompt_ids[end:len(expected)] == expected[end:],
+                "forced_final": state["final_step"]}
         messages_before = len(agent_data.messages)
         # Where this turn starts: enough to rebuild the restart state before it (restart_state).
         turn = {"start": len(agent_data.response_mask), "messages": messages_before,

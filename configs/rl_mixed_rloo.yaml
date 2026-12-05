@@ -23,10 +23,11 @@ alphasteer:
   base_config: configs/deepforge.json   # student prompt and budgets, web tools, judge and teacher, steering rule
   tool_cache: runs/rl-tool-cache        # shared by RL runs: the same query gets the same observation
   rollout_retries: 2                    # restarts of a trajectory after a tool-provider failure
+  student_server: null                  # live synchronized rollout policy for top-20 scoring
   teacher_router: null                  # set at start-up: verl's router to the Qwen3-32B server
   teacher_timeout_seconds: 900          # teacher requests queue behind the judge on the shared server
   mixed_rloo:
-    continuations: 2                    # steered rollouts after the teacher's turn in an all-fail group
+    continuations: 1                    # steered rollouts after the teacher's turn in an all-fail group
     imitation_coef: 1.0                 # beta on the teacher turn's imitation loss (weighted by Q)
     record_dir: ${oc.env:PWD}/runs/${trainer.experiment_name}/steered   # one JSON per all-fail question and step
 
@@ -75,6 +76,8 @@ actor_rollout_ref:
       weight_decay: 0.0
   rollout:
     name: vllm
+    logprobs_mode: raw_logprobs
+    max_model_len: 20480                  # scoring prefill needs one extra output position
     mode: async
     n: 4                                # on-policy trajectories per question; an all-fail group adds its steered ones
     temperature: 1.0                    # raw policy: the importance weights compare like with like
@@ -119,8 +122,9 @@ reward:
       gpu_memory_utilization: 0.9
       enforce_eager: false              # CUDA graphs: teacher turns are long generations
       max_model_len: 36864              # as the collection teacher/judge server
-      prompt_length: 32768
-      response_length: 4096
+      prompt_length: 28672
+      logprobs_mode: raw_logprobs
+      response_length: 8192
 
 trainer:
   project_name: alphasteer
@@ -142,4 +146,6 @@ ray_kwargs:
     runtime_env:
       # Runs in every verl process: verl's "sync" trainer becomes mixed_rloo.AlphaSteerTrainer, and
       # the actor's loss gains the imitation term (mixed_rloo.alphasteer_ppo_loss).
+      env_vars:
+        VLLM_USE_V2_MODEL_RUNNER: "0"
       worker_process_setup_hook: mixed_rloo.setup_worker

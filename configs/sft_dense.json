@@ -13,6 +13,7 @@
     "run": "runs/deepforge-8b-steering",
     "size": 64
   },
+  "match_buffer": "runs/deepforge-8b-sft",
   "data_output": "runs/deepforge-8b-sft-dense",
   "checkpoint_output": "checkpoints/deepforge-8b-sft-dense",
   "batch_size": 16,

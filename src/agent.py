@@ -22,6 +22,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from data import json_sha256, weights_identity, load_dataset, load_json, save_bytes, save_json, save_provenance
+from selection import TOP_K, student_support, support_args
 from tools import InfrastructureError, REQUIRED_ENV, READER_PROMPT, TOOL_SCHEMAS, WebTools, parse_call, request_with_retries
 
 
@@ -94,10 +95,12 @@ def validate_config(config):
         steering = config["steering"]
         require(0 <= steering["action_weight"] <= 1, "steering.action_weight must be in [0, 1]")
         counts(steering, "steering", ("continuations", "workers"))
+        paired = steering.get("paired_control_questions", 0)
+        require(type(paired) is int and paired >= 0, "steering.paired_control_questions must be a nonnegative integer")
         # Top-k re-scores each turn's whole sequence on the student server, and vLLM rejects a prompt
         # that fills its context (it needs room for one output token). A turn cut off at the agent's
         # budget therefore needs a server limit above that budget.
-        require(inference.get("context_budget", inference["max_model_len"]) < inference["max_model_len"],
+        require(inference.get("context_budget", inference["max_model_len"]) < min(inference["max_model_len"], config["teacher"]["max_model_len"]),
                 "steering re-scores full-context turns: inference.context_budget must be below max_model_len")
 
 
@@ -124,6 +127,7 @@ def server_environment(settings, api_key):
     """FlashInfer's sampler needs nvcc to warm up, so vLLM uses its other GPU sampler (see GCP.md)."""
     environment = os.environ.copy()
     environment.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
+    environment["VLLM_USE_V2_MODEL_RUNNER"] = "0"
     if settings.get("cuda_visible_devices") is not None:
         environment["CUDA_VISIBLE_DEVICES"] = settings["cuda_visible_devices"]
     environment.pop("VLLM_API_KEY", None)
@@ -155,7 +159,7 @@ def vllm_command(model, revision, settings, weights=None):
         "--tensor-parallel-size", str(settings["tensor_parallel_size"]),
         "--max-model-len", str(settings["max_model_len"]),
         "--gpu-memory-utilization", str(settings["gpu_memory_utilization"]),
-        "--max-num-seqs", str(settings["max_num_seqs"]),
+        "--max-num-seqs", str(settings["max_num_seqs"]), "--max-logprobs", str(TOP_K + 1),
         "--enable-auto-tool-choice", "--tool-call-parser", "hermes", "--reasoning-parser", "qwen3",
         "--generation-config", "vllm", "--logprobs-mode", "raw_logprobs", "--enable-prefix-caching",
         "--enable-chunked-prefill", "--max-num-batched-tokens", str(settings.get("max_num_batched_tokens", 8192)),
@@ -244,7 +248,7 @@ class Endpoint:
         self.client.close()
         self.http.close()
 
-    def prompt_logprobs(self, prompt_ids, generated_ids, k):
+    def prompt_logprobs(self, prompt_ids, generated_ids, k, extra=None):
         """Top-k log-probabilities (plus the actual token's) at every generated position.
 
         One prefill request on exactly this token sequence: the turn's saved prompt followed by
@@ -253,6 +257,8 @@ class Endpoint:
         """
         body = {"model": self.settings["served_model"], "prompt": list(prompt_ids) + list(generated_ids),
                 "max_tokens": 1, "temperature": 0.0, "prompt_logprobs": k}
+        if extra:
+            body["vllm_xargs"] = extra
         response = request_with_retries("prompt_logprobs", lambda: self.http.post(
             self.root_url + "/v1/completions", json=body), self.retries)[0]
         tables = logprob_tables(response.json()["choices"][0]["prompt_logprobs"][len(prompt_ids):])
@@ -260,7 +266,7 @@ class Endpoint:
             raise InfrastructureError("prompt_logprobs", "Log-probabilities are missing for generated tokens")
         return tables
 
-    def chat(self, messages, seed, max_tokens, final_turn=False, teacher_reasoning=None):
+    def chat(self, messages, seed, max_tokens, final_turn=False):
         """Generate one assistant turn within the same budget in both trace modes.
 
         Collection keeps exact token IDs and log probabilities for steering. Compact evaluation
@@ -273,10 +279,6 @@ class Endpoint:
         response, tokenization_attempts = request_with_retries(
             "tokenize", lambda: self.http.post(self.root_url + "/tokenize", json=request), self.retries)
         prompt = response.json()
-        # Whether the teacher's reasoning, kept in the history, survived the chat template: read off
-        # the rendered prompt itself, and recorded (steering counts the misses) rather than enforced.
-        retained = (teacher_reasoning.strip() in self.tokenizer.decode(prompt["tokens"], skip_special_tokens=False)
-                    if teacher_reasoning else None)
         # `context_budget` caps the agent below its server's limit: Qwen3-32B as the agent (full
         # teacher trajectories for SFT) runs on the 36,864-token judge server with the student's
         # 32,768-token budget.
@@ -289,6 +291,10 @@ class Endpoint:
                    "seed": seed, "logprobs": True, "stream": False}
         extras = {"top_k": settings["top_k"], "return_token_ids": True, "return_prompt_text": True,
                   "chat_template_kwargs": template}
+        if getattr(self, "capture_support", False):
+            # The chat serializer lists the sampled token first, even outside the true top K.
+            options["top_logprobs"] = TOP_K + 1
+            extras["return_tokens_as_token_ids"] = True
         compact = settings.get("compact_trace", False)
         if compact:
             options["logprobs"] = False
@@ -306,10 +312,59 @@ class Endpoint:
         ids, content = choice.get("token_ids"), (choice.get("logprobs") or {}).get("content")
         if not ids or not content or len(ids) != len(content) or raw.get("prompt_token_ids") != prompt["tokens"]:
             raise InfrastructureError("generate", "Server did not return aligned prompt/generated token IDs and log-probabilities")
+        if getattr(self, "capture_support", False):
+            for entry in content:
+                table = {int(item["token"].removeprefix("token_id:")): item["logprob"]
+                         for item in entry.pop("top_logprobs")}
+                entry["student_top20"] = [[token, table[token]] for token in student_support(table)]
         return {"request_options": {**options, **extras}, "response": raw,
                 "raw_assistant_text": self.tokenizer.decode(ids, skip_special_tokens=False),
-                "tokenization_attempts": tokenization_attempts, "generation_attempts": attempts,
-                "teacher_reasoning_retained": retained}
+                "tokenization_attempts": tokenization_attempts, "generation_attempts": attempts}
+
+
+def teacher_command(config):
+    validate_config(config)
+    teacher = config["teacher"]
+    return vllm_command(teacher["model"], teacher["revision"], teacher)
+
+
+def serve_teacher(config, dry_run=False):
+    """One Qwen3-32B server (GPU 1) handles both teacher and judge requests."""
+    launch(teacher_command(config), config["teacher"], model_api_key(config, "teacher"), dry_run)
+
+
+class Teacher(Endpoint):
+    def __init__(self, config, tokenizer):
+        teacher = config["teacher"]
+        super().__init__(teacher, teacher["model"], model_api_key(config, "teacher"), tokenizer)
+
+
+def check_steering(config):
+    """Compare selected-ID teacher scores with ordinary teacher forcing on short fixed prefixes."""
+    from contextlib import ExitStack, closing
+
+    validate_config(config)
+    prompt, response = [151644, 8948, 198], [40, 30]
+    with ExitStack() as stack:
+        student = stack.enter_context(closing(Endpoint(config["inference"],
+            checkpoint_path(config["models"]) or config["models"]["student"], model_api_key(config, "student"))))
+        teacher = stack.enter_context(closing(Teacher(config, None)))
+        own = student.prompt_logprobs(prompt, response, TOP_K)
+        support = [student_support(row) for row in own]
+        # Include a token outside the teacher's natural top K to exercise the extension.
+        native = teacher.prompt_logprobs(prompt, response, TOP_K)
+        for row, natural in zip(support, native):
+            row[-1] = next(token for token in range(2 * TOP_K + 2) if token not in natural and token not in row)
+        scored = teacher.prompt_logprobs(prompt, response, TOP_K, support_args(support))
+        errors = []
+        for i, row in enumerate(support):
+            if not set(row).issubset(scored[i]):
+                raise ValueError("Teacher omitted requested IDs. Apply the pinned vLLM patch and restart the server.")
+            for token in row:
+                ordinary = teacher.prompt_logprobs(prompt + response[:i], [token], 1)
+                errors.append(abs(ordinary[0][token] - scored[i][token]))
+        return {"positions": len(response), "comparisons": len(errors), "max_abs_logprob_gap": max(errors),
+                "passed": max(errors) <= 0.05}
 
 
 class Student(Endpoint):
@@ -317,6 +372,7 @@ class Student(Endpoint):
         """`tokenizer` is the one a baseline already saved (steering); otherwise it is saved beside the run."""
         from huggingface_hub import snapshot_download
 
+        self.capture_support = tokenizer is None and not config["inference"].get("compact_trace")
         models = config["models"]
         # vLLM reports what it loaded as the model's root: the checkpoint directory or the base model.
         super().__init__(config["inference"], checkpoint_path(models) or models["student"], model_api_key(config, "student"),
@@ -339,7 +395,7 @@ class Student(Endpoint):
 def assistant_message(message):
     """The assistant message fed back into the chat template, with its reasoning and tool calls."""
     reply = {"role": "assistant", "content": message.get("content") or ""}
-    reasoning = message.get("reasoning", message.get("reasoning_content"))
+    reasoning = message.get("reasoning") or message.get("reasoning_content")
     if reasoning is not None:
         reply["reasoning"] = reasoning
     if message.get("tool_calls"):
@@ -375,14 +431,11 @@ def run_tools(record, step, calls, web, max_tool_calls, stop):
     return True
 
 
-def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None, teacher_reasoning=None):
+def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None):
     """Continue `record` (messages and budget counters) until the model answers or a budget ends.
 
     `first_turn` numbers the first new turn: 0 for a fresh episode, s*+1 after a teacher turn.
     Budgets (generated tokens, tool calls, turns) count the whole trajectory, prefix included.
-    `teacher_reasoning` (after a teacher turn) is looked for only in the first new
-    turn's prompt: a later FINAL_STEP message is a new user turn, and Qwen3's chat template then
-    drops the reasoning of every earlier assistant turn, as it does for any new question.
     """
     settings, started = config["inference"], time.monotonic()
     record["status"] = "running"
@@ -400,8 +453,7 @@ def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None,
                 record["messages"].append({"role": "user", "content": FINAL_STEP})
             before, call_started = len(record["messages"]), time.monotonic()
             result = model.chat(record["messages"], episode_seed(config["seed"], seed_key, record["attempt"], turn),
-                                min(remaining, settings["max_tokens_per_turn"]), final_turn,
-                                teacher_reasoning if turn == first_turn and not final_turn else None)
+                                min(remaining, settings["max_tokens_per_turn"]), final_turn)
             if result.get("context_exhausted"):
                 record.update(status="context_budget_exhausted", next_prompt_token_count=result["prompt_token_count"])
                 break
@@ -416,6 +468,10 @@ def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None,
             if save:
                 save(record)
             if choice["finish_reason"] == "length":
+                limits = {"per_turn": settings["max_tokens_per_turn"], "trajectory": remaining,
+                          "context": settings.get("context_budget", settings["max_model_len"]) -
+                                     result["response"]["usage"]["prompt_tokens"]}
+                record["binding_limits"] = [name for name, value in limits.items() if value == min(limits.values())]
                 record["status"] = "response_length_limit"
                 break
             if not message.get("tool_calls"):
@@ -553,7 +609,8 @@ def summarize(directory):
     statuses = Counter(row["status"] for row in rows)
     started = [row for row in rows if row["retry"] is not None]
     summary = {"planned_attempts": len(rows), "statuses": dict(statuses), "answered": statuses["answered"],
-               **{key: sum(row[key] for row in started) for key in ("generated_tokens", "tool_calls", "search_queries", "browses", "blocked")},
+               **{key: sum(row[key] for row in started) for key in ("generated_tokens", "tool_calls", "search_queries", "browses", "blocked",
+                                                                      "reader_chunks", "reader_cache_misses", "search_cache_misses")},
                "updated_at_utc": utc_now()}
     save_bytes(directory / "index.jsonl", "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode())
     save_json(directory / "summary.json", summary)

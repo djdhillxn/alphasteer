@@ -11,7 +11,7 @@ from data import dataset_settings, download_dataset, load_dataset, load_json
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ACTIONS = ("download", "inspect", "serve", "serve-teacher", "check-tools", "baseline", "grade", "steer",
+ACTIONS = ("download", "inspect", "serve", "serve-teacher", "check-tools", "check-steering", "baseline", "grade", "steer",
            "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report", "eval-audit")
 
 
@@ -149,9 +149,19 @@ def main():
 
             serve(config, args.dry_run)
         elif args.action == "serve-teacher":
-            from teacher import serve_teacher
+            from agent import serve_teacher
 
             serve_teacher(config, args.dry_run)
+        elif args.action == "check-steering":
+            from agent import check_steering
+
+            if args.dry_run:
+                return show({"student": config["inference"]["base_url"], "teacher": config["teacher"]["base_url"],
+                             "positions": 2, "comparisons": 40})
+            result = check_steering(config)
+            show(result)
+            if not result["passed"]:
+                parser.exit(2, "Teacher scores differ from independent teacher forcing. Inspect the server configuration.\n")
         elif args.action == "check-tools":
             from tools import check_tools
 
@@ -182,7 +192,7 @@ def main():
             summary = grade_run(config, run, output, args.resume)
             show(summary)
             if not summary["grading_complete"]:
-                parser.exit(2, "Some attempts could not be graded; rerun with --resume.\n")
+                parser.exit(2, "Collection incomplete. Finish pending baselines, then resume grading.\n")
         elif args.action == "steer":
             from steering import run_steering, steering_plan
 
@@ -196,7 +206,7 @@ def main():
             summary = run_steering(config, grades, output, args.resume)
             show(summary)
             if not summary["steering_complete"]:
-                parser.exit(2, f"Pending work remains {summary['statuses']}; restore the servers (serve, serve-teacher) "
+                parser.exit(2, f"Collection incomplete {summary['statuses']}; finish baseline and grading, check the servers, "
                                "and rerun with --resume.\n")
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         parser.exit(1, f"Error: {error}\n")

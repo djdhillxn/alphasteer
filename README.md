@@ -13,6 +13,8 @@ conda create -n alphasteer python=3.12 pip -y
 conda activate alphasteer
 python -m pip install -r requirements.txt        # laptop: data, explorer, dry runs, verl checks (CPU)
 python -m pip install -r requirements-gpu.txt    # Linux GPU VM: vLLM, PyTorch, verl
+# On each GPU host, apply once after installing the pinned wheel and before starting servers.
+patch -p1 -d "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" < patches/vllm-0.24.0-prompt-support.patch
 ```
 
 Tool credentials come from the environment (never from configs):
@@ -37,7 +39,7 @@ python src/main.py inspect --dataset deepforge --index 0 --count 2
 Source pins and official split definitions are in [DATASETS.md](DATASETS.md).
 
 The DeepForge pool is one fixed order: 35,278 strict-English questions, one per seed entity,
-shuffled within each depth and interleaved so that every 20 rows hold depths 1–4 as 3/7/7/3
+shuffled within each depth and interleaved so that within the first 21,580 rows every 20 rows hold depths 1–4 as 3/7/7/3
 (15/35/35/15). Each use reads its own range. Collection reads rows 0–999 (`baseline.limit`), and
 RL reads rows 3,000–3,999 in order (`configs/rl_data.json`), so the two share no question or seed
 entity. [DATASETS.md](DATASETS.md#training-versus-evaluation-in-this-project) lists every range.
@@ -50,6 +52,7 @@ steering. `serve` starts the student (port 8000, GPU 0). `serve-teacher` starts 
 `cuda_visible_devices`. With both servers up (one terminal each), every command runs to the end:
 
 ```bash
+python src/main.py check-steering                           # compares 40 teacher scores against teacher forcing
 python src/main.py baseline --output runs/deepforge-8b      # 1,000 questions, one attempt each; --limit/--offset override
 python src/main.py grade --run runs/deepforge-8b --output runs/deepforge-8b-grades
 python src/main.py steer --run runs/deepforge-8b-grades --output runs/deepforge-8b-steering
@@ -60,13 +63,12 @@ python src/main.py summary --run runs/deepforge-8b-steering
 since. Each steering candidate (one per failed trajectory, in `candidates/`) moves through four
 phases:
 
-1. **Score.** Both models score every turn of the failed trajectory, and the selection rule ranks
+1. **Score.** Both models supply probabilities on each eligible turn, and the selection rule ranks
    the eligible turns, s\* first.
 2. **Teacher.** The teacher writes s\*.
    - Its turn must be complete, well formed and call the tools validly within the student's
      remaining budget, with no more room than the student had there.
-   - A turn that fails is resampled once. So is one whose rendered prompt differs from the
-     student's saved prompt (`prompt_mismatch`), which would mean a collection bug.
+   - A rejected sample gets one retry. A prompt-ID mismatch pauses the candidate for repair.
    - If both samples fail, the next-ranked turn gets the same two tries. After that the candidate
      is `teacher_rejected`, with every rejected sample and its reason kept (counted in the
      summary's `teacher_rejections`).
@@ -87,26 +89,30 @@ filtered reader extraction is the request's own answer: the agent sees `search_f
 
 ### Steering settings (`steering` in the config)
 
-Steering selects s\* by the reverse KL over the student's top-20 tokens at every generated position,
-from both servers re-scoring the saved tokens (`prompt_logprobs`), and then by drift onset: the
-first upward jump in divergence, discounted by earlier drift. Each turn also keeps its k1 scores
-(log π_student − log π_teacher on the sampled token) for comparison.
+Collection stores the student's top 20 token IDs and raw log probabilities at generation.
+For each eligible turn, the teacher scores those exact IDs in one prefill of the saved token
+sequence. The GPU patch gathers from the normalized full-vocabulary distribution. Both models
+use the same 20 bins plus one residual bin. The sampled token also supplies the contested-position
+mask. A scored candidate stores the IDs and both probability tables as log probabilities.
 
-| Key | Meaning |
-| --- | --- |
-| `action_weight` | η in d = (1 − η)·reasoning + η·action, where each part is the mean over its contested tokens. |
-| `continuations` | Student continuations per teacher turn (1). The teacher turn is accepted when one of them is correct. |
+The selector averages contested positions separately for reasoning and action (equal weights by
+default) and picks the largest upward jump discounted by earlier drift. Ordinary final answers
+are eligible while tools remain. Both collection and RL use this rule in `src/selection.py`.
 
-A turn is eligible when it has a scored token and tools are still available (not the forced
-final step); the student's final answer turn is eligible. RL's steered groups use the same rules
-with k1, which is unbiased there because RL samples at temperature 1. The math is in
-`src/selection.py`.
+| Budget | Collection default |
+| --- | ---: |
+| Per turn / total generated tokens | 8,192 / 24,576 |
+| Conversation / server context | 32,768 / 36,864 |
+| vLLM scheduler batch tokens | 8,192 |
+| Tool calls / assistant turns | 40 / 64 |
 
-Top-k re-scores each turn's whole sequence on the student server. vLLM rejects a prompt that fills
-its context, so the student server runs at `max_model_len` 36,864 while the agent keeps its
-32,768-token `context_budget`; `validate_config` enforces the gap. The servers compute prompt
-log-probabilities over the full vocabulary for each scheduled chunk, memory that vLLM does not
-reserve at start-up, so both use 8,192-token chunks (`max_num_batched_tokens`).
+There is one baseline attempt and one teacher-branch continuation per question that reaches
+intervention. For the first 100 planned questions, an eligible intervention also gets one
+student-only draw from its actual pre-intervention state. This paired control uses the same cache
+and remaining budgets. Only the teacher branch determines SFT acceptance. The steering summary
+reports the four paired outcomes, intervention ranks, prompt-retention checks, and yield per
+planned question. `caught_up` covers currently available failures. `steering_complete` also
+requires every planned baseline attempt to have a terminal outcome and grade.
 
 ## Supervised fine-tuning
 
@@ -127,8 +133,9 @@ python src/main.py prepare-sft --config configs/sft.json
 CUDA_VISIBLE_DEVICES=0 torchrun --standalone --nproc-per-node=1 src/trainer.py --config configs/sft.json
 ```
 
-A steering run still in progress contributes the candidates it has finished; the output's
-`pending_candidates` says how many were left.
+Prepare the sparse production buffer first. Its `collection.json` freezes the completed index.
+Dense preparation reads that snapshot and verifies the matched branches, groups, and held-out
+questions. The smoke configuration accepts a partial collection.
 - **It leaves out, and counts in `manifest.json`:**
   - turns that are not one whole think block followed by `<|im_end|>`, or were cut off;
   - turns whose tool call the tools rejected as malformed (grading's format errors);
@@ -188,17 +195,17 @@ RL runs on verl's own trainer. `src/rl.py` supplies three pieces:
 on-policy rollouts per question, and every group is credited leave-one-out (RLOO). When all 4
 fail (all of them judged; a tool-provider or judge failure keeps the group as it is), the group is
 steered:
-- the teacher scores one failed rollout, and collection's steering rule selects its turn s* (with
-  k1, which is unbiased here because RL samples at temperature 1);
+- the live rollout policy and teacher score each eligible failed rollout with collection's top-20
+  rule. The largest winning drift score selects the source, then turn divergence breaks ties,
+  then a draw seeded by question and step. The group record retains each source score;
 - the teacher writes turn s* in the student's exact context. The turn must pass collection's
   acceptance rule (a complete, well-formed turn whose tool calls are valid and fit the remaining
   budget); one that fails is resampled once. A turn dropped twice leaves the group as its 4
   failures;
-- its tools run once, and the student continues twice from there: 2 steered rollouts join the
-  group, which then has 6 members.
+- its tools run once. One student continuation joins the four on-policy rollouts.
 
 Credit is RLOO over the whole group: each member's reward minus the mean reward of the others. With
-all 4 on-policy rollouts failed and one steered rollout correct, each on-policy rollout gets −0.2
+all 4 on-policy rollouts failed and one steered rollout correct, each on-policy rollout gets −0.25
 and the correct steered rollout +1.0. Only tokens the student sampled get this credit; a steered
 rollout's copied prefix and the teacher's turn are context, and so are the source rollout's own
 turns before s*, which the steered rollouts share. The teacher's turn adds β · Q · (its mean token
@@ -208,7 +215,7 @@ teacher's turn would only place the student in a better state. The module docstr
 method.
 
 [configs/rl_mixed_rloo.yaml](configs/rl_mixed_rloo.yaml) is the run. It sets:
-- 4 on-policy rollouts per question, and 2 steered rollouts in an all-fail group;
+- 4 on-policy rollouts per question, and one steered continuation in an all-fail group;
 - token-mean loss with truncated importance weights, and fused log-probabilities (as in SFT);
 - lr 2e-6;
 - 30 steps of 32 questions, read in file order;
@@ -219,7 +226,7 @@ python src/main.py prepare-rl          # configs/rl_data.json -> runs/rl-data/de
 PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_mixed_rloo
 ```
 
-verl gathers a group by question, so a steered group's 6 rollouts train together, and it pads each
+verl gathers a group by question, so a steered group's 5 rollouts train together, and it pads each
 step's batch to whole mini-batches with no-op rows: a step with many steered groups takes one more
 optimizer update.
 
@@ -235,7 +242,7 @@ PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/config
 
 Expect `actor/imitation_loss` above 0 once a group was steered and one of its steered rollouts was
 correct. Record the step's stage times and peak memory on both GPUs, and its teacher drops and cap
-hits. [RL_PLAN](../markdowns/RL_PLAN.md) R1 lists the rest of the smoke checks.
+hits. The group record includes the drift score for each candidate rollout and token retention on the first steered generation.
 
 **Budget.** Time the first three steps. If 30 steps would not fit the calendar, use
 `trainer.total_training_steps=20`.
@@ -305,7 +312,7 @@ A row is 8,772 attempts.
 
 The dry run marks each local release as prepared or missing. Each policy sees the question
 and the same search, browse and reader tools. The budget is 32,768 context tokens, 24,576
-generated tokens, 4,096 per turn, 64 turns and 40 tool calls. Every draw uses thinking enabled,
+generated tokens, 8,192 per turn, 64 turns and 40 tool calls. Every draw uses thinking enabled,
 temperature 0.6, top-p 0.95, top-k 20 and common seeds per question, attempt and turn.
 Qwen3-32B grades the final answer with BrowseComp's official grader template (simple-evals), on every
 benchmark, at temperature zero with thinking off.

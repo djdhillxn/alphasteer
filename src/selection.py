@@ -5,13 +5,8 @@ Notation follows the midterm slides. Student turn s is a generated sequence (rea
 and the teacher π_T are compared on exactly the student's context; the prompt and the tool
 observations are context only and are never scored.
 
-Per-position divergence, an estimate of the reverse KL D_KL(π_θ(·|c) ‖ π_T(·|c)):
-  * "k1": log π_θ(x|c) − log π_T(x|c) for the token x the student generated. Unbiased
-    when x was drawn from π_θ itself (RL samples at temperature 1). Collection samples with Qwen's
-    temperature 0.6 / top-p 0.95 / top-k 20, which favours likely tokens, so there it is biased.
-  * "topk": Σ_v π_θ(v)[log π_θ(v) − log π_T(v)] over the student's top-k tokens plus one tail
-    bucket, from both models' top-k log-probabilities at that position. It compares the two
-    distributions directly, so it does not depend on which token happened to be sampled.
+Each position uses the exact reverse KL on the student's top-20 token IDs and a shared tail
+bucket. The sampled token is also scored by both models for the contested-position mask.
 
 Which tokens count (`token_roles`). Reasoning is the text inside the think block; the action is
 everything after it (a tool call or an answer). Control tokens are never scored: <think> and
@@ -36,6 +31,8 @@ is rejected.
 
 import math
 
+from tools import parse_call
+
 THINK_START, THINK_END, TOOL_CALL, IM_END = 151667, 151668, 151657, 151645  # Qwen3 special tokens
 CONTROL = {THINK_START, THINK_END, 151658, IM_END, 151643}   # also </tool_call>, <|endoftext|>
 WHITESPACE = {198, 220, 271}                                  # "\n", " ", "\n\n"
@@ -43,40 +40,43 @@ CONTESTED = math.log(0.99)                                    # either model bel
 TOP_K = 20                                                    # vLLM's default limit on returned log-probabilities
 
 
-def k1_scores(student_logprobs, teacher_logprobs):
-    """k1 per generated token: log π_θ(x) − log π_T(x) on the token the student generated."""
-    if len(student_logprobs) != len(teacher_logprobs):
-        raise ValueError("Student and teacher log-probabilities are not aligned")
-    return [s - t for s, t in zip(student_logprobs, teacher_logprobs)]
+def student_support(table):
+    """The generated token can be an extra entry outside the student's top 20."""
+    if len(table) < TOP_K:
+        raise ValueError("Student returned fewer than 20 token probabilities")
+    return sorted(table, key=lambda token: (-table[token], token))[:TOP_K]
 
 
-def topk_score(student, teacher, k=TOP_K):
-    """Reverse KL at one position from the two models' {token id: log-probability} tables.
+def support_args(support):
+    """vLLM extension payload: little-endian int32 token IDs, one row per response token."""
+    import struct
 
-    Each table holds that model's top-k tokens plus the generated token. A student token missing
-    from the teacher's table gets the largest probability it could have there: the teacher's k-th
-    listed probability, and never more than the teacher's unlisted mass. The student's probability
-    outside its own table forms one tail bucket, scored against the teacher mass left over.
-    Raising a missing token's probability lowers its term, but that mass leaves the teacher's tail
-    bucket and raises the tail term. The estimate is exact when the student's table holds its whole
-    mass and sits inside the teacher's. It stays below the true KL unless the imputed mass nearly
-    exhausts the teacher's mass outside both tables, which takes a vocabulary barely larger than k:
-    on synthetic LLM-like distributions over Qwen's 151,936 tokens, no position exceeded the exact
-    KL beyond float32 rounding, while a 23-token vocabulary did.
-    """
-    listed = sum(math.exp(lp) for lp in teacher.values())
-    cap = min(sorted(teacher.values(), reverse=True)[:k][-1], math.log(max(1e-12, 1.0 - listed)))
-    kl = q_listed = p_listed = 0.0
-    for token, q_log in student.items():
-        p_log = teacher.get(token, cap)
-        q = math.exp(q_log)
-        kl += q * (q_log - p_log)
-        q_listed += q
-        p_listed += math.exp(p_log)
-    q_tail = 1.0 - q_listed
-    if q_tail > 1e-9:
-        kl += q_tail * (math.log(q_tail) - math.log(max(1e-12, 1.0 - p_listed)))
+    pack = struct.Struct("<" + "i" * TOP_K).pack
+    return {"alphasteer_support": b"".join(pack(*row) for row in support).hex()}
+
+
+def topk_score(student, teacher, support):
+    """KL on the student's 20 tokens and the common complement, using actual teacher probabilities."""
+    if any(token not in teacher for token in support):
+        raise RuntimeError("Teacher omitted student support IDs. Check the pinned vLLM patch and run check-steering.")
+    own = [math.exp(student[token]) for token in support]
+    other = [math.exp(teacher[token]) for token in support]
+    q_tail, p_tail = 1 - math.fsum(own), 1 - math.fsum(other)
+    if min(q_tail, p_tail) < -1e-5 or not all(math.isfinite(x) for x in own + other):
+        raise ValueError("Invalid normalized log probabilities")
+    kl = math.fsum(q * (student[token] - teacher[token]) for token, q in zip(support, own))
+    if q_tail > 0:
+        # Full-vocabulary float32 log-softmax can round a near-unit listed mass to one.
+        kl += q_tail * math.log(q_tail / max(1e-12, p_tail))
     return max(0.0, kl)
+
+
+def scored_turn(token_ids, student, teacher, support, action_weight):
+    """Same estimator, contested mask and turn aggregation for collection and the live RL policy."""
+    scores = [topk_score(s, t, ids) for s, t, ids in zip(student, teacher, support, strict=True)]
+    own = [row[token] for row, token in zip(student, token_ids, strict=True)]
+    other = [row[token] for row, token in zip(teacher, token_ids, strict=True)]
+    return turn_divergence(scores, token_ids, own, other, action_weight), scores, other
 
 
 def token_roles(token_ids):
@@ -180,3 +180,25 @@ def select_turn(d, candidates):
         selected = max(candidates, key=lambda i: d[i])
     ranked = [selected] + sorted((i for i in candidates if i != selected), key=lambda i: (sigma[i], d[i]), reverse=True)
     return {"method": "drift_onset", "candidates": candidates, "selected_turn": selected, "ranked": ranked, "d": list(d), **scores}
+
+
+def teacher_problem(token_ids, finish_reason, calls, tool_calls_before, max_tool_calls):
+    """Why a teacher turn cannot steer, or None. Collection and RL's steered groups share this rule.
+
+    `calls` are the turn's parsed tool calls as {"name", "arguments"}. The turn must be complete and
+    well formed, every <tool_call> in it must have parsed, and its calls must be valid and fit the
+    student's remaining budget. An answer or a cut-off turn gives the student nothing to continue
+    from (in the midterm runs, direct teacher answers were accepted 2 times out of 90). A malformed or
+    over-budget call would run its continuations only to be left out of SFT (training.target_problem),
+    or in RL earn imitation weight for a call the tools rejected.
+    """
+    if finish_reason == "length":
+        return "cut_off"
+    if not calls:
+        return "no_tool_call"
+    if not well_formed(token_ids) or list(token_ids).count(TOOL_CALL) != len(calls):
+        return "malformed_turn"
+    if tool_calls_before + len(calls) > max_tool_calls:
+        return "tool_budget_exhausted"
+    errors = [parse_call(call)[1] for call in calls]
+    return next((error["error"] for error in errors if error), None)

@@ -17,10 +17,11 @@ without being accepted, one per question and never from a question with an accep
 questions are left out of every source, so its NLL shows how well the student imitates the teacher on
 states it never trained on, at no cost to the accepted buffer.
 
-A steering run still in progress contributes the candidates it has finished; the manifest reports
-how many were still pending (`pending_candidates`).
+Production buffers share a frozen, completed collection index. A smoke buffer may use finished
+candidates while upstream work continues.
 """
 
+import hashlib
 import json
 import random
 from collections import Counter
@@ -69,7 +70,7 @@ def teacher_record(run, row, candidate, max_tokens):
     return record, target_problem(intervention, prompt, max_tokens)
 
 
-def steering_records(run, kind, grades, max_tokens, excluded, skipped):
+def steering_records(run, kind, grades, max_tokens, excluded, skipped, rows):
     """Prepare the selected turns of a steering run (path relative to the repository).
 
     `interventions` keeps every candidate that completed the rescue check. Candidates stopped
@@ -81,7 +82,7 @@ def steering_records(run, kind, grades, max_tokens, excluded, skipped):
     steering = ROOT / Path(run).expanduser()
     matched = kind in ("accepted", "rescued_trajectories")
     groups = []
-    for row in read_jsonl(steering / "candidates.jsonl"):
+    for row in rows:
         if not (row.get("accepted") if matched else row["status"] == "completed"):
             continue
         if row["question_id"] in excluded:
@@ -125,20 +126,14 @@ def steering_records(run, kind, grades, max_tokens, excluded, skipped):
     return [record for group in groups for record in group]
 
 
-def pending_candidates(run):
-    """Failed trajectories of a steering run whose candidate has not finished: reported, not refused."""
-    summary = load_json(run / "summary.json")
-    return summary["failed_trajectories"] - summary["completed"]
-
-
-def heldout_records(spec, seed, max_tokens, protected):
+def heldout_records(spec, seed, max_tokens, protected, index):
     """A seeded sample of `spec["size"]` rejected teacher turns that completed the rescue check.
 
     One turn per question, and none from a question in `protected` (those with an accepted turn in
     a source), so excluding the held-out questions takes nothing from the accepted buffer.
     """
     steering = ROOT / Path(spec["run"]).expanduser()
-    rows = [r for r in read_jsonl(steering / "candidates.jsonl")
+    rows = [r for r in index
             if r["status"] == "completed" and not r["accepted"] and r["question_id"] not in protected]
     random.Random(f"{seed}:heldout").shuffle(rows)
     records, questions = [], set()
@@ -172,10 +167,23 @@ def prepare_sft_data(config, output=None):
     student = load_json(ROOT / config["base_config"])["models"]
     max_tokens, spec = config["max_sequence_tokens"], config.get("heldout")
     runs = {source["run"]: ROOT / Path(source["run"]).expanduser() for source in config["sources"] + ([spec] if spec else [])}
-    pending = {name: pending_candidates(run) for name, run in runs.items()}
-    protected = {row["question_id"] for source in config["sources"]
-                 for row in read_jsonl(runs[source["run"]] / "candidates.jsonl") if row.get("accepted")}
-    heldout = heldout_records(spec, config["seed"], max_tokens, protected) if spec else []
+    matched = config.get("match_buffer")
+    if matched:
+        snapshot = load_json(ROOT / matched / "collection.json")
+    else:
+        snapshot = {name: {"summary": load_json(run / "summary.json"), "rows": read_jsonl(run / "candidates.jsonl")}
+                    for name, run in runs.items()}
+    for name, item in snapshot.items():
+        if json_sha256(item["rows"]) != item["summary"]["candidate_index_sha256"]:
+            raise ValueError(f"Steering index changed during export of {name}. Rerun after the summary finishes.")
+    for source in config["sources"]:
+        if source["kind"] != "interventions" and not snapshot[source["run"]]["summary"]["steering_complete"]:
+            raise ValueError("Production SFT requires complete collection. Finish baseline, grading and steering.")
+    pending = {name: item["summary"]["failed_trajectories"] - item["summary"]["completed"]
+               for name, item in snapshot.items()}
+    protected = {r["question_id"] for source in config["sources"]
+                 for r in snapshot[source["run"]]["rows"] if r.get("accepted")}
+    heldout = heldout_records(spec, config["seed"], max_tokens, protected, snapshot[spec["run"]]["rows"]) if spec else []
     excluded = {record["source"]["question_id"] for record in heldout}
     records, seen, sources, usage = [], set(), {}, {}
     for source in config["sources"]:
@@ -184,8 +192,8 @@ def prepare_sft_data(config, output=None):
             raise ValueError(f"Source {alias}: needs a unique alias and a kind in {', '.join(KINDS)}")
         run, skipped = runs[source["run"]].resolve(), Counter()
         grades = (run / load_json(run / "run.json")["grades_directory"]).resolve()
-        found = steering_records(source["run"], kind, grades, max_tokens, excluded, skipped)
-        usage[source["run"]] = load_json(run / "summary.json")["usage"]
+        found = steering_records(source["run"], kind, grades, max_tokens, excluded, skipped, snapshot[source["run"]]["rows"])
+        usage[source["run"]] = snapshot[source["run"]]["summary"]["usage"]
         teacher = load_json(run / "config.json")["teacher"]
         writer = (teacher["model"], teacher["revision"])
         fresh = {}
@@ -211,10 +219,20 @@ def prepare_sft_data(config, output=None):
                           "generated_tokens": sum(len(r["response_token_ids"]) for r in fresh.values())}
     if not records:
         raise ValueError("The configured sources contain no records")
+    branches = {r["source"]["branch_sha256"] for r in records if "branch_sha256" in r["source"]}
+    branch_digest = json_sha256(sorted(branches)) if branches else None
+    heldout_bytes = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in heldout).encode()
+    heldout_digest = hashlib.sha256(heldout_bytes).hexdigest() if heldout else None
+    if matched:
+        parent = load_json(ROOT / matched / "manifest.json")
+        if (branch_digest != parent["branches_sha256"] or len(branches) != parent["groups"]
+                or heldout_digest != (parent["heldout"] or {}).get("sha256")):
+            raise ValueError("Matched buffers must use identical branches and held-out questions")
     output.mkdir(parents=True, exist_ok=False)
+    save_json(output / "collection.json", snapshot)
     save_bytes(output / "turns.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode())
     if heldout:
-        save_bytes(output / "heldout.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in heldout).encode())
+        save_bytes(output / "heldout.jsonl", heldout_bytes)
     excluded_counts = sum((Counter(s["excluded"]) for s in sources.values()), Counter())
     manifest = {"stage": "training_data", "supervised_tokens": sum(len(r["response_token_ids"]) for r in records),
                 "collection_config": config, "student": student, "pending_candidates": pending,
@@ -238,9 +256,20 @@ def prepare_sft_data(config, output=None):
                 "max_sequence_tokens": max(len(r["prompt_token_ids"]) + len(r["response_token_ids"]) for r in records),
                 "heldout": {"run": spec["run"], "turns": len(heldout), "sha256": file_sha256(output / "heldout.jsonl"),
                             "question_ids_sha256": json_sha256(sorted(excluded))} if heldout else None}
-    branches = {r["source"]["branch_sha256"] for r in records if "branch_sha256" in r["source"]}
     manifest["rescued_branches"] = len(branches)
-    manifest["branches_sha256"] = json_sha256(sorted(branches)) if branches else None
+    manifest["branches_sha256"] = branch_digest
+    manifest["heldout_requested"] = spec["size"] if spec else 0
+    manifest["heldout_actual"] = len(heldout)
+    questions = {r["source"]["question_id"] for r in records}
+    manifest["exported_questions"] = len(questions)
+    totals = sum((Counter(value) for value in usage.values()), Counter())
+    manifest["usage_per_exported_question"] = {key: value / len(questions) for key, value in totals.items()}
+    planned = set()
+    for run in runs.values():
+        grades = run / load_json(run / "run.json")["grades_directory"]
+        baseline = grades / load_json(grades / "run.json")["source_run"]
+        planned.update(load_json(baseline / "run.json")["question_ids"])
+    manifest["exported_per_planned_question"] = len(questions) / len(planned) if planned else None
     save_json(output / "manifest.json", manifest)
     save_provenance(output, "sft_data")
     return {"output": str(output), **{key: manifest[key] for key in

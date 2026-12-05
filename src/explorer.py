@@ -154,7 +154,7 @@ def trajectory(root, name, question_id, attempt):
     loaded = artifacts(root, name, question_id, attempt)
     episode, candidate = loaded["episode"] or {}, loaded["candidate"] or {}
     selection = {key: value for key, value in (candidate.get("selection") or {}).items()
-                 if key not in ("token_scores", "teacher_logprobs")}
+                 if key not in ("token_scores", "teacher_logprobs", "support")}
     continuations, teacher = [], None
     for continuation in candidate.get("continuations", []):
         shown = transcript_turns([candidate["teacher_intervention"]] + continuation["turns"], continuation["messages"])

@@ -212,7 +212,7 @@ def grading_summary(directory):
     run = load_json(directory / "run.json")
     source = (directory / run["source_run"]).resolve()
     statuses, rows, failed = Counter(), [], []
-    correct = eligible = graded = format_valid = 0
+    correct = eligible = graded = format_valid = judge_tokens = 0
     files = retry_files(directory / "records", "-g")
     for entry in baseline_entries(source):
         row = {"question_id": entry["question_id"], "attempt": entry["attempt"], "retry": entry["retry"],
@@ -225,6 +225,7 @@ def grading_summary(directory):
             row.update(status=record["status"] if record else "pending", correct=None)
             if record and record["status"] == "graded":
                 graded += 1
+                judge_tokens += ((record.get("response") or {}).get("usage") or {}).get("total_tokens", 0)
                 correct += record["verdict"]["correct"]
                 format_valid += record["format"]["valid"]
                 row.update(correct=record["verdict"]["correct"], grade_file=path.relative_to(directory).as_posix(),
@@ -233,10 +234,10 @@ def grading_summary(directory):
                     failed.append(row)
         statuses[row["status"]] += 1
         rows.append(row)
-    summary = {"planned_attempts": len(rows), "eligible_attempts": eligible, "graded_attempts": graded,
+    summary = {"failed_index_sha256": json_sha256(failed), "judge_tokens": judge_tokens, "planned_attempts": len(rows), "eligible_attempts": eligible, "graded_attempts": graded,
                "statuses": dict(statuses), "correct": correct, "incorrect": graded - correct, "format_valid": format_valid,
                "accuracy": correct / eligible if eligible and graded == eligible else None,
-               "grading_complete": graded == eligible, "failed_trajectory_count": len(failed), "updated_at_utc": utc_now()}
+               "caught_up": graded == eligible, "grading_complete": graded == len(rows), "failed_trajectory_count": len(failed), "updated_at_utc": utc_now()}
     for name, records in (("index.jsonl", rows), ("failed_trajectories.jsonl", failed)):
         save_bytes(directory / name, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode())
     save_json(directory / "summary.json", summary)

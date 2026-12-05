@@ -38,8 +38,8 @@ from verl.tools.schemas import OpenAIFunctionToolSchema, ToolResponse
 
 ROOT = Path(__file__).resolve().parents[1]
 AGENT_NAME = "alphasteer"
-# The budget counters a restart state carries over (`AlphaSteerAgentLoop.state`).
-BUDGET_KEYS = ("tool_calls", "search_queries", "generated_tokens", "final_step")
+# The budget and tool-use counters a restart state carries over (`AlphaSteerAgentLoop.state`).
+BUDGET_KEYS = ("tool_calls", "search_queries", "browses", "generated_tokens", "final_step")
 
 
 # ---------------------------------------------------------------------------
@@ -165,7 +165,7 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
 
     def new_state(self, retry=0):
         """Outcome and budget counters of a fresh trajectory."""
-        return {"status": None, "final_answer": None, "tool_calls": 0, "search_queries": 0,
+        return {"status": None, "final_answer": None, "tool_calls": 0, "search_queries": 0, "browses": 0,
                 "generated_tokens": 0, "final_step": False, "retries": retry, "error": None}
 
     async def run(self, sampling_params, restart=None, **kwargs):
@@ -326,9 +326,11 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
 
         Budget accounting happens before the first await, so parallel calls of one turn take
         budget in the order the model wrote them. Provider failures (InfrastructureError) are not
-        turned into observations: they propagate and restart the trajectory.
+        turned into observations: they propagate and restart the trajectory. Every browse call
+        the model writes counts, over budget or not, as evaluation counts them (agent.episode_row).
         """
         state = self.state
+        state["browses"] += tool_call.name == "browse"
         if state["tool_calls"] >= self.max_tool_calls:
             observation = {"error": "tool_budget_exhausted"}
         else:

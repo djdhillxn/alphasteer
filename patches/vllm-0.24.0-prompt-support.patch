@@ -1,0 +1,79 @@
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -731,6 +731,22 @@
+         )
+ 
+     def _validate_logprobs(self, model_config: ModelConfig) -> None:
++        # Validate AlphaSteer's optional per-position gather before scheduling GPU work.
++        if self.extra_args and "alphasteer_support" in self.extra_args:
++            import numpy as np
++
++            support = self.extra_args["alphasteer_support"]
++            width = self.prompt_logprobs
++            if not isinstance(support, str) or not width or width < 1 or not support:
++                raise ValueError("alphasteer_support requires hexadecimal IDs and a positive prompt_logprobs")
++            if len(support) > model_config.max_model_len * width * 8:
++                raise ValueError("alphasteer_support exceeds model context")
++            packed = bytes.fromhex(support)
++            if 2 * len(packed) != len(support) or len(packed) % (4 * width):
++                raise ValueError("alphasteer_support must contain complete rows of int32 IDs")
++            ids = np.frombuffer(packed, dtype="<i4")
++            if ids.min() < 0 or ids.max() >= model_config.get_vocab_size():
++                raise ValueError("alphasteer_support contains an out-of-vocabulary ID")
+         max_logprobs = model_config.max_logprobs
+         if max_logprobs == -1:
+             max_logprobs = model_config.get_vocab_size()
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -5536,18 +5536,40 @@
+             req_idx = self.input_batch.req_id_to_index[req_id]
+             offset = self.query_start_loc.np[req_idx].item()
+             prompt_hidden_states = hidden_states[offset : offset + num_logits]
+-            logits = self.model.compute_logits(prompt_hidden_states)
+-
+-            # Get the "target" tokens for each index. For prompt at index i,
+-            # the token at prompt index i+1 is the "sampled" token we want
+-            # to gather the logprob for.
+             tgt_token_ids = prompt_token_ids[start_tok : start_tok + num_logits]
+-
+-            # Compute prompt logprobs.
+-            logprobs = self.sampler.compute_logprobs(logits)
+-            token_ids, logprobs, ranks, _ = self.sampler.gather_logprobs(
+-                logprobs, num_prompt_logprobs, tgt_token_ids
+-            )
++            extra = request.sampling_params.extra_args or {}
++            if "alphasteer_support" in extra:
++                # Row j predicts prompt token j+1. Return the observed token first,
++                # followed by the student's K ids. Prefix rows need no LM-head work.
++                width = num_prompt_logprobs
++                support = extra["alphasteer_support"]
++                first = num_prompt_tokens - len(support) // (8 * width)
++                begin = min(num_logits, max(0, first - start_tok))
++                token_ids = tgt_token_ids[:, None].expand(-1, width + 1).contiguous()
++                logprobs = torch.zeros(token_ids.shape, device=self.device, dtype=torch.float32)
++                ranks = torch.ones_like(tgt_token_ids)
++                if begin < num_logits:
++                    offset = (start_tok + begin - first) * width * 8
++                    count = (num_logits - begin) * width * 8
++                    data = bytes.fromhex(support[offset : offset + count])
++                    ids = np.frombuffer(data, dtype="<i4").reshape(-1, width).copy()
++                    logits = self.model.compute_logits(prompt_hidden_states[begin:])
++                    raw = self.sampler.compute_logprobs(logits)
++                    token_ids[begin:, 1:] = torch.from_numpy(ids).to(self.device)
++                    logprobs[begin:] = raw.gather(1, token_ids[begin:].long())
++            else:
++                logits = self.model.compute_logits(prompt_hidden_states)
++
++                # Get the "target" tokens for each index. For prompt at index i,
++                # the token at prompt index i+1 is the "sampled" token we want
++                # to gather the logprob for.
++                tgt_token_ids = prompt_token_ids[start_tok : start_tok + num_logits]
++
++                # Compute prompt logprobs.
++                logprobs = self.sampler.compute_logprobs(logits)
++                token_ids, logprobs, ranks, _ = self.sampler.gather_logprobs(
++                    logprobs, num_prompt_logprobs, tgt_token_ids
++                )
+ 
+             # Transfer GPU->CPU async.
+             chunk_slice = slice(start_idx, start_idx + num_logits)

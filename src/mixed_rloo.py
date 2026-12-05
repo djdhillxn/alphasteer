@@ -61,7 +61,7 @@ from tensordict import TensorDict
 from data import load_json, save_json, weights_identity
 from rl import ROOT, AlphaSteerAgentLoop, restart_state
 from agent import logprob_tables
-from selection import TOP_K, eligible_turns, scored_turn, select_turn, student_support, support_args
+from selection import TOP_K, eligible_turns, scored_turn, select_turn, student_support, support_args, token_roles
 from tools import InfrastructureError
 from verl.experimental.agent_loop.agent_loop import DictConfigWrap, ToolListWrap
 from verl.trainer.ppo.v1 import AgentLoopManagerTQ, AgentLoopWorkerTQ, PPOTrainerSync
@@ -77,6 +77,9 @@ logger = logging.getLogger(__name__)
 # the response budget: every other reason is selection.teacher_problem's, which collection resamples.
 NOT_RESAMPLED = {"tools_failed", "response_budget"}
 TEACHER_ERRORS = (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError)
+# Per-trajectory counters of rl.AlphaSteerAgentLoop that step_metrics averages.
+COUNTERS = ("tool_calls", "search_queries", "browses", "generated_tokens")
+PARTS = ("all", "think", "action")  # token sets of role_sums
 
 
 def check_settings(config):
@@ -445,9 +448,13 @@ class AlphaSteerTrainer(PPOTrainerSync):
 
     def _compute_advantage(self, batch, metrics):
         batch = super()._compute_advantage(batch, metrics)
+        # verl's old-log-prob pass stored the current policy's log-probability and entropy (T = the
+        # rollout temperature) at every response position, teacher-turn tokens included.
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id,
-                               select_fields=["uid", "rm_scores", "response_mask", "extra_fields"])
+                               select_fields=["uid", "rm_scores", "responses", "response_mask", "old_log_probs",
+                                              "entropy", "extra_fields"])
         masks = data["response_mask"].unbind()
+        responses, log_probs, entropies = (data[key].unbind() for key in ("responses", "old_log_probs", "entropy"))
         rows = []
         # Non-tensor fields come back as a list, a NonTensorStack or an array, depending on the
         # TransferQueue backend; list() reads all three (as verl's own reward step does).
@@ -457,10 +464,15 @@ class AlphaSteerTrainer(PPOTrainerSync):
             role = {"role": "padding"} if padding else (extra.get("mixed_rloo") or {"role": "on_policy"})
             judge_error = bool((extra.get("reward_extra_info") or {}).get("judge_error"))
             valid = not padding and extra.get("status") != "infrastructure_error" and not judge_error
-            rows.append({"uid": uid, "reward": float(scores.sum()), "valid": valid, "status": extra.get("status"),
-                         "judge_error": judge_error, "tool_calls": extra.get("tool_calls") or 0,
-                         "generated_tokens": extra.get("generated_tokens") or 0,
-                         "fresh_tokens": int(masks[index].sum()), **role})
+            token_ids = responses[index].tolist()
+            row = {"uid": uid, "reward": float(scores.sum()), "valid": valid, "status": extra.get("status"),
+                   "judge_error": judge_error, **{key: extra.get(key) or 0 for key in COUNTERS},
+                   "fresh_tokens": int(masks[index].sum()),
+                   "entropy": role_sums(token_ids, entropies[index], own_turns(masks[index])), **role}
+            if row["role"] == "steered" and row["status"] != "infrastructure_error":
+                # A failed continuation is an empty trajectory: no teacher turn to score.
+                row["teacher_nll"] = role_sums(token_ids, -log_probs[index], [row["teacher_span"]])
+            rows.append(row)
         credit = assign_credit(rows)
 
         # β · Q / (|turn| · M) on the teacher turn's tokens, M the questions of one mini-batch.
@@ -491,13 +503,43 @@ class AlphaSteerTrainer(PPOTrainerSync):
         return batch
 
 
+def own_turns(mask):
+    """(start, end) of every run of mask-1 response positions: each is one of the student's own
+    turns, whole (tool observations, restored prefixes and teacher turns are mask 0)."""
+    edges = torch.nn.functional.pad(mask.long(), (1, 1)).diff()
+    return list(zip((edges == 1).nonzero().flatten().tolist(), (edges == -1).nonzero().flatten().tolist()))
+
+
+def role_sums(token_ids, values, spans):
+    """{part: [sum, count]} of a per-position value over whole assistant turns ((start, end) spans).
+
+    "all" is every position of the turns; "think" and "action" are those selection.token_roles
+    scores as reasoning or as the tool call or answer after it (as steering's divergence does:
+    control tokens and empty reasoning are neither).
+    """
+    values = values.tolist()
+    sums = {part: [0.0, 0] for part in PARTS}
+    for start, end in spans:
+        for value, role in zip(values[start:end], token_roles(token_ids[start:end])):
+            for part in ("all", role) if role else ("all",):
+                sums[part][0] += value
+                sums[part][1] += 1
+    return sums
+
+
 def step_metrics(rows, credit, coef, teacher_tokens):
     """Per-step metrics (details per steered group: record_dir).
 
     alphasteer/, over the on-policy rollouts (the policy's own, unassisted):
       root_accuracy, answered, response_cap (stopped by verl's response-length cap),
-      infrastructure_errors, tool_calls, generated_tokens; and invalid_rows, over every row of
-      the update: the share without a valid outcome (a tool-provider or judge failure).
+      infrastructure_errors, tool_calls, search_queries, browses, generated_tokens;
+      early_answer (answered after at most two tool calls) and early_wrong (answered after at
+      most two tool calls and judged wrong: evaluation's early-wrong rate);
+      entropy: the policy's entropy before this step's update, a token mean over its own tokens
+      (verl's actor/entropy also counts the steered rollouts); entropy_think and entropy_action
+      over the tokens `role_sums` assigns to reasoning and to the action after it;
+      and invalid_rows, over every row of the update: the share without a valid outcome (a
+      tool-provider or judge failure).
     compute/: student trajectories, freshly generated student tokens (restored prefixes and teacher
       turns excluded), judge calls, and the teacher's scoring prefill and generated tokens.
     steered/:
@@ -505,12 +547,23 @@ def step_metrics(rows, credit, coef, teacher_tokens):
       q (mean reward of a group's steered rollouts), q_positive (share of steered groups with
       Q > 0), imitation_weight (the applied β·Q), teacher_tokens (trained), response_cap (of the
       steered rollouts);
+      entropy[_think|_action]: as for alphasteer/, over the steered rollouts' own tokens (the
+      continuation after the teacher turn);
+      teacher_nll[_think|_action]: the student's mean NLL of a teacher turn's tokens before this
+      step's update (over all of them, the quantity the imitation term trains), averaged over the
+      step's teacher turns, Q = 0 included;
       signal_ordinary_questions and signal_steered_questions: the questions whose group trains
-      something (a nonzero advantage, or an applied imitation weight), by kind of group.
+      something (a nonzero advantage, or an applied imitation weight), by kind of group;
+      all_correct_questions: ordinary questions whose valid rollouts are all correct (no signal).
+    A token-mean metric is left out of a step that has no such tokens.
     """
     def mean(values):
         values = list(values)
         return sum(values) / len(values) if values else 0.0
+
+    def token_mean(sums, part):
+        count = sum(entry[part][1] for entry in sums)
+        return sum(entry[part][0] for entry in sums) / count if count else None
 
     groups = {}
     for row, (advantage, weight) in zip(rows, credit):
@@ -523,17 +576,32 @@ def step_metrics(rows, credit, coef, teacher_tokens):
     steered = [members for uid, members in groups.items() if kinds[uid]]
     ordinary = [members for uid, members in groups.items() if not kinds[uid]]
     trains = lambda members: any(advantage != 0 or coef * weight > 0 for _, advantage, weight in members)
+    all_correct = lambda members: min((row["reward"] for row, _, _ in members if row["valid"]), default=0) > 0
+    early = lambda row: row["status"] == "answered" and row["tool_calls"] <= 2
     qs = [mean(row["reward"] for row, _, _ in members if row["role"] == "steered" and row["valid"]) for members in steered]
     skipped = Counter(info["skipped"] for info in infos if info.get("skipped"))
     drops = Counter(reason for info in infos for reason in info.get("teacher_drops", []))
     valid = [row for row in on_policy if row["valid"]]
+    continuations = [row for members in steered for row, _, _ in members if row["role"] == "steered"]
+    # Each teacher turn once: its tokens are the same in every steered rollout of the group.
+    turns = [next((row["teacher_nll"] for row, _, _ in members if "teacher_nll" in row), None) for members in steered]
+    token_metrics = {}
+    for part in PARTS:
+        suffix = "" if part == "all" else f"_{part}"
+        nll = [turn[part][0] / turn[part][1] for turn in turns if turn and turn[part][1]]
+        values = {f"alphasteer/entropy{suffix}": token_mean([row["entropy"] for row in on_policy], part),
+                  f"steered/entropy{suffix}": token_mean([row["entropy"] for row in continuations], part),
+                  f"steered/teacher_nll{suffix}": mean(nll) if nll else None}
+        token_metrics.update({key: value for key, value in values.items() if value is not None})
     return {"alphasteer/root_accuracy": mean(row["reward"] for row in valid),
             "alphasteer/answered": mean(row["status"] == "answered" for row in on_policy),
             "alphasteer/response_cap": mean(row["status"] == "response_cap" for row in on_policy),
             "alphasteer/infrastructure_errors": mean(row["status"] == "infrastructure_error" for row in on_policy),
-            "alphasteer/tool_calls": mean(row["tool_calls"] for row in on_policy),
-            "alphasteer/generated_tokens": mean(row["generated_tokens"] for row in on_policy),
+            **{f"alphasteer/{key}": mean(row[key] for row in on_policy) for key in COUNTERS},
+            "alphasteer/early_answer": mean(early(row) for row in on_policy),
+            "alphasteer/early_wrong": mean(early(row) and row["valid"] and row["reward"] == 0 for row in on_policy),
             "alphasteer/invalid_rows": mean(not row["valid"] for row in stored),
+            **token_metrics,
             "compute/student_trajectories": len(stored),
             "compute/student_tokens": sum(row["fresh_tokens"] for row in stored),
             "compute/judge_calls": sum(row["status"] == "answered" for row in stored),
@@ -551,7 +619,8 @@ def step_metrics(rows, credit, coef, teacher_tokens):
             "steered/response_cap": mean(row["status"] == "response_cap" for members in steered
                                          for row, _, _ in members if row["role"] == "steered"),
             "steered/signal_ordinary_questions": sum(trains(members) for members in ordinary),
-            "steered/signal_steered_questions": sum(trains(members) for members in steered)}
+            "steered/signal_steered_questions": sum(trains(members) for members in steered),
+            "steered/all_correct_questions": sum(all_correct(members) for members in ordinary)}
 
 
 def setup_worker():

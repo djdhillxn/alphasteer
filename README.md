@@ -250,9 +250,14 @@ hits. The group record includes the drift score for each candidate rollout and t
 Metrics, besides verl's:
 - `alphasteer/root_accuracy` is the policy's unassisted accuracy on each step's new questions: its
   on-policy rollouts. `alphasteer/answered`, `response_cap` (stopped by verl's 16,384-token
-  response cap), `infrastructure_errors`, `tool_calls` and `generated_tokens` describe the same
-  rollouts. `alphasteer/invalid_rows` is the share of the update's rows without a valid outcome (a
+  response cap), `infrastructure_errors`, `tool_calls`, `search_queries`, `browses` and
+  `generated_tokens` describe the same rollouts, as do `early_answer` (answered after at most two
+  tool calls) and `early_wrong` (those judged wrong; evaluation's early-wrong rate).
+  `alphasteer/invalid_rows` is the share of the update's rows without a valid outcome (a
   tool-provider or judge failure); they carry no gradient.
+- `alphasteer/entropy` is the policy's token-mean entropy over its on-policy tokens before the
+  step's update; `_think` and `_action` split it into reasoning and the tool call or answer after
+  it (`selection.token_roles`). verl's `actor/entropy` also counts the steered rollouts.
 - `compute/*`, for the compute table:
   - student trajectories;
   - freshly generated student tokens;
@@ -264,8 +269,11 @@ Metrics, besides verl's:
   - Q, the share of steered groups with Q > 0, the applied weight β·Q, and the trained teacher
     tokens;
   - cap hits of the steered rollouts;
+  - the entropy of the steered rollouts' own tokens (after the teacher turn), split the same way;
+  - `steered/teacher_nll[_think|_action]`: the student's mean NLL of each teacher turn before the
+    step's update (the quantity the imitation term trains), averaged over the step's turns;
   - where the step's signal comes from: the questions that train something, in ordinary groups
-    and in steered groups.
+    and in steered groups, and the ordinary questions with every rollout correct (no signal).
 - `actor/imitation_loss`. Each all-fail group is also saved as one JSON under
   `runs/<experiment>/steered/`.
 

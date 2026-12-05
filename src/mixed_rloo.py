@@ -99,6 +99,17 @@ def check_settings(config):
     return settings
 
 
+def turn_kinds(output, history, eos_ids):
+    """What the student did at each turn of a trajectory, in collection's terms (the candidates'
+    `selection.kinds`): cut_off, answer, tool_after_reasoning or tool_without_reasoning."""
+    kinds = []
+    for turn in (history or {}).get("turns", []):
+        ids = output.response_ids[turn["start"]:turn["end"]]
+        kinds.append("cut_off" if not ids or ids[-1] not in eos_ids else "answer" if not turn["tool_call"]
+                     else "tool_after_reasoning" if "think" in token_roles(ids) else "tool_without_reasoning")
+    return kinds
+
+
 def restart_points(output, history, max_tool_calls, max_assistant_turns):
     """Turns of a finished trajectory that can be restart points: collection's eligibility rule
     (`selection.eligible_turns`), so tools are always available to the teacher's turn there."""
@@ -129,6 +140,7 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         collection = load_json(ROOT / self.config.alphasteer.base_config)
         self.steering, self.teacher, self.inference = collection["steering"], collection["teacher"], collection["inference"]
         self.seed, self.generated_budget = collection["seed"], self.inference["max_generated_tokens"]
+        self.eos_ids = {self.tokenizer.convert_tokens_to_ids(token) for token in ("<|im_end|>", "<|endoftext|>")}
 
     async def _agent_loop_postprocess(self, output, validate, **kwargs):
         """Judge a finished training trajectory and return it to `_run_prompt` instead of storing it."""
@@ -200,8 +212,11 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         uid = prompt["uid"]
         question_id, step = prompt["extra_info"]["question_id"], int(trajectory["step"])
         record = {"uid": uid, "question_id": question_id, "step": step,
-                  "on_policy": [{"status": output.extra_fields["status"], "final_answer": output.extra_fields["final_answer"]}
-                                for output in outputs]}
+                  "on_policy": [{"status": session["output"].extra_fields["status"],
+                                 "final_answer": session["output"].extra_fields["final_answer"],
+                                 "tool_calls": session["output"].extra_fields["tool_calls"],
+                                 "turns": turn_kinds(session["output"], session["history"], self.eos_ids)}
+                                for session in sessions]}
         if any(output.extra_fields["status"] == "infrastructure_error"
                or output.extra_fields.get("reward_extra_info", {}).get("judge_error") for output in outputs):
             return self._skip(sessions, record, "invalid_rollouts")
@@ -232,6 +247,9 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
             logger.warning(f"Teacher request for uid={uid} failed: {error!r}")
             return self._skip(sessions, {**record, "error": repr(error)}, "teacher_error")
         record["selection"] = selection
+        span = source["history"]["turns"][selection["selected_turn"]]
+        record["student_turn"] = self.tokenizer.decode(source["output"].response_ids[span["start"]:span["end"]],
+                                                       skip_special_tokens=False)
         generated = len(token_ids)
         entry, after = await self._teacher_turn(restart, token_ids, finish_reason)
         drops = [entry["dropped"]] if after is None else []
@@ -266,7 +284,9 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
             record["steered"].append({"splice_check": extra.get("splice_check", {"reason": "no_student_turn"}),
                                       "status": extra["status"], "final_answer": extra["final_answer"],
                                       "reward": session["output"].reward_score,
-                                      "judge_error": extra.get("reward_extra_info", {}).get("judge_error")})
+                                      "judge_error": extra.get("reward_extra_info", {}).get("judge_error"),
+                                      "tool_calls": extra["tool_calls"],
+                                      "turns": turn_kinds(session["output"], session["history"], self.eos_ids)})
         self._save(record)
         return steered
 

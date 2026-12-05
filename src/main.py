@@ -1,4 +1,4 @@
-"""Command line for collection (baseline → grade → steer), SFT and RL data, evaluation, and the explorer.
+"""Command line for collection (baseline → grade → steer), SFT and RL data, evaluation, figure data and the explorer.
 
 RL training itself runs through verl's trainer; see configs/rl_mixed_rloo.yaml.
 """
@@ -12,14 +12,15 @@ from data import dataset_settings, download_dataset, load_config, load_dataset, 
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = ("download", "inspect", "serve", "serve-teacher", "check-tools", "check-steering", "baseline", "grade", "steer",
-           "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report", "eval-audit")
+           "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report", "eval-audit", "figures")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=ACTIONS)
     parser.add_argument("--config", type=Path, help="JSON settings (default configs/deepforge.json; configs/eval.json for "
-                                                    "evaluate, eval-report and serve --model); --resume reuses the run's saved config")
+                                                    "evaluate, eval-report and serve --model; configs/figures.json for "
+                                                    "figures); --resume reuses the run's saved config")
     parser.add_argument("--show-config", action="store_true", help="Print the resolved settings and stop")
     parser.add_argument("--experiment", help="Override the experiment name")
     parser.add_argument("--seed", type=int, help="Override the experiment seed")
@@ -60,6 +61,10 @@ def main():
             from sft import prepare_sft_data
 
             return show(prepare_sft_data(load_config(args.config or ROOT / "configs/sft.json")))
+        if args.action == "figures":
+            from figures import make_figures
+
+            return show(make_figures(load_config(args.config or ROOT / "configs/figures.json")))
         if args.action in ("evaluate", "eval-report", "eval-audit") or (args.action == "serve" and args.model):
             from evaluation import eval_report, evaluation_plan, row_config, run_eval, select_sets
 

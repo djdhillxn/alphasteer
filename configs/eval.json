@@ -25,7 +25,7 @@
     },
     "rl-mixed-rloo": {
       "label": "Intervention-only SFT + mixed-policy RLOO",
-      "versus": "sft-intervention",
+      "versus": ["sft-intervention", "qwen3-8b"],
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-mixed-rloo/global_step_30/hf"}},
       "parent": "sft-intervention"
     }

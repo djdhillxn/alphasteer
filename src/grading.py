@@ -16,7 +16,7 @@ MODEL_FAILURES = {
     "generated_token_budget_exhausted", "context_budget_exhausted", "assistant_turn_budget_exhausted",
 }
 # Tool observations that reject the call itself rather than report on the web: a format error by
-# the model. They fail the format check here and keep a turn out of the SFT buffer (training.py).
+# the model. They fail the format check here and keep a turn out of the SFT buffer (sft.py).
 TOOL_FORMAT_ERRORS = {"invalid_arguments", "unknown_tool", "tool_budget_exhausted"}
 # The official BrowseComp grader, verbatim: GRADER_TEMPLATE of browsecomp_eval.py in openai/simple-evals
 # (MIT License, Copyright (c) 2024 OpenAI), which is also the judge prompt of Humanity's Last Exam.

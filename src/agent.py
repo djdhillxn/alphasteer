@@ -279,9 +279,8 @@ class Endpoint:
         response, tokenization_attempts = request_with_retries(
             "tokenize", lambda: self.http.post(self.root_url + "/tokenize", json=request), self.retries)
         prompt = response.json()
-        # `context_budget` caps the agent below its server's limit: Qwen3-32B as the agent (full
-        # teacher trajectories for SFT) runs on the 36,864-token judge server with the student's
-        # 32,768-token budget.
+        # `context_budget` (32,768) caps the conversation below the server's 36,864-token limit, so
+        # steering can re-score a turn generated at the full budget (validate_config).
         room = settings.get("context_budget", settings["max_model_len"]) - prompt["count"]
         if room < 1:
             return {"context_exhausted": True, "prompt_token_count": prompt["count"],

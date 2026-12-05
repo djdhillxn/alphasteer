@@ -7,21 +7,12 @@ import argparse
 import json
 from pathlib import Path
 
-from data import dataset_settings, download_dataset, load_dataset, load_json
+from data import dataset_settings, download_dataset, load_config, load_dataset, load_json
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = ("download", "inspect", "serve", "serve-teacher", "check-tools", "check-steering", "baseline", "grade", "steer",
            "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report", "eval-audit")
-
-
-def load_config(path, experiment=None, seed=None):
-    config = json.loads(Path(path).read_text(encoding="utf-8"))
-    if experiment is not None:
-        config["experiment"] = experiment
-    if seed is not None:
-        config["seed"] = seed
-    return config
 
 
 def main():
@@ -66,9 +57,9 @@ def main():
 
             return show(prepare_rl_data(load_config(args.config or ROOT / "configs/rl_data.json"), output))
         if args.action == "prepare-sft":
-            from training import prepare_sft_data
+            from sft import prepare_sft_data
 
-            return show(prepare_sft_data(load_config(args.config or ROOT / "configs/sft.json", args.experiment, args.seed), output))
+            return show(prepare_sft_data(load_config(args.config or ROOT / "configs/sft.json")))
         if args.action in ("evaluate", "eval-report", "eval-audit") or (args.action == "serve" and args.model):
             from evaluation import eval_report, evaluation_plan, row_config, run_eval, select_sets
 

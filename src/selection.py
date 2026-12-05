@@ -109,7 +109,7 @@ def well_formed(token_ids):
     """A whole Qwen3 turn: one think block opened and closed, then the end of the turn.
 
     A teacher turn must be one to steer (steering.py), and a turn must be one to be trained on
-    (training.py). A turn that is not, such as a tool call opened inside an unclosed think block, is
+    (sft.py). A turn that is not, such as a tool call opened inside an unclosed think block, is
     left out rather than taught.
     """
     ids = list(token_ids)

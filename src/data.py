@@ -46,6 +46,16 @@ def load_json(path):
     return json.loads(gzip.decompress(payload) if Path(path).suffix == ".gz" else payload)
 
 
+def load_config(path, experiment=None, seed=None):
+    """A JSON config, with the command line's experiment name and seed applied."""
+    config = json.loads(Path(path).read_text(encoding="utf-8"))
+    if experiment is not None:
+        config["experiment"] = experiment
+    if seed is not None:
+        config["seed"] = seed
+    return config
+
+
 def read_jsonl(path):
     with Path(path).open(encoding="utf-8") as handle:
         return [json.loads(line) for line in handle if line.strip()]

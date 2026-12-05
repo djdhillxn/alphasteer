@@ -45,7 +45,7 @@ data:
 
 actor_rollout_ref:
   model:
-    path: ${oc.env:PWD}/checkpoints/deepforge-8b-sft/final
+    path: ${oc.env:PWD}/checkpoints/deepforge-8b-sft-intervention/final
     enable_gradient_checkpointing: true
     # FlashAttention-2 does not support the RTX PRO 6000 (sm_120): PyTorch SDPA, no sequence packing.
     use_remove_padding: false

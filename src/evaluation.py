@@ -435,7 +435,7 @@ def eval_report(evaluation):
         if cell["complete"] and reference.get("complete") and (cell["parent"] or {}).get("parent_sha256") != reference["weights"]:
             cell["notes"].append(f"RL initialization differs from the evaluated {parent} weights")
     for name in evaluation["sets"]:
-        for arm, control, field in (("sft-dense", "sft", "branches_sha256"), ("sft-dense", "sft", "schedule")):
+        for arm, control, field in (("sft-dense", "sft-intervention", "branches_sha256"), ("sft-dense", "sft-intervention", "schedule")):
             left, right = cells.get((arm, name), {}), cells.get((control, name), {})
             if (left.get("complete") and right.get("complete")
                     and (left["parent"] or {}).get(field) != (right["parent"] or {}).get(field)):

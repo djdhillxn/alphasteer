@@ -116,61 +116,66 @@ requires every planned baseline attempt to have a terminal outcome and grade.
 
 ## Supervised fine-tuning
 
-`configs/sft.json` lists the runs to combine (`sources`) and the training settings; `base_config`
-names the student to train. Each source has a `kind`:
+Two matched arms ([configs/sft.json](configs/sft.json)) fine-tune Qwen3-8B on the rescues in
+`runs/deepforge-8b-steering`:
 
-| Kind | Run | Records |
+| Arm | Kind | Trains on |
 | --- | --- | --- |
-| `accepted` | steering | the accepted teacher turns (validated turns, ours) |
-| `rescued_trajectories` | steering | every assistant turn on the same accepted branch, including the original prefix and successful continuation |
-| `interventions` | steering | every teacher turn that completed the rescue check, accepted or not |
+| `sft-intervention` | `accepted_teacher_turns` | each accepted teacher turn, in the student's exact context |
+| `sft-dense` | `rescued_branches` | every assistant turn of the same rescued branches |
 
-`configs/sft_smoke.json` builds a one-epoch smoke buffer of `interventions` from a small steering
-run (`runs/deepforge-8b-smoke-steering`), for the first VM check of memory and timing.
+- **Loss and steps.** Each turn contributes its mean token NLL; prompts and tool outputs are masked.
+  A step takes `batch_size` branches, the same in both arms.
+- **Held-out set.** 64 completed but rejected teacher turns, from questions neither arm trains on.
+  Scored before training and after each epoch: overall, reasoning and action.
+- **Buffers.** `prepare-sft` builds both from one snapshot of the steering run, finished or not
+  (`pending_candidates` records the rest). Each `manifest.json` counts the turns it left out, by reason.
+
+Set `batch_size` first: 8 branches, or 4 if `summary` reports fewer than 60 accepted. That gives
+about 30 steps over 3 epochs. Stop both servers: each trainer takes one GPU and ~131 GB of CPU
+memory, since FSDP2 offloads the fp32 weights, gradients and Adam states.
 
 ```bash
-python src/main.py prepare-sft --config configs/sft.json
-CUDA_VISIBLE_DEVICES=0 torchrun --standalone --nproc-per-node=1 src/trainer.py --config configs/sft.json
+python src/main.py summary --run runs/deepforge-8b-steering    # once steer has stopped: refresh the index
+python src/main.py prepare-sft                                   # both arms -> runs/deepforge-8b-<arm>/
+CUDA_VISIBLE_DEVICES=0 torchrun --standalone --nproc-per-node=1 src/sft.py --arm sft-intervention
+CUDA_VISIBLE_DEVICES=1 torchrun --standalone --nproc-per-node=1 src/sft.py --arm sft-dense   # ~10 min later
 ```
 
-Prepare the sparse production buffer first. Its `collection.json` freezes the completed index.
-Dense preparation reads that snapshot and verifies the matched branches, groups, and held-out
-questions. The smoke configuration accepts a partial collection.
-- **It leaves out, and counts in `manifest.json`:**
-  - turns that are not one whole think block followed by `<|im_end|>`, or were cut off;
-  - turns whose tool call the tools rejected as malformed (grading's format errors);
-  - sequences longer than `max_sequence_tokens`.
-- **A candidate whose teacher turn is left out is dropped whole.**
+Each run writes to `checkpoints/deepforge-8b-<arm>/`:
+- `metrics.jsonl`: per step, the loss (with `loss_think` and `loss_action`), gradient norm, LR,
+  tokens, seconds and peak memory; plus one row per held-out score.
+- `final/`: a bf16 Hugging Face model (16 GB) with `training_lineage.json`. `serve --model <arm>`
+  and RL's `model.path` load it as is.
 
-The manifest's `teacher_tokens` counts:
-- the teacher-written tokens in the buffer;
-- the steering runs' teacher scoring prefill;
-- the prompt and completion tokens of every teacher sample, rejected ones included.
+There are no recovery checkpoints (~98 GB each): to rerun a preempted arm, delete its directory first.
 
-Each turn contributes its mean generated-token NLL under its exact context; prompts and tool
-observations are masked. The trainer batches groups, not turns: each epoch has
-ceil(groups / `batch_size`) optimizer steps of rescued branches (or candidates, or episodes), with
-step sizes that differ by at most one group. Log-probabilities use verl's fused kernels (torch
-backend): float32, 512 tokens at a time, never the full vocabulary-by-sequence logits. For the matched dense control, use
-`configs/sft_dense.json` in both commands with the same steering sources and seed. Both arms use
-the successful continuation of each accepted intervention. They therefore share their groups and
-take the same optimizer steps over the same branches. Dense SFT supervises
-every assistant turn of a branch, the intervention-only arm only its teacher turn.
+Before RL, check that:
+- `heldout_nll` fell;
+- on FRAMES-dev (`evaluate --model sft-intervention --set frames-dev`), unparsed tool calls, empty
+  answers and generated tokens did not rise over `qwen3-8b`.
 
-`heldout` samples teacher turns that completed the rescue check without being accepted, the same
-set for both arms: one per question, never from a question with an accepted turn. Their questions
-are left out of every source. The trainer reports their mean
-NLL before the first step and after each epoch. `checkpoint_output/metrics.jsonl` holds one row
-per optimizer step and one per held-out evaluation. Step rows have the loss, gradient norm, LR,
-turns, tokens, seconds, and peak GPU and CPU memory. The final bf16 export records its parent, data
-and schedule (`training_lineage.json`); `eval-report` notes it if the matched arms differ.
+**Smoke test** ([configs/sft_smoke.json](configs/sft_smoke.json)). Run it on the first VM day, once
+`summary` shows ~10 completed candidates.
+- `sft-smoke` trains every completed teacher turn for 4 epochs.
+- `sft-dense-smoke` trains the branches accepted so far. Skip it if its buffer is empty.
 
-`cpu_offload` keeps the fp32 weights, gradients and Adam states in CPU memory (FSDP2), so the 8B
-trains on one GPU. GPU 1 is free meanwhile: the dense control can train there at the same time
-(`CUDA_VISIBLE_DEVICES=1`) if `free -g` leaves room for a second ~131 GB trainer. Recovery checkpoints are off (`save_every: 0`): each is ~98 GB, about 11 minutes at the boot
-disk's baseline throughput, longer than a short run takes to repeat. A preempted run restarts with
-the same seed. For a long run, set `save_every` to the steps per epoch. To resume, add
-`--resume-from <checkpoint_output>/step-N` with the newest step that has `training_state.json`.
+Stop `baseline`, `grade` and `steer`, then both servers:
+
+```bash
+python src/main.py summary --run runs/deepforge-8b-steering
+python src/main.py prepare-sft --config configs/sft_smoke.json
+CUDA_VISIBLE_DEVICES=0 torchrun --standalone --nproc-per-node=1 src/sft.py --config configs/sft_smoke.json --arm sft-smoke
+CUDA_VISIBLE_DEVICES=1 torchrun --standalone --nproc-per-node=1 src/sft.py --config configs/sft_smoke.json --arm sft-dense-smoke
+CUDA_VISIBLE_DEVICES=0 vllm serve checkpoints/deepforge-8b-sft-smoke/final --port 8010   # load check, then stop it
+curl -s localhost:8010/v1/completions -H 'Content-Type: application/json' \
+  -d '{"model": "checkpoints/deepforge-8b-sft-smoke/final", "prompt": "The capital of France is", "max_tokens": 8}'
+```
+
+Check that the loss falls from epoch to epoch and no step is `skipped`. Record peak GPU and CPU
+memory (`free -g` while both trainers run) and seconds per record. If the manifest's
+`max_sequence_tokens` is far below 32,768, memory at full length is still unmeasured. Then delete
+`runs/*-smoke` and `checkpoints/*-smoke`, restart the servers, and resume collection with `--resume`.
 
 ## Explorer
 

@@ -13,10 +13,10 @@
     "qwen3-8b": {
       "label": "Qwen3-8B, untrained"
     },
-    "sft": {
+    "sft-intervention": {
       "label": "Intervention-only SFT",
       "versus": ["sft-dense", "qwen3-8b"],
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft/final"}}
+      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-intervention/final"}}
     },
     "sft-dense": {
       "label": "Dense SFT on rescued trajectories",
@@ -25,9 +25,9 @@
     },
     "rl-mixed-rloo": {
       "label": "Intervention-only SFT + mixed-policy RLOO",
-      "versus": "sft",
+      "versus": "sft-intervention",
       "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-mixed-rloo/global_step_30/hf"}},
-      "parent": "sft"
+      "parent": "sft-intervention"
     }
   },
   "development": {
@@ -35,6 +35,6 @@
     "browsecomp-dev": {"dataset": "browsecomp", "subset": "dev50", "limit": 50, "attempts": 1}
   },
   "dev_output": "runs/eval-dev",
-  "paper_rows": ["qwen3-8b", "sft-dense", "sft", "rl-mixed-rloo"],
+  "paper_rows": ["qwen3-8b", "sft-dense", "sft-intervention", "rl-mixed-rloo"],
   "audit": {"sample": 50, "agreement_sample": 10, "seed": 769}
 }

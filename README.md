@@ -392,13 +392,17 @@ python src/main.py figures
 ```
 
 It reads the runs named in `configs/figures.json` (steering run, SFT config, RL run and its
-TensorBoard logs, evaluation config and `eval-report`'s `report.json`). It writes to `runs/figures/`:
-- one CSV per plotted table;
-- the worked examples as TeX macros (`rescue_example.tex`, `rl_example.tex`);
+TensorBoard logs, evaluation config and `eval-report`'s `report.json`). It writes to the config's
+`output`, `../the_final_countdown/figures/data/`: the data folder that the paper's and poster's
+pgfplots sources read, beside this repository in the parthenon checkout.
+- One CSV per plotted table.
+- The worked examples as TeX macros (`rescue_example.tex`, `rl_example.tex`), with their records
+  as JSON.
 - `manifest.json`, naming every figure skipped for a missing run.
 
-The pgfplots sources are kept with the paper, not here. They plot these files once copied to their
-`data/` folder.
+It overwrites only these files. A skipped figure keeps its previous table, and the poster's own
+CSVs stay. While `synthetic.flag` is in that folder, every figure is stamped SYNTHETIC: delete it
+once every table comes from real runs.
 
 ## Runs and provenance
 

@@ -1,9 +1,9 @@
 """Figure data for the report and poster: one tidy CSV per plotted table (FIGURES_PLAN.md).
 
 `make_figures` reads the runs named in configs/figures.json and writes CSVs, plus the text of the
-two worked examples, to runs/figures/. The pgfplots sources in the paper's figures/ folder plot
-them once the files are copied to figures/data/. Every figure uses what exists: one whose runs are
-missing is skipped and named in the result, and an unfinished run is used as it stands (AGENTS.md).
+two worked examples, to its `output`: the paper's figures/data/ folder, which the pgfplots sources
+beside it read. Every figure uses what exists: one whose runs are missing is skipped and named in
+the result, and an unfinished run is used as it stands (AGENTS.md).
 
 Conventions (FIGURES_PLAN §7). Rates are fractions. Accuracy intervals resample questions with
 evaluation's bootstrap (configs/eval.json), proportions get 95% Wilson intervals, paired binary
@@ -936,7 +936,7 @@ def tool_use(tables, evaluation, stages, bin_edges, report, out):
             if (parent, name) in tables and (child, name) in tables:
                 left = {q: rows for q, _, rows in tables[parent, name]}
                 right = {q: rows for q, _, rows in tables[child, name]}
-                for question in left.keys() & right.keys():
+                for question in (q for q in left if q in right):
                     paired.append({"set": name, "x": x, "parent": parent, "child": child, "question_id": question,
                                    "delta_tool_calls": average([a.get("tool_calls") for a in right[question]])
                                    - average([a.get("tool_calls") for a in left[question]]),

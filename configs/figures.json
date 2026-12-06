@@ -1,5 +1,5 @@
 {
-  "output": "runs/figures",
+  "output": "../the_final_countdown/figures/data",
   "steering": "runs/deepforge-8b-steering",
   "sft": "configs/sft.json",
   "eval": "configs/eval.json",

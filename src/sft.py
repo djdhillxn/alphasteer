@@ -37,7 +37,7 @@ from pathlib import Path
 
 import torch
 
-from data import file_sha256, json_sha256, load_config, load_json, read_jsonl, save_bytes, save_json, save_provenance
+from data import file_sha256, json_sha256, load_config, load_json, read_jsonl, write_jsonl, save_json, save_provenance
 from grading import TOOL_FORMAT_ERRORS
 from selection import token_roles, well_formed
 from steering import baseline_directory
@@ -171,10 +171,6 @@ def spread(values):
     return {"min": values[0], "median": values[len(values) // 2], "p90": values[int(0.9 * (len(values) - 1))], "max": values[-1]}
 
 
-def jsonl(records):
-    return "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode()
-
-
 def prepare_sft_data(config):
     """Write every arm's buffer from one snapshot of the steering runs, so the arms match by construction."""
     student = load_json(ROOT / config["base_config"])["models"]
@@ -228,9 +224,9 @@ def prepare_sft_data(config):
     for arm, (kind, records, sources) in arms.items():
         output = outputs[arm]
         output.mkdir(parents=True)
-        save_bytes(output / "turns.jsonl", jsonl(records))
+        write_jsonl(output / "turns.jsonl", records)
         if heldout:
-            save_bytes(output / "heldout.jsonl", jsonl(heldout))
+            write_jsonl(output / "heldout.jsonl", heldout)
         branches = sorted({r["source"]["branch_sha256"] for r in records if "branch_sha256" in r["source"]})
         questions = {r["source"]["question_id"] for r in records}
         manifest = {"stage": "training_data", "arm": arm, "kind": kind, "config": config, "student": student,
@@ -493,7 +489,8 @@ def run_training(config, arm):
             if heldout:
                 log_row(metrics_path, {"step": step, "epoch": epoch + 1, **heldout_nll(worker, heldout)})
         final = output / "final"
-        lineage = {"arm": arm, "kind": manifest["kind"], "parent": manifest["student"], "optimizer_steps": step,
+        lineage = {"training_question_ids": sorted({r["source"]["question_id"] for r in records}),
+                   "arm": arm, "kind": manifest["kind"], "parent": manifest["student"], "optimizer_steps": step,
                    "examples": len(records), "supervised_tokens": manifest["supervised_tokens"],
                    "turns_sha256": manifest["turns_sha256"], "branches_sha256": manifest["branches_sha256"],
                    # The matched arms must share this as well as their branches (eval-report checks both).

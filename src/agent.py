@@ -6,6 +6,7 @@ exact prompt token IDs, generated token IDs and raw log-probabilities, which is 
 teacher scores and what SFT later trains on.
 """
 
+import gzip
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from data import json_sha256, weights_identity, load_dataset, load_json, save_bytes, save_json, save_provenance
+from data import json_sha256, weights_identity, load_dataset, load_json, read_jsonl, write_jsonl, save_json, save_provenance
 from selection import TOP_K, student_support, support_args
 from tools import InfrastructureError, REQUIRED_ENV, READER_PROMPT, TOOL_SCHEMAS, WebTools, parse_call, request_with_retries
 
@@ -215,6 +216,15 @@ def connect(factory):
         return None
 
 
+def same_model(advertised, expected):
+    if not advertised or not expected:
+        return False
+    if advertised == expected:
+        return True
+    left, right = (Path(value).expanduser() for value in (advertised, expected))
+    return left.is_dir() and right.is_dir() and left.resolve() == right.resolve()
+
+
 class Endpoint:
     """An OpenAI-compatible vLLM server for one role; it refuses to talk to the wrong model.
 
@@ -237,7 +247,7 @@ class Endpoint:
             models = request_with_retries("server", lambda: self.client.models.list(), self.retries)[0]
             match = next((m.model_dump(mode="json") for m in models.data if m.id == settings["served_model"]), {})
             version = version.json()["version"]
-            if match.get("root") != model or match.get("max_model_len") != settings["max_model_len"]:
+            if not same_model(match.get("root"), model) or match.get("max_model_len") != settings["max_model_len"]:
                 raise ValueError(f"{base} is not serving {model} with the configured context; check which server is running")
         except BaseException:
             self.close()
@@ -598,20 +608,65 @@ def episode_row(question_id, attempt, record):
             "context_tokens": context}
 
 
-def summarize(directory):
-    """Write index.jsonl (one row per planned attempt) and summary.json for a baseline run."""
+def frozen_episode(path, entry):
+    """Read and hash the same bytes and verify the embedded slot against the caller's index."""
+    payload = Path(path).read_bytes()
+    episode = json.loads(gzip.decompress(payload))
+    if any(episode[k] != entry[k] for k in ("question_id", "attempt", "retry")):
+        raise ValueError(f"Episode identity differs from its index at {path}")
+    if "status" in entry and episode["status"] != entry["status"]:
+        raise ValueError(f"Episode status differs from its index at {path}")
+    return episode, hashlib.sha256(payload).hexdigest()
+
+
+def indexed_attempts(directory):
+    """Reconcile the compact index with durable retries, opening only new or changed episodes."""
     directory = Path(directory)
     run = load_json(directory / "run.json")
     files = retry_files(directory / "episodes", "-r")
-    rows = [episode_row(question_id, attempt, latest_episode(directory, question_id, attempt, files)[1])
-            for question_id in run["question_ids"] for attempt in range(run["attempts"])]
+    index = directory / "index.jsonl"
+    cached = {}
+    if index.is_file():
+        for row in read_jsonl(index):
+            slot = row["question_id"], row["attempt"]
+            if slot in cached:
+                raise ValueError(f"Duplicate attempt {slot} in {index}")
+            cached[slot] = row
+    rows = []
+    for question in run["question_ids"]:
+        for attempt in range(run["attempts"]):
+            row = cached.pop((question, attempt), {})
+            key = attempt_key(question, attempt)
+            path = files.pop(key, None)
+            if path is None:
+                if row.get("retry") is not None:
+                    raise ValueError(f"Missing indexed episode {key} in {directory}")
+                row = episode_row(question, attempt, None)
+            else:
+                stat = path.stat()
+                stamp = [stat.st_ino, stat.st_size, stat.st_mtime_ns]
+                if row.get("file_stamp") != stamp or path.name != f"{key}-r{row.get('retry')}.json.gz":
+                    retry = int(path.name[:-8].rsplit("-r", 1)[1])
+                    episode, digest = frozen_episode(path, {"question_id": question, "attempt": attempt, "retry": retry})
+                    row = episode_row(question, attempt, episode)
+                    row.update(file_stamp=stamp, episode_sha256=digest)
+            rows.append(row)
+    if cached or files:
+        raise ValueError(f"Unexpected episode or index slots in {directory}")
+    return rows
+
+
+def summarize(directory):
+    """Write index.jsonl (one row per planned attempt) and summary.json for a baseline run."""
+    directory = Path(directory)
+    rows = indexed_attempts(directory)
     statuses = Counter(row["status"] for row in rows)
     started = [row for row in rows if row["retry"] is not None]
     summary = {"planned_attempts": len(rows), "statuses": dict(statuses), "answered": statuses["answered"],
                **{key: sum(row[key] for row in started) for key in ("generated_tokens", "tool_calls", "search_queries", "browses", "blocked",
                                                                       "reader_chunks", "reader_cache_misses", "search_cache_misses")},
                "updated_at_utc": utc_now()}
-    save_bytes(directory / "index.jsonl", "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode())
+    write_jsonl(directory / "index.jsonl", rows)
     save_json(directory / "summary.json", summary)
     return summary
 
@@ -633,11 +688,10 @@ def run_baseline(config, directory, resume, tool_cache=None):
             (directory / "episodes").mkdir(exist_ok=True)
             save_json(directory / "config.json", config)
             save_json(directory / "data_manifest.json", manifest)
-            save_bytes(directory / "inputs.jsonl", "".join(json.dumps(t, ensure_ascii=False) + "\n" for t in tasks).encode())
+            write_jsonl(directory / "inputs.jsonl", tasks)
             save_json(directory / "run.json", {"stage": "baseline", "created_at_utc": utc_now(),
                                                "question_ids": [t["id"] for t in tasks], "attempts": config["baseline"]["attempts"]})
-        run = load_json(directory / "run.json")
-        tasks = [json.loads(line) for line in (directory / "inputs.jsonl").read_text(encoding="utf-8").splitlines()]
+        tasks = read_jsonl(directory / "inputs.jsonl")
         student, web, stop = None, None, threading.Event()
         try:
             student = Student(config, directory)
@@ -652,13 +706,9 @@ def run_baseline(config, directory, resume, tool_cache=None):
                 identity["lineage"] = load_json(path) if path.is_file() else None
             save_provenance(directory, "baseline", {"student_server": student.identity, "reader": web.identity,
                                                     "tool_cache": str(cache), **identity})
-            files = retry_files(directory / "episodes", "-r")
-            jobs = []
-            for task in tasks:
-                for attempt in range(run["attempts"]):
-                    _, previous = latest_episode(directory, task["id"], attempt, files)
-                    if previous is None or previous["status"] in UNFINISHED:
-                        jobs.append((task, attempt, 0 if previous is None else previous["retry"] + 1))
+            by_id = {task["id"]: task for task in tasks}
+            jobs = [(by_id[row["question_id"]], row["attempt"], 0 if row["retry"] is None else row["retry"] + 1)
+                    for row in indexed_attempts(directory) if row["status"] in UNFINISHED]
             with ThreadPoolExecutor(max_workers=config["baseline"]["workers"]) as pool:
                 try:
                     futures = [pool.submit(run_episode, config, task, attempt, retry, directory, student, web, stop)

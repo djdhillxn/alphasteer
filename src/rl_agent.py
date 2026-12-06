@@ -15,7 +15,7 @@ from uuid import uuid4
 
 import httpx
 
-from agent import FINAL_STEP, final_answer, new_episode, utc_now
+from agent import FINAL_STEP, final_answer, same_model, new_episode, utc_now
 from data import load_dataset, load_json, save_json, save_provenance
 from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict, reference_answer
 from selection import teacher_problem
@@ -368,9 +368,10 @@ _SERVED_MODELS = {}
 
 def served_model(models, expected):
     entries = models["data"]
-    for model in entries:
-        if expected in (model["id"], model.get("root")):
-            return model["id"]
+    matches = [model["id"] for model in entries
+               if expected == model["id"] or same_model(model.get("root"), expected)]
+    if len(matches) == 1:
+        return matches[0]
     raise ValueError(f"Expected model {expected!r}, server advertised {[(m['id'], m.get('root')) for m in entries]}")
 
 

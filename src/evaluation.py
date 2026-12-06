@@ -13,7 +13,7 @@ from pathlib import Path
 
 import torch
 
-from agent import UNFINISHED, retry_files, Endpoint, checkpoint_path, connect, model_api_key, plan, run_baseline, selected_records, summarize, utc_now
+from agent import UNFINISHED, attempt_key, indexed_attempts, retry_files, Endpoint, checkpoint_path, connect, model_api_key, plan, run_baseline, selected_records, summarize, utc_now
 from data import dataset_settings, json_sha256, load_json, read_jsonl, save_bytes, save_json
 from grading import MODEL_FAILURES, SCORER, Judge, grade_run, grading_summary, baseline_entries, latest_grade
 
@@ -53,6 +53,12 @@ def set_config(evaluation, row, name, overrides=None):
     return config
 
 
+def report_root(evaluation):
+    root = ROOT / evaluation["output"]
+    sets = list(evaluation["sets"])
+    return root / sets[0] if len(sets) == 1 and sets[0] in evaluation["development"] else root
+
+
 def run_paths(evaluation, row, name):
     root = ROOT / evaluation["output"] / row
     return root / name, root / f"{name}-grades"
@@ -64,6 +70,8 @@ def attempt_rows(baseline, grades):
     `correct` stays None until the attempt's latest retry has been graded.
     """
     verdicts = {}
+    if (grades / "run.json").exists() and (grades / load_json(grades / "run.json")["source_run"]).resolve() != baseline.resolve():
+        raise ValueError(f"Grade index belongs to a different baseline at {grades}")
     if (grades / "index.jsonl").is_file():
         for verdict in read_jsonl(grades / "index.jsonl"):
             key = (verdict["question_id"], verdict["attempt"])
@@ -71,7 +79,7 @@ def attempt_rows(baseline, grades):
                 raise ValueError(f"Duplicate grade slot in {grades}")
             verdicts[key] = verdict
     rows, seen = [], set()
-    for row in read_jsonl(baseline / "index.jsonl"):
+    for row in indexed_attempts(baseline):
         key = (row["question_id"], row["attempt"])
         if key in seen:
             raise ValueError(f"Duplicate attempt in {baseline}")
@@ -79,8 +87,16 @@ def attempt_rows(baseline, grades):
         verdict = verdicts.get(key, {})
         graded = (row["status"] in MODEL_FAILURES | {"answered"} and row["retry"] is not None
                   and verdict.get("status") == "graded" and verdict.get("retry") == row["retry"]
-                  and type(verdict.get("correct")) is bool)
-        rows.append({**row, "correct": verdict["correct"] if graded else None})
+                  and type(verdict.get("correct")) is bool
+                  and (not verdict.get("episode_sha256") or verdict["episode_sha256"] == row["episode_sha256"]))
+        episode_file = None
+        if graded:
+            expected_file = baseline / "episodes" / f"{attempt_key(*key)}-r{row['retry']}.json.gz"
+            if (grades / verdict["episode_file"]).resolve() != expected_file.resolve():
+                raise ValueError(f"Grade references a different episode for {key}")
+            episode_file = str(expected_file)
+        rows.append({**row, "correct": verdict["correct"] if graded else None, "episode_file": episode_file,
+                     "scorer_sha256": verdict.get("scorer_sha256") if graded else None})
     if verdicts.keys() - seen:
         raise ValueError(f"Unexpected grade slots in {grades}")
     return rows
@@ -124,10 +140,10 @@ def development_profile(evaluation, row, runs, enabled):
     if not enabled:
         yield
         return
-    root = ROOT / evaluation["output"] / row
+    root = report_root(evaluation) / row
     cache = ROOT / evaluation["tool_cache"]
     def disk_bytes():
-        return sum(p.stat().st_size for directory in (root, cache) for p in directory.rglob("*") if p.is_file())
+        return sum(p.stat().st_size for directory in (*[p for pair in runs.values() for p in pair], cache) for p in directory.rglob("*") if p.is_file())
 
     def completed():
         return sum(sum(r["correct"] is not None for r in attempt_rows(b, g))
@@ -146,6 +162,7 @@ def development_profile(evaluation, row, runs, enabled):
                 return
             stop.wait(2)
 
+    started_ns = time.time_ns()
     before, size, start = completed(), disk_bytes(), time.monotonic()
     monitor = threading.Thread(target=sample, daemon=True)
     monitor.start()
@@ -161,13 +178,15 @@ def development_profile(evaluation, row, runs, enabled):
         failures = Counter()
         for baseline, grades in runs.values():
             for path in (baseline / "episodes").glob("*.gz"):
+                if path.stat().st_mtime_ns < started_ns:
+                    continue
                 episode = load_json(path)
                 if episode["status"] == "infrastructure_error":
                     failures[(episode.get("error") or {}).get("service", "unknown")] += 1
             for path in (grades / "records").glob("*.gz"):
-                if load_json(path)["status"] == "judge_error":
+                if path.stat().st_mtime_ns >= started_ns and load_json(path)["status"] == "judge_error":
                     failures["judge"] += 1
-        history.append({"provider_error_attempts_to_date": dict(failures), "ended_at": utc_now(), "seconds": elapsed, "new_graded_attempts": count,
+        history.append({"sets": list(runs), "row": row, "provider_errors_this_invocation": dict(failures), "ended_at": utc_now(), "seconds": elapsed, "new_graded_attempts": count,
                         "graded_per_hour": 3600 * count / elapsed, "disk_growth_bytes": disk_bytes() - size,
                         "peak_sampled_vram_mib": peaks})
         save_json(profile, history)
@@ -327,8 +346,8 @@ def protocol(config):
              "max_tokens_per_turn", "max_generated_tokens", "max_tool_calls", "max_assistant_turns", "dtype")}
     agent["context_budget"] = inference.get("context_budget", inference["max_model_len"])
     judge = {k: config["judge"][k] for k in ("model", "revision", "temperature", "top_p", "top_k", "max_tokens")}
-    return {"seed": config["seed"], "inference": agent, "tools": config["tools"], "judge": judge,
-            "scorer": SCORER}
+    judge["seed"] = config["seed"]
+    return {"seed": config["seed"], "inference": agent, "tools": config["tools"], "judge": judge}
 
 
 def select_sets(evaluation, name):
@@ -358,17 +377,31 @@ def inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap):
     digest = json_sha256(sorted((t for _, t, _ in table), key=lambda t: t["id"]))
     sessions = load_json(baseline / "provenance.json") if (baseline / "provenance.json").exists() else []
     graders = load_json(grades / "provenance.json") if (grades / "provenance.json").exists() else []
+    effective = protocol(config)
+    grade_config = grades / "config.json"
+    if grade_config.is_file():
+        settings = load_json(grade_config)
+        effective["judge"] = protocol(settings)["judge"]
+    expected_protocol = protocol(reference)
     environments = [{"reader": s.get("reader"), "cache": s.get("tool_cache"), "harness": s.get("harness_sha256")}
                     for s in sessions]
     identities = [s.get("weights_sha256", config["models"]["student_revision"]) for s in sessions]
     parents = [s.get("lineage") for s in sessions]
     notes = []
-    if digest != expected or run["attempts"] != reference["baseline"]["attempts"]:
+    if expected is None:
+        notes.append("Could not verify saved questions against the current prepared dataset")
+    if (expected is not None and digest != expected) or run["attempts"] != reference["baseline"]["attempts"]:
         notes.append("questions or draws differ from configs/eval.json")
-    if config["models"] != reference["models"] or config["data"] != reference["data"] or protocol(config) != protocol(reference):
+    if config["models"] != reference["models"] or config["data"] != reference["data"] or effective != expected_protocol:
         notes.append("model or protocol differs from configs/eval.json")
-    if any(s.get("scorer_sha256") != SCORER for s in graders):
+    observed = {r["scorer_sha256"] for r in flat if r["correct"] is not None}
+    scorers = sorted(x for x in observed if x is not None)
+    if None in observed or not scorers:
+        notes.append("grader identity unknown for some or all verdicts")
+    if any(x != SCORER for x in scorers):
         notes.append("graded with a different grader version")
+    if len(scorers) > 1:
+        notes.append("mixed grader versions")
     if any(environment != environments[0] for environment in environments):
         notes.append("tool environment changed between sessions")
     if len(set(identities)) > 1 or any(parent != parents[0] for parent in parents):
@@ -377,16 +410,19 @@ def inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap):
               "complete": False, "notes": notes,
               "unfinished": sum(r["status"] in UNFINISHED for r in flat),
               "ungraded": sum(r["correct"] is None and r["status"] not in UNFINISHED for r in flat),
-              "scorer_sha256": SCORER, "question_ids_sha256": json_sha256(sorted(ids)), "data_sha256": digest,
+              "scorer_sha256": scorers[0] if len(observed) == 1 and scorers else None, "observed_scorers": scorers, "question_ids_sha256": json_sha256(sorted(ids)), "data_sha256": digest,
+              "grading_session_scorers": sorted({s["scorer_sha256"] for s in graders if s.get("scorer_sha256")}),
               "model": config["models"], "weights": identities[-1] if identities else None,
-              "parent": parents[-1] if parents else None, "protocol": protocol(config),
+              "parent": parents[-1] if parents else None, "protocol": effective,
               "environment": environments[-1] if environments else None,
               "sessions": [s["started_at_utc"] for s in sessions + graders],
+              "episodes_sha256": json_sha256(sorted((r["question_id"], r["attempt"], r.get("episode_sha256")) for r in flat)),
               "verdicts_sha256": json_sha256([(r["question_id"], r["attempt"], r["retry"], r["correct"]) for r in flat])}
     if result["unfinished"] or result["ungraded"]:
+        result["state"] = "generating" if result["unfinished"] else "awaiting_grades"
         return result, {}
     summary, scores = measure(table, range(run["attempts"]), bootstrap)
-    result.update(**summary, complete=True, breakdown=breakdown(table, scores, config["data"]["name"]))
+    result.update(**summary, state="complete", complete=True, breakdown=breakdown(table, scores, config["data"]["name"]))
     if name == "frames":
         exposed = set(dataset_settings("frames")["subsets"]["dev50"]["ids"])
         rest = [score for q, score in scores.items() if q not in exposed]
@@ -405,42 +441,62 @@ def compare(evaluation, cells, scores, bootstrap):
             left, right = scores[row, name], scores[other, name]
             if left.keys() == right.keys():
                 delta = [v - right[q] for q, v in left.items()]
-                cell.setdefault("paired", {})[other] = {"delta": mean(delta), "ci": interval(delta, bootstrap)}
+                notes = []
+                for field in ("data_sha256", "k", "protocol", "environment", "scorer_sha256"):
+                    if cell[field] is None or reference[field] is None:
+                        notes.append(f"{field} unknown or mixed")
+                    elif cell[field] != reference[field]:
+                        notes.append(f"{field} differs")
+                notes.extend(dict.fromkeys(n for entry in (cell, reference) for n in entry["notes"]
+                                           if "between sessions" in n or "lineage" in n))
+                cell.setdefault("paired", {})[other] = {"delta": mean(delta), "ci": interval(delta, bootstrap),
+                                                       "notes": notes}
 
 
-def eval_report(evaluation):
-    root = ROOT / evaluation["output"]
+def eval_report(evaluation, run_audit=None):
+    root = report_root(evaluation)
     root.mkdir(parents=True, exist_ok=True)
     bootstrap, cells, scores = evaluation["bootstrap"], {}, {}
     for name in evaluation["sets"]:
-        expected = None
+        expected, checked = None, False
         for row in evaluation["models"]:
             baseline, grades = run_paths(evaluation, row, name)
+            cell = {"row": row, "set": name, "complete": False, "state": "not_started", "notes": []}
+            cells[row, name] = cell
             if not (baseline / "run.json").exists():
                 continue
-            cell = {"row": row, "set": name, "complete": False}
-            try:
-                if expected is None:
+            if not checked:
+                try:
                     tasks, _ = selected_records(set_config(evaluation, row, name))
                     expected = json_sha256(sorted(tasks, key=lambda t: t["id"]))
+                except (OSError, KeyError, ValueError):
+                    pass
+                checked = True
+            try:
                 cell, scores[row, name] = inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap)
             except (ValueError, OSError, KeyError, IndexError) as error:
-                cell["notes"] = [f"unreadable run: {error}"]
+                cell.update(state="unreadable", notes=[f"unreadable run: {error}"])
             cells[row, name] = cell
     # The lineage the method contrasts rest on, noted where it differs: the RL run starts from the
     # evaluated SFT export, and the matched SFT arms share rescued branches and training schedule.
     for (row, name), cell in cells.items():
         parent = evaluation["models"][row].get("parent")
         reference = cells.get((parent, name), {}) if parent else {}
-        if cell["complete"] and reference.get("complete") and (cell["parent"] or {}).get("parent_sha256") != reference["weights"]:
-            cell["notes"].append(f"RL initialization differs from the evaluated {parent} weights")
+        if cell["complete"] and reference.get("complete"):
+            origin = (cell["parent"] or {}).get("parent_sha256")
+            if origin is None or reference["weights"] is None:
+                cell["notes"].append(f"RL initialization lineage from {parent} unknown")
+            elif origin != reference["weights"]:
+                cell["notes"].append(f"RL initialization lineage differs from evaluated {parent}")
     for name in evaluation["sets"]:
-        for arm, control, field in (("sft-dense", "sft-intervention", "branches_sha256"), ("sft-dense", "sft-intervention", "schedule")):
-            left, right = cells.get((arm, name), {}), cells.get((control, name), {})
-            if (left.get("complete") and right.get("complete")
-                    and (left["parent"] or {}).get(field) != (right["parent"] or {}).get(field)):
-                for entry in (left, right):
-                    entry["notes"].append(f"{arm} and {control} differ in {field}")
+        arms = [cells.get((row, name), {}) for row in ("sft-dense", "sft-intervention")]
+        if all(entry.get("complete") for entry in arms):
+            for field in ("branches_sha256", "schedule"):
+                values = [(entry["parent"] or {}).get(field) for entry in arms]
+                if None in values or values[0] != values[1]:
+                    status = "unknown" if None in values else "different"
+                    for entry in arms:
+                        entry["notes"].append(f"SFT lineage {field} {status}")
     compare(evaluation, cells, scores, bootstrap)
     paper_sets = ("browsecomp", "gaia", "frames")
     rows = []
@@ -456,19 +512,25 @@ def eval_report(evaluation):
         writer.writerows(rows)
         save_bytes(root / "paper_main.csv", stream.getvalue().encode())
     report = {"generated_at_utc": utc_now(), "bootstrap": bootstrap, "results": list(cells.values()), "paper_rows": len(rows)}
-    audit = root / "audit.json"
-    if audit.exists():
-        report["audit"] = [a for a in load_json(audit) if
-                           (c := cells.get((a["row"], a["set"]))) and c["complete"]
-                           and c["weights"] == a["weights"] and c["verdicts_sha256"] == a["verdicts_sha256"]]
+    if run_audit:
+        report["audit"] = run_audit(evaluation, report)
+    elif (root / "audit.json").is_file():
+        from audit import current_audits
+        report["audit"] = current_audits(evaluation, cells)
 
     save_json(root / "report.json", report)
     lines = ["| Model | Set | Avg (%) | Pass (%) | Status | Notes |", "|---|---|---:|---:|---|---|"]
     for c in cells.values():
         numbers = [f"{100*c[k]:.2f}" if c["complete"] else "" for k in ("avg", "pass")]
-        status = "complete" if c["complete"] else f"{c.get('unfinished', '?')} to generate, {c.get('ungraded', '?')} to grade"
+        status = c["state"]
+        if status in ("generating", "awaiting_grades") and "unfinished" in c:
+            status += f" ({c['unfinished']} to generate, {c['ungraded']} to grade)"
         lines.append("| " + " | ".join([c["row"], c["set"], *numbers, status, "; ".join(c["notes"])]) + " |")
     save_bytes(root / "report.md", ("\n".join(lines) + "\n").encode())
-    return {"report": str(root / "report.json"), "paper_rows": len(rows),
+    audit_status = {}
+    if run_audit:
+        audit_status = {"audit": str(root / "audit.json"), "cells": len(report["audit"]),
+                        "blind_review_items": sum(a["blind_review_items"] for a in report["audit"])}
+    return {**audit_status, "report": str(root / "report.json"), "paper_rows": len(rows),
             "incomplete": [f"{r}/{n}" for (r, n), c in cells.items() if not c["complete"]],
             "notes": {f"{r}/{n}": c["notes"] for (r, n), c in cells.items() if c["notes"]}}

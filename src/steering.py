@@ -27,7 +27,7 @@ from pathlib import Path
 
 from agent import (UNFINISHED, Student, assistant_message, attempt_key, connect, episode_seed, load_tokenizer, rollout,
                    run_tools, utc_now, validate_config)
-from data import load_json, read_jsonl, save_bytes, save_json, save_provenance, json_sha256
+from data import load_json, read_jsonl, write_jsonl, save_json, save_provenance, json_sha256
 from grading import Judge, grade
 from selection import TOP_K, eligible_turns, scored_turn, select_turn, student_support, support_args, teacher_problem
 from agent import Teacher
@@ -427,7 +427,7 @@ def steering_summary(directory):
                "teacher_rejections": dict(reasons), "continuations_without_teacher_reasoning": prompt_checks["omitted"],
                "usage": dict(usage), "updated_at_utc": utc_now()}
     summary["candidate_index_sha256"] = json_sha256(rows)
-    save_bytes(directory / "candidates.jsonl", "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in rows).encode())
+    write_jsonl(directory / "candidates.jsonl", rows)
     save_json(directory / "summary.json", summary)
     return summary
 

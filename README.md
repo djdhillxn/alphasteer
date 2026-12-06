@@ -30,11 +30,22 @@ CUDA 12.9 builds of PyTorch and vLLM).
 
 ## Data
 
+Prepare the four releases once on retained storage. For GAIA, accept the [dataset conditions](https://huggingface.co/datasets/gaia-benchmark/GAIA) using the account that owns your read token. From the AlphaSteer root in Bash:
+
 ```bash
-python src/main.py download --dataset deepforge           # training pool (strict-English, depth-stratified)
-python src/main.py download --dataset frames              # evaluation; also browsecomp, gaia (needs HF_TOKEN)
+read -r -s -p 'Hugging Face read token: ' HF_TOKEN
+printf '\n'
+export HF_TOKEN
+python src/main.py download --dataset gaia
+unset HF_TOKEN
+
+python src/main.py download --dataset deepforge
+python src/main.py download --dataset frames
+python src/main.py download --dataset browsecomp
 python src/main.py inspect --dataset deepforge --index 0 --count 2
 ```
+
+An existing `hf auth login` also supplies the GAIA credential. Prepared splits are checked against their recorded SHA-256 and row count on load.
 
 Source pins and official split definitions are in [DATASETS.md](DATASETS.md).
 
@@ -222,7 +233,7 @@ unrestricted support, applies token importance weights capped at 2, and uses a 1
 response cap including observations. On the forced final step a generated tool call terminates
 the RL episode. Evaluation sampling and context budgets are listed below.
 
-**Prepare and check.** Run the CPU checks without credentials. Prepare the parquet once per slice.
+**Prepare and check.** Rerun `check-rl` after changing gradient masks, selector alignment, response limits, or the rollout configuration. It runs on CPU without credentials. Prepare the parquet once per slice.
 The smoke uses two training steps to exercise the first weight synchronization. Use a distinct
 experiment name for each fresh pilot. Set `actor_rollout_ref.model.path` to the pinned base
 snapshot for an early infrastructure smoke, then verify the intended SFT parent before promotion.
@@ -238,7 +249,12 @@ python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_mi
 ```
 
 Startup checks the model cards, selected-ID gather, returned teacher token IDs, and a known
-judge verdict on the live servers. Smoke verification compares the student’s sampled logprobs
+judge verdict on the live servers. With smoke verification enabled, startup also sends a full
+trajectory-length Top-20 request to both servers before web work (18,432 prompt tokens with
+the default budgets). In a separate terminal during the smoke, record sampled GPU memory with
+`nvidia-smi --query-gpu=timestamp,index,memory.used --format=csv -lms 200 > prefill-memory.csv`
+and stop sampling after the prefill pass message. The Ray worker log reports
+`VLLM_USE_FLASHINFER_SAMPLER`, and the trainer records its value in RL provenance. Smoke verification compares the student’s sampled logprobs
 and independent teacher-forced probabilities at candidate boundaries. Inspect one accepted
 group under `runs/<experiment>/steered/` for exact token retention, remaining room, and mask
 behavior. A natural smoke can finish without a rescue. Positive imitation loss requires positive
@@ -278,13 +294,9 @@ export. The Evaluation section gives the merge, serving, evaluation and report c
 
 ## Evaluation
 
-Run from the AlphaSteer root with the tool credentials from [Setup](#setup). Prepare the
-three releases once on retained storage. GAIA requires accepted dataset access and `HF_TOKEN`.
+After [Data](#data), check the question counts and remaining work locally.
 
 ```bash
-python src/main.py download --dataset browsecomp
-python src/main.py download --dataset gaia
-python src/main.py download --dataset frames
 python src/main.py evaluate --model qwen3-8b --dry-run
 ```
 
@@ -320,8 +332,9 @@ Each panel uses one attempt per question:
 - `browsecomp-dev`: 50 BrowseComp test questions, seeded and stratified by topic. It is a timing
   panel only. It prices the costliest set and decides nothing about the method.
 
-Their outputs and tool cache live in `runs/eval-dev/`. A row's `profile.json` records elapsed
-time, newly graded attempts/hour, disk growth, provider failures and peak sampled GPU memory. The
+The panels share `runs/eval-dev/tool_cache/`. Each panel writes its report and audit under
+`runs/eval-dev/<set>/`. Its `<row>/profile.json` records elapsed
+time, newly graded attempts/hour, disk growth, provider failures during that invocation and peak sampled GPU memory. The
 report includes search queries, reader chunks and cache usage per attempt.
 
 For a first cost estimate of a row, divide its 1,266 BrowseComp attempts by the BrowseComp
@@ -358,17 +371,16 @@ the cell incomplete, and a checkpoint enters the CSV once its three cells are co
 paired differences on the same question IDs, group breakdowns, the 774-question FRAMES sensitivity
 result, and provenance. Anything that differs from `configs/eval.json` (questions, draws, model,
 protocol, grader version, tool environment, the matched SFT arms' branches or schedule, the RL
-run's initialization) is a note beside the scores in both reports; it never withholds them.
+run's initialization) is a note beside the scores in both reports. Each expected cell has a status, including cells that have yet to start.
+A missing reference dataset leaves a verification note beside the saved scores. Each paired
+delta carries its own protocol and provenance notes in the JSON.
 
 **Audit.** Run `python src/main.py eval-audit` after grading, with DeepForge prepared and the
 32B judge online. This reads saved trajectories. GAIA gets a second score on every attempt
 using the leaderboard's number/list/string normalization. The extraction rule takes the last
 explicit final/exact-answer line, otherwise the last nonempty line. On FRAMES, 50 fixed attempt
 slots are rescored with FRAMES's own criterion (does the response contain the ground truth?) in
-the grader's format, by the same judge. BrowseComp's headline already is its publisher's grader. `blind_review.jsonl` mixes disagreements and up to ten random
-agreements per checkpoint and benchmark. Have both reviewers label independently before opening
-`review_key.jsonl`. `audit.json` records disagreement rates, exact normalized DeepForge question
-overlaps and suspicious visible evidence for inspection. Keep review files private. The paper
+the grader's format, by the same judge. BrowseComp sends its fixed sample directly to blind human review. Its independent accuracy and disagreement rate remain unset until independent labels exist. For GAIA and FRAMES, the blind review includes disagreements and up to ten sampled agreements per checkpoint and benchmark. Have both reviewers label independently before opening `review_key.jsonl`. The audit distinguishes exact overlap with the DeepForge pool from overlap with documented training IDs, and flags suspicious visible evidence. Keep review files private. The paper
 table always uses the prespecified headline judge.
 
 ## Runs and provenance

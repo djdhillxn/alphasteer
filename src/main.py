@@ -80,6 +80,8 @@ def main():
                 evaluation["output"] = str(output)
             if args.model is not None and args.model not in evaluation["models"]:
                 raise ValueError(f"--model must be one of: {', '.join(evaluation['models'])}")
+            if args.dry_run and args.action in ("eval-report", "eval-audit"):
+                raise ValueError(f"{args.action} does not support --dry-run; use evaluate --dry-run to inspect progress")
             if args.action == "eval-audit":
                 from audit import audit_runs
                 return show(audit_runs(evaluation))
@@ -185,6 +187,8 @@ def main():
         elif args.action == "grade":
             from grading import grade_run, grading_plan
 
+            if args.resume and run is None:
+                run = (output / load_json(output / "run.json")["source_run"]).resolve()
             if run is None or (output is None and not args.dry_run):
                 raise ValueError("Supply grade --run BASELINE --output GRADES")
             if args.dry_run:

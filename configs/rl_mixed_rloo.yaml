@@ -149,5 +149,6 @@ ray_kwargs:
       # Runs in every verl process: verl's "sync" trainer becomes rl_trainer.AlphaSteerTrainer, and
       # the actor's loss gains the imitation term (rl_trainer.alphasteer_ppo_loss).
       env_vars:
+        VLLM_USE_FLASHINFER_SAMPLER: "0"
         VLLM_USE_V2_MODEL_RUNNER: "0"
       worker_process_setup_hook: rl_trainer.setup_worker

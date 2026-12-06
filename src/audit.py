@@ -1,15 +1,14 @@
 """Rescore frozen answers and inspect the evidence shown to the agent. No new search requests."""
 
-import json
 import random
 import re
 import string
 from collections import Counter
 
-from agent import retry_files, attempt_key
-from data import dataset_settings, json_sha256, load_dataset, read_jsonl, load_json, save_bytes, save_json
-from evaluation import ROOT, eval_report, run_paths
-from grading import Judge
+from agent import frozen_episode
+from data import dataset_settings, json_sha256, load_dataset, file_sha256, load_json, write_jsonl, save_json
+from evaluation import ROOT, attempt_rows, eval_report, report_root, run_paths
+from grading import SCORER, Judge
 from tools import blocked_source
 
 
@@ -32,7 +31,7 @@ reasoning: Explain whether the facts needed for the [correct_answer] are present
 correct: Answer 'yes' if they are present, 'no' otherwise.
 
 confidence: The confidence score stated in the [response]. Put 100 if there is none."""
-SCORERS = {"browsecomp": "headline (BrowseComp grader)", "frames": "FRAMES containment criterion in the grader's format",
+SCORERS = {"browsecomp": "blind human review pending", "frames": "FRAMES containment criterion in the grader's format",
            "gaia": "GAIA normalization with final-line extraction v1"}
 
 
@@ -91,14 +90,46 @@ def leakage(episode, rules):
     return signals
 
 
-def audit_runs(evaluation):
-    eval_report(evaluation)
-    root = ROOT / evaluation["output"]
-    report = load_json(root / "report.json")
+def audit_identity(evaluation, cell, config, pool_digest):
+    return json_sha256(["audit-v2", FRAMES_TEMPLATE, SCORER, SCORERS, evaluation["audit"],
+                        config["judge"], config["seed"], config["tools"]["blocked"], pool_digest,
+                        cell["data_sha256"], cell["verdicts_sha256"], cell["observed_scorers"], cell["protocol"],
+                        cell["weights"], cell["parent"],
+                        cell["episodes_sha256"]])
+
+
+def current_audits(evaluation, cells):
+    """Reattach a saved audit only while its exact frozen inputs and rules still match."""
+    root = report_root(evaluation)
+    deep = dataset_settings("deepforge")
+    directory = ROOT / deep["directory"]
+    try:
+        entry = load_json(directory / "manifest.json")["splits"]["train"]
+        pool_digest = file_sha256(directory / entry["records_file"])
+    except (OSError, ValueError, KeyError):
+        return []
+    result = []
+    for audit in load_json(root / "audit.json"):
+        row, name = audit["row"], audit["set"]
+        cell = cells.get((row, name), {})
+        if not cell.get("complete"):
+            continue
+        baseline, _ = run_paths(evaluation, row, name)
+        identity = audit_identity(evaluation, cell, load_json(baseline / "config.json"), pool_digest)
+        if identity == audit.get("audit_sha256"):
+            result.append(audit)
+    return result
+
+
+def audit_snapshot(evaluation, report):
+    root = report_root(evaluation)
     settings = evaluation["audit"]
     deep = dataset_settings("deepforge")
-    pool, _ = load_dataset(deep, ROOT / deep["directory"], "train")
-    training = {normalize_question(t["question"]) for t in pool}
+    pool, manifest = load_dataset(deep, ROOT / deep["directory"], "train")
+    pool_digest = manifest["splits"]["train"]["records_sha256"]
+    training = {}
+    for task in pool:
+        training.setdefault(normalize_question(task["question"]), set()).add(task["id"])
     del pool
     summaries, review, key = [], [], []
     for cell in report["results"]:
@@ -109,8 +140,18 @@ def audit_runs(evaluation):
         config = load_json(baseline / "config.json")
         dataset = config["data"]["name"]
         scorer = SCORERS[dataset]
-        records = retry_files(baseline / "episodes", "-r")
-        verdicts = read_jsonl(grades / "index.jsonl")
+        verdicts = attempt_rows(baseline, grades)
+        if any(r["correct"] is None for r in verdicts):
+            raise ValueError(f"Grades changed while auditing {row}/{name}")
+        snapshot = [(r["question_id"], r["attempt"], r["retry"], r["correct"]) for r in verdicts]
+        if json_sha256(snapshot) != cell["verdicts_sha256"]:
+            raise ValueError(f"Verdicts changed while auditing {row}/{name}; rerun eval-audit")
+        consumed = (cell["parent"] or {}).get("training_question_ids")
+        consumed = set(consumed) if consumed is not None else None
+        consumed_overlaps = set()
+        evidence = [(r["question_id"], r["attempt"], r["episode_sha256"]) for r in verdicts]
+        if json_sha256(sorted(evidence)) != cell["episodes_sha256"]:
+            raise ValueError(f"Episodes changed while auditing {row}/{name}")
         # Identical slots across checkpoints, chosen independently of their outcomes.
         ordered = sorted(verdicts, key=lambda r: json_sha256([settings["seed"], r["question_id"], r["attempt"]]))
         sample = ordered if dataset == "gaia" else ordered[:settings["sample"]]
@@ -119,10 +160,15 @@ def audit_runs(evaluation):
         try:
             for r in ordered:
                 q, a = r["question_id"], r["attempt"]
-                episode = load_json(records[attempt_key(q, a)])
+                episode, digest = frozen_episode(r["episode_file"], r)
+                if r["episode_sha256"] != digest:
+                    raise ValueError(f"Episode changed after grading {q} attempt {a}")
                 question, answer, gold = episode["task"]["question"], episode["final_answer"], episode["task"]["answer"]
-                if normalize_question(question) in training:
+                training_ids = training.get(normalize_question(question))
+                if training_ids:
                     overlaps.add(q)
+                    if consumed is not None and not consumed.isdisjoint(training_ids):
+                        consumed_overlaps.add(q)
                 hits = leakage(episode, config["tools"]["blocked"])
                 if hits:
                     flags.append([q, a, dict(hits)])
@@ -132,11 +178,11 @@ def audit_runs(evaluation):
                 if dataset == "gaia":
                     audit = gaia_match(answer, gold)
                 elif dataset == "browsecomp":
-                    audit = r["correct"]
+                    audit = None
                 elif episode["status"] != "answered":
                     audit = False
                 else:
-                    digest = json_sha256([FRAMES_TEMPLATE, config["judge"], config["seed"], q, a, question, gold, answer])
+                    digest = json_sha256([SCORER, FRAMES_TEMPLATE, config["judge"], config["seed"], q, a, question, gold, answer])
                     cached = root / "audit-cache" / (digest + ".json")
                     if not cached.exists():
                         judge = judge or Judge(config)
@@ -153,21 +199,31 @@ def audit_runs(evaluation):
         finally:
             if judge:
                 judge.close()
-        disagreements = [pair for pair in labels if pair[1]["headline"] != pair[1]["audit"]]
-        agreements = [pair for pair in labels if pair[1]["headline"] == pair[1]["audit"]]
+        independent = [pair for pair in labels if pair[1]["audit"] is not None]
+        disagreements = [pair for pair in independent if pair[1]["headline"] != pair[1]["audit"]]
+        agreements = [pair for pair in independent if pair[1]["headline"] == pair[1]["audit"]]
         rng = random.Random(settings["seed"])
-        for public, private in disagreements + rng.sample(agreements, min(len(agreements), settings["agreement_sample"])):
+        review_sample = labels if dataset == "browsecomp" else disagreements + rng.sample(
+            agreements, min(len(agreements), settings["agreement_sample"]))
+        for public, private in review_sample:
             review.append(public)
             key.append(private)
         summaries.append({"row": row, "set": name, "weights": cell["weights"], "verdicts_sha256": cell["verdicts_sha256"],
-                          "audited": len(labels), "audit_accuracy": sum(p[1]["audit"] for p in labels)/len(labels),
-                          "disagreements": len(disagreements), "disagreement_rate": len(disagreements)/len(labels),
-                          "deepforge_exact_overlap_ids": sorted(overlaps), "visible_evidence_signals": dict(signals),
+                          "blind_review_items": len(review_sample), "sample_size": len(labels), "audited": len(independent),
+                          "audit_sha256": audit_identity(evaluation, cell, config, pool_digest),
+                          "audit_accuracy": sum(p[1]["audit"] for p in independent)/len(independent) if independent else None,
+                          "disagreements": len(disagreements) if independent else None,
+                          "disagreement_rate": len(disagreements)/len(independent) if independent else None,
+                          "consumed_training_overlap_ids": sorted(consumed_overlaps) if consumed is not None else None,
+                          "deepforge_pool_overlap_ids": sorted(overlaps), "visible_evidence_signals": dict(signals),
                           "flagged_attempts": flags, "scanned_attempts": len(ordered),
                           "scorer": scorer,
                           "sample_verdicts": [private for _, private in labels]})
     for filename, rows in (("blind_review.jsonl", review), ("review_key.jsonl", key)):
-        save_bytes(root / filename, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in sorted(rows, key=lambda r: r["id"])).encode())
+        write_jsonl(root / filename, sorted(rows, key=lambda r: r["id"]))
     save_json(root / "audit.json", summaries)
-    eval_report(evaluation)
-    return {"audit": str(root / "audit.json"), "cells": len(summaries), "blind_review_items": len(review)}
+    return summaries
+
+
+def audit_runs(evaluation):
+    return eval_report(evaluation, run_audit=audit_snapshot)

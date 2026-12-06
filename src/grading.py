@@ -6,8 +6,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from agent import UNFINISHED, Endpoint, attempt_key, episode_seed, latest_episode, retry_files, model_api_key, utc_now, validate_config
-from data import json_sha256, load_json, save_bytes, save_json, save_provenance
+from agent import UNFINISHED, Endpoint, attempt_key, episode_seed, frozen_episode, indexed_attempts, retry_files, model_api_key, utc_now, validate_config
+from data import json_sha256, load_json, write_jsonl, save_json, save_provenance
 from tools import InfrastructureError, request_with_retries
 
 
@@ -50,7 +50,7 @@ JUDGE_SCHEMA = {
 }
 JUDGE_RESPONSE_FORMAT = {"type": "json_schema", "json_schema": {"name": "grader_verdict", "strict": True, "schema": JUDGE_SCHEMA}}
 # The scoring rule, recorded by grading runs and compared by evaluation reports.
-SCORER = json_sha256([GRADER_TEMPLATE, JUDGE_SCHEMA, "final-content-v1", sorted(MODEL_FAILURES)])
+SCORER = json_sha256([GRADER_TEMPLATE, JUDGE_SCHEMA, "final-content-parser-v2", sorted(MODEL_FAILURES)])
 
 
 def reference_answer(task):
@@ -81,9 +81,12 @@ def parse_verdict(choice):
     fields = json.loads(message.get("content") or "")
     if (not isinstance(fields, dict) or set(fields) != set(JUDGE_SCHEMA["required"])
             or fields["correct"] not in ("yes", "no") or not isinstance(fields["extracted_final_answer"], str)
-            or not str(fields["reasoning"]).strip()):
+            or not isinstance(fields["reasoning"], str) or not fields["reasoning"].strip()
+            or type(fields["confidence"]) is not int or not 0 <= fields["confidence"] <= 100):
         raise ValueError("Judge output does not have the grader's fields")
     answer = fields["extracted_final_answer"].strip()
+    if answer in ("", "None") and fields["correct"] == "yes":
+        raise ValueError("Positive verdict without an extracted final answer")
     return {"extracted_answer": None if answer in ("", "None") else answer, "reason": fields["reasoning"],
             "correct": fields["correct"] == "yes"}
 
@@ -182,17 +185,13 @@ def grade(config, judge, episode):
 
 def baseline_entries(baseline):
     """The latest retry of every planned attempt in a baseline run."""
-    baseline = Path(baseline)
-    run = load_json(baseline / "run.json")
-    files = retry_files(baseline / "episodes", "-r")
     entries = []
-    for question_id in run["question_ids"]:
-        for attempt in range(run["attempts"]):
-            path, episode = latest_episode(baseline, question_id, attempt, files)
-            entries.append({"question_id": question_id, "attempt": attempt,
-                            "retry": episode["retry"] if episode else None,
-                            "status": episode["status"] if episode else "pending",
-                            "file": path.relative_to(baseline).as_posix() if path else None})
+    for row in indexed_attempts(baseline):
+        entry = {k: row[k] for k in ("question_id", "attempt", "retry", "status")}
+        key = attempt_key(entry["question_id"], entry["attempt"])
+        entry["file"] = f"episodes/{key}-r{entry['retry']}.json.gz" if entry["retry"] is not None else None
+        entry["episode_sha256"] = row.get("episode_sha256")
+        entries.append(entry)
     return entries
 
 
@@ -229,7 +228,8 @@ def grading_summary(directory):
                 correct += record["verdict"]["correct"]
                 format_valid += record["format"]["valid"]
                 row.update(correct=record["verdict"]["correct"], grade_file=path.relative_to(directory).as_posix(),
-                           task_reward=record["task_reward"])
+                           task_reward=record["task_reward"], scorer_sha256=record.get("scorer_sha256"),
+                           episode_sha256=entry["episode_sha256"])
                 if not row["correct"]:
                     failed.append(row)
         statuses[row["status"]] += 1
@@ -239,7 +239,7 @@ def grading_summary(directory):
                "accuracy": correct / eligible if eligible and graded == eligible else None,
                "caught_up": graded == eligible, "grading_complete": graded == len(rows), "failed_trajectory_count": len(failed), "updated_at_utc": utc_now()}
     for name, records in (("index.jsonl", rows), ("failed_trajectories.jsonl", failed)):
-        save_bytes(directory / name, "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode())
+        write_jsonl(directory / name, records)
     save_json(directory / "summary.json", summary)
     return summary
 
@@ -264,6 +264,9 @@ def grade_run(config, source, directory, resume):
             save_json(directory / "config.json", config)
             save_json(directory / "run.json", {"stage": "grading", "created_at_utc": utc_now(),
                                                "source_run": os.path.relpath(source, directory)})
+        saved_source = (directory / load_json(directory / "run.json")["source_run"]).resolve()
+        if source != saved_source:
+            raise ValueError(f"Grades belong to {saved_source}, got {source}")
         files = retry_files(directory / "records", "-g")
         jobs = [entry for entry in baseline_entries(source)
                 if entry["status"] not in UNFINISHED and (latest_grade(directory, entry, files)[1] or {}).get("status") != "graded"]
@@ -272,10 +275,13 @@ def grade_run(config, source, directory, resume):
                                                "scorer_sha256": SCORER})
 
         def grade_entry(entry):
-            result = grade(config, judge, load_json(source / entry["file"]))
+            episode, digest = frozen_episode(source / entry["file"], entry)
+            if digest != entry["episode_sha256"]:
+                raise ValueError(f"Episode changed while grading {entry['file']}")
+            result = grade(config, judge, episode)
             previous = files.get(attempt_key(entry["question_id"], entry["attempt"]))
             number = 1 + int(previous.name[:-8].rsplit("-g", 1)[1]) if previous else 0
-            result.update(episode=entry, created_at_utc=utc_now())
+            result.update(episode=entry, scorer_sha256=SCORER, created_at_utc=utc_now())
             save_json(directory / "records" / f"{attempt_key(entry['question_id'], entry['attempt'])}-g{number}.json.gz", result)
             return entry, result["status"]
 

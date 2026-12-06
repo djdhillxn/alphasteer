@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import unicodedata
 from collections import Counter
+from contextlib import contextmanager
 from functools import lru_cache
 from datetime import datetime, timezone
 from importlib.metadata import distributions
@@ -21,18 +22,24 @@ from pathlib import Path
 from urllib.request import urlopen
 
 
-def save_bytes(path, content):
+@contextmanager
+def atomic_writer(path):
     """Replace a completed file atomically, so interrupted writes leave no partial record."""
     path = Path(path)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
             temporary = Path(handle.name)
-            handle.write(content)
+            yield handle
         temporary.replace(path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def save_bytes(path, content):
+    with atomic_writer(path) as handle:
+        handle.write(content)
 
 
 def save_json(path, content):
@@ -61,10 +68,11 @@ def read_jsonl(path):
         return [json.loads(line) for line in handle if line.strip()]
 
 
-def write_question_records(path, records):
-    """Write normalized records atomically while retaining full original fields."""
-    payload = "".join(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n" for row in records)
-    save_bytes(path, payload.encode("utf-8"))
+def write_jsonl(path, records):
+    """Stream rows to a temporary file and publish the complete JSONL atomically."""
+    with atomic_writer(path) as handle:
+        for row in records:
+            handle.write((json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"))
 
 
 def json_sha256(content):
@@ -185,7 +193,7 @@ def download_frames(settings, directory):
     if len(records) != settings["expected_rows"]:
         raise ValueError(f"Expected {settings['expected_rows']} questions, received {len(records)}")
     prepared = directory / "questions.jsonl"
-    write_question_records(prepared, records)
+    write_jsonl(prepared, records)
     manifest = {"format_version": 2, "name": "frames", "repo_id": settings["repo_id"], "revision": settings["revision"],
                 "split": "test", "source_files": {name: file_sha256(directory / name) for name in files},
                 "records_file": prepared.name, "records_sha256": file_sha256(prepared), "record_count": len(records),
@@ -256,7 +264,7 @@ def download_browsecomp(settings, directory):
         save_bytes(source, payload)
     records = read_browsecomp(source, settings)
     prepared = directory / "questions.jsonl"
-    write_question_records(prepared, records)
+    write_jsonl(prepared, records)
     manifest = {"format_version": 2, "name": "browsecomp", "split": "test",
                 "source_url": settings["url"], "source_revision": settings["source_sha256"],
                 "decoder_reference": settings["decoder_reference"],
@@ -308,18 +316,18 @@ def read_gaia_metadata(path, settings, split, raw_directory):
 
 
 def download_gaia(settings, directory):
-    """Download the gated official release with explicit environment authentication.
+    """Download the gated official release with the active Hub credential.
 
     Keep both official splits and every attachment referenced by the release.
-    Authentication stays in HF_TOKEN, never in settings, normalized rows, or
+    Credentials are supplied by the environment or Hub login, never written to
     manifests. The dataset's own gate must be accepted on Hugging Face first.
     """
-    from huggingface_hub import HfApi, snapshot_download
+    from huggingface_hub import HfApi, get_token, snapshot_download
     from huggingface_hub.errors import HfHubHTTPError
 
-    token = os.environ.get("HF_TOKEN")
+    token = get_token()
     if not token:
-        raise ValueError("GAIA requires HF_TOKEN after accepting access at https://huggingface.co/datasets/gaia-benchmark/GAIA")
+        raise ValueError("Set HF_TOKEN or run hf auth login after accepting access at https://huggingface.co/datasets/gaia-benchmark/GAIA")
     if not re.fullmatch(r"[0-9a-f]{40}", settings["revision"]):
         raise ValueError("GAIA revision must be a full immutable Hugging Face commit")
     directory = Path(directory)
@@ -337,12 +345,13 @@ def download_gaia(settings, directory):
                           allow_patterns=files, local_dir=raw, token=token)
     except HfHubHTTPError as error:
         status = getattr(getattr(error, "response", None), "status_code", None)
-        raise ValueError(f"Official GAIA download failed (HTTP {status}); check HF_TOKEN and accept the dataset gate. No mirror is used.") from None
+        advice = "Check your read token and GAIA access." if status in (401, 403) else "Retry the download or check the pinned release."
+        raise ValueError(f"Official GAIA download failed (HTTP {status}). {advice}") from None
     splits, records = {}, {}
     for split in settings["split_counts"]:
         records[split] = read_gaia_metadata(raw / settings["release"] / split / "metadata.parquet", settings, split, raw)
         prepared = directory / f"questions-{split}.jsonl"
-        write_question_records(prepared, records[split])
+        write_jsonl(prepared, records[split])
         splits[split] = {"records_file": prepared.name, "records_sha256": file_sha256(prepared),
                          "record_count": len(records[split]), "answers_available": split == "validation",
                          "attachment_free_count": sum(row["attachment_free"] for row in records[split])}
@@ -373,7 +382,13 @@ def gaia_subset(records, path, subset):
     `text103` is the text-only validation list released with WebThinker, which most search-agent
     papers report as "GAIA". Every listed task must be in the split and have no attachment.
     """
-    listed = {row["task_id"] for row in json.loads(Path(path).read_text(encoding="utf-8"))}
+    raw = Path(path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != subset["sha256"]:
+        raise ValueError("GAIA subset checksum differs from its release")
+    rows = json.loads(raw)
+    listed = {row["task_id"] for row in rows}
+    if len(rows) != len(listed):
+        raise ValueError("Duplicate GAIA subset ID")
     chosen = [record for record in records if record["source_id"] in listed]
     if len(listed) != subset["count"] or len(chosen) != subset["count"] or any(record["attachment"] for record in chosen):
         raise ValueError(f"{Path(path).name} must list {subset['count']} attachment-free GAIA {subset['split']} tasks")
@@ -581,8 +596,8 @@ def download_deepforge(settings, directory):
     train_records, all_records, stats = read_deepforge(source, settings)
     prepared_train = directory / "questions.jsonl"
     prepared_all = directory / "questions-all.jsonl"
-    write_question_records(prepared_train, train_records)
-    write_question_records(prepared_all, all_records)
+    write_jsonl(prepared_train, train_records)
+    write_jsonl(prepared_all, all_records)
     splits = {
         "train": {
             "records_file": prepared_train.name,
@@ -671,7 +686,14 @@ def load_dataset(settings, directory, split=None, subset=None):
     entry = manifest["splits"].get(split) if "splits" in manifest else (manifest if split == manifest["split"] else None)
     if entry is None:
         raise ValueError(f"{name} has no prepared {split} split")
-    records = read_jsonl(directory / entry["records_file"])
+    digest, records = hashlib.sha256(), []
+    with (directory / entry["records_file"]).open("rb") as handle:
+        for line in handle:
+            digest.update(line)
+            if line.strip():
+                records.append(json.loads(line))
+    if len(records) != entry["record_count"] or digest.hexdigest() != entry["records_sha256"]:
+        raise ValueError(f"Prepared {name} {split} differs from its manifest; download it again")
     if spec and "ids" in spec:
         by_id = {r["id"]: r for r in records}
         records = [by_id[q] for q in spec["ids"]]

@@ -163,7 +163,7 @@ does not implement a tool-level benchmark-answer filter.
   `problem_topic`). Its 1.20 MB CSV checksum is
   `7b24471cd5b3eb2a46830a14802b5c029ea62f488ff75a0f88af7923d1454abf`.
 - GAIA preparation retains both full splits, raw Parquet, the dataset card and
-  attachments. It needs `HF_TOKEN` after accepting the official access gate.
+  attachments. Accept the official access gate and supply a read token through `HF_TOKEN` or `hf auth login` (see [Data](README.md#data)).
   Test-answer placeholders become `answer: null` with
   `answer_available: false`; original values remain in `source_record`.
   Attachments are downloaded as inert files, never executed or extracted.

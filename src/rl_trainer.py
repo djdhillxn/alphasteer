@@ -487,6 +487,7 @@ class AlphaSteerTrainer(PPOTrainerSync):
                     "parent_checkpoint": None, "parent_sha256": None, "resumed_step": self.global_steps}
                 save_json(lineage, inherited)
         save_provenance(directory, "rl", {"configured_parent": initialization, "resumed_step": self.global_steps,
+                                          "flashinfer_sampler": os.getenv("VLLM_USE_FLASHINFER_SAMPLER"),
                                           "continuations": self.settings.continuations,
                                           "steering_enabled": self.settings.enable_steering})
         # Steered groups send teacher requests to the judge's server through verl's reward router.
@@ -530,6 +531,20 @@ class AlphaSteerTrainer(PPOTrainerSync):
                 forced = logprob_tables(result["prompt_logprobs"][-1:])[0][chosen]
                 if not result["token_ids"] or not abs(forced - other[-1][chosen]) <= 0.05:
                     raise ValueError("Live teacher support differs from independent teacher forcing")
+                if self.settings.verify_scoring:
+                    # Exercise multiple prefill chunks at the configured trajectory cap before web work.
+                    length = self.config.data.max_prompt_length + self.config.data.max_response_length
+                    long_body = {**body, "prompt": random.Random(769).choices(range(256, 8192), k=length)}
+                    entries = complete(student, policy, long_body)["prompt_logprobs"]
+                    if len(entries) != length:
+                        raise ValueError("Incomplete long student prefill")
+                    support = [student_support(row) for row in logprob_tables(entries[1:])]
+                    del entries
+                    entries = complete(teacher, judge, {**long_body, "vllm_xargs": support_args(support)})["prompt_logprobs"]
+                    if len(entries) != length or not set(support[-1]).issubset(logprob_tables(entries[-1:])[0]):
+                        raise ValueError("Incomplete long teacher prefill")
+                    del entries, support
+                    print(f"Long Top-20 prefill passed on both servers ({length} prompt tokens)", flush=True)
             from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict
             response = client.post(f"http://{teacher}/v1/chat/completions", json={
                 "model": judge, "messages": judge_messages("What is 1 + 1?", "2", "2"), "temperature": 0.,
@@ -713,5 +728,6 @@ def step_metrics(rows, credit, coef, teacher_tokens):
 def setup_worker():
     """Install the custom sync trainer and actor loss in Ray workers before engine creation.
     Keeping the sync registry key preserves verl's checkpoint, replay and refill behavior."""
+    logger.info("Ray worker sampler environment VLLM_USE_FLASHINFER_SAMPLER=%s", os.getenv("VLLM_USE_FLASHINFER_SAMPLER"))
     trainer_base.TRAINER_REGISTRY["sync"] = AlphaSteerTrainer
     engine_workers.ppo_loss = alphasteer_ppo_loss

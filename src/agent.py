@@ -22,9 +22,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
+from corpus import corpus_settings
 from data import json_sha256, weights_identity, load_dataset, load_json, read_jsonl, write_jsonl, save_json, save_provenance
 from selection import TOP_K, student_support, support_args
-from tools import InfrastructureError, REQUIRED_ENV, READER_PROMPT, TOOL_SCHEMAS, WebTools, parse_call, request_with_retries
+from tools import InfrastructureError, REQUIRED_ENV, READER_PROMPT, TOOL_SCHEMAS, WebTools, local_corpus_url, parse_call, request_with_retries
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,9 +75,11 @@ def validate_config(config):
     counts(inference, "inference", ("max_tokens_per_turn", "max_generated_tokens", "max_tool_calls", "max_assistant_turns"))
     require(0 < inference.get("context_budget", inference["max_model_len"]) <= inference["max_model_len"],
             "inference.context_budget must be in (0, max_model_len]")
-    counts(tools, "tools", ("search_results", "reader_max_tokens", "reader_chunk_tokens", "reader_max_chunks",
+    corpus_settings(tools["corpus"])
+    require(local_corpus_url(tools["corpus_url"]), "tools.corpus_url must be a local http://127.0.0.1:PORT URL")
+    counts(tools, "tools", ("search_results", "browse_excerpts", "browse_window_words", "browse_max_page_words",
                             "search_timeout_seconds", "browse_timeout_seconds"))
-    require(0 <= tools["reader_overlap_tokens"] < tools["reader_chunk_tokens"], "Reader overlap must be smaller than its chunk")
+    require(0 <= tools["browse_overlap_words"] < tools["browse_window_words"], "browse_overlap_words must be smaller than browse_window_words")
     if "baseline" in config:
         counts(config["baseline"], "baseline", ("limit", "attempts", "workers"))
         require(type(config["baseline"]["offset"]) is int and config["baseline"]["offset"] >= 0, "baseline.offset must be ≥ 0")
@@ -575,11 +578,12 @@ def plan(config):
     records, _ = selected_records(config)
     result = {"student": checkpoint_path(config["models"]) or config["models"]["student"],
               "dataset": config["data"]["name"], "subset": config["data"].get("subset"),
+              "corpus": config["tools"]["corpus"], "corpus_url": config["tools"]["corpus_url"],
               "questions": len(records), "first_question": records[0]["id"] if records else None,
               "attempts_per_question": config["baseline"]["attempts"], "workers": config["baseline"]["workers"],
               "endpoint": config["inference"]["base_url"],
               "required_environment": {name: bool(os.environ.get(name)) for name in REQUIRED_ENV}}
-    for key in ("depth", "level", "topic"):
+    for key in ("depth", "tier", "level", "topic", "category"):
         if records and key in records[0]:
             result[key + "_counts"] = dict(sorted(Counter(str(record[key]) for record in records).items()))
     return result

@@ -37,7 +37,7 @@ from pathlib import Path
 
 import torch
 
-from data import file_sha256, json_sha256, load_config, load_json, read_jsonl, write_jsonl, save_json, save_provenance
+from data import dataset_settings, file_sha256, json_sha256, load_config, load_json, read_jsonl, write_jsonl, save_json, save_provenance
 from grading import TOOL_FORMAT_ERRORS
 from selection import token_roles, well_formed
 from steering import baseline_directory
@@ -202,8 +202,8 @@ def prepare_sft_data(config):
             teacher = load_json(path / "config.json")["teacher"]
             fresh = {}
             for record in source_records(run, kind, grades, max_tokens, excluded, skipped, snapshot[run]["rows"]):
-                if record["task"]["dataset"] != "deepforge":
-                    raise ValueError("SFT uses DeepForge training data only")
+                if not dataset_settings(record["task"]["dataset"]).get("official_training_split"):
+                    raise ValueError(f"SFT refuses non-training dataset {record['task']['dataset']!r}")
                 identity = [record["prompt_token_ids"], record["response_token_ids"]]
                 if kind != "completed_teacher_turns":
                     identity.append([record["source"]["branch_sha256"], record["source"]["turn"]])

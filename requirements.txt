@@ -5,6 +5,7 @@ filelock==4.2.0
 tokenizers==0.22.2
 tiktoken==0.14.0
 pyarrow==24.0.0
+tantivy==0.27.0
 
 # Training framework. On a laptop this installs CPU PyTorch, which is enough to check our
 # verl extensions (agent loop, reward, data, configs); requirements-gpu.txt pins the CUDA

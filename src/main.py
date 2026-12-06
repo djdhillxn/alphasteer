@@ -1,4 +1,4 @@
-"""Command line for collection (baseline → grade → steer), SFT and RL data, evaluation, figure data and the explorer.
+"""Command line for offline corpora, collection (baseline → grade → steer), SFT/RL data, evaluation, figures and explorer.
 
 RL training itself runs through verl's trainer; see configs/rl_mixed_rloo.yaml.
 """
@@ -11,20 +11,23 @@ from data import dataset_settings, download_dataset, load_config, load_dataset, 
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ACTIONS = ("download", "inspect", "serve", "serve-teacher", "check-tools", "check-steering", "check-rl", "baseline", "grade", "steer",
+ACTIONS = ("download", "download-corpus", "inspect", "serve", "serve-teacher", "serve-corpus",
+           "check-tools", "check-steering", "check-rl", "baseline", "grade", "steer",
            "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report", "eval-audit", "figures")
+DATASETS = ("openresearcher", "browsecomp_plus", "dr_tulu2_finance", "frames", "browsecomp", "gaia", "deepforge")
+CORPORA = ("openresearcher", "browsecomp_plus", "wikipedia_en", "dr_tulu2_finance")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=ACTIONS)
-    parser.add_argument("--config", type=Path, help="JSON settings (default configs/deepforge.json; configs/eval.json for "
+    parser.add_argument("--config", type=Path, help="JSON settings (default configs/openresearcher.json; configs/eval.json for "
                                                     "evaluate, eval-report and serve --model; configs/figures.json for "
                                                     "figures); --resume reuses the run's saved config")
     parser.add_argument("--show-config", action="store_true", help="Print the resolved settings and stop")
     parser.add_argument("--experiment", help="Override the experiment name")
     parser.add_argument("--seed", type=int, help="Override the experiment seed")
-    parser.add_argument("--set", help="One evaluation set, including frames-dev for development")
+    parser.add_argument("--set", help="One evaluation set, including frames-dev or browsecomp-plus-dev for development")
     parser.add_argument("--model", help="Row of configs/eval.json: the model `evaluate` runs and `serve` starts")
     parser.add_argument("--run", type=Path, help="Input run: baseline (for grade), grading (for steer), or any run (summary)")
     parser.add_argument("--output", type=Path, help="New output directory for baseline, grade, steer, or check-tools; "
@@ -33,11 +36,14 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Show the plan or server command without running it")
     for name in ("limit", "offset", "attempts", "workers"):
         parser.add_argument("--" + name, type=int, help=f"Override baseline.{name}")
-    parser.add_argument("--dataset", choices=("frames", "browsecomp", "gaia", "deepforge"), help="Dataset for download/inspect")
+    parser.add_argument("--dataset", choices=DATASETS, help="Dataset for download/inspect")
+    parser.add_argument("--corpus", choices=CORPORA, help="Offline search corpus for download-corpus")
+    parser.add_argument("--max-docs", type=int, help="Optional document cap for smoke corpus builds")
+    parser.add_argument("--corpus-url", default="http://127.0.0.1:8008", help="Local URL for `serve-corpus`")
     parser.add_argument("--split", choices=("train", "test", "validation", "all"), help="Split to inspect")
     parser.add_argument("--index", type=int, default=0, help="First question to inspect")
     parser.add_argument("--count", type=int, default=1, help="Number of questions to inspect")
-    parser.add_argument("--question-id", help="Question for `trajectory`, e.g. deepforge:26663")
+    parser.add_argument("--question-id", help="Question for `trajectory`, e.g. openresearcher:8")
     parser.add_argument("--attempt", type=int, default=0, help="Attempt for `trajectory`")
     parser.add_argument("--chatml", action="store_true", help="`trajectory`: print one turn's exact prompt + generation")
     parser.add_argument("--turn", type=int, default=-1, help="`trajectory --chatml`: assistant turn (default: last)")
@@ -53,6 +59,21 @@ def main():
             from explorer import serve_explorer
 
             return serve_explorer(args.runs_dir, args.port)
+        if args.action == "download-corpus":
+            from corpus import corpus_settings, download_corpus
+
+            if not args.corpus:
+                raise ValueError(f"Supply --corpus ({', '.join(CORPORA)})")
+            if args.dry_run:
+                return show(corpus_settings(args.corpus))
+            manifest = download_corpus(args.corpus, max_docs=args.max_docs)
+            print(f"Prepared corpus {args.corpus} ({manifest['document_count']} documents, sha256={manifest['index_sha256'][:12]}...)")
+            return show(manifest)
+        if args.action == "serve-corpus":
+            from corpus import serve_corpus
+
+            url = load_config(args.config)["tools"]["corpus_url"] if args.config else args.corpus_url
+            return serve_corpus(url, args.dry_run)
         if args.action == "check-rl":
             from rl_check import check_rl
 
@@ -74,7 +95,7 @@ def main():
 
             evaluation = load_config(args.config or ROOT / "configs/eval.json")
             if args.action in ("eval-report", "eval-audit") and args.set and args.set not in evaluation["development"]:
-                raise ValueError("Report or audit the entire paper suite, or use --set frames-dev")
+                raise ValueError(f"Report or audit the entire paper suite, or use --set ({', '.join(evaluation['development'])})")
             select_sets(evaluation, args.set)
             if output is not None:
                 evaluation["output"] = str(output)
@@ -127,7 +148,7 @@ def main():
 
         if args.resume and output is None:
             raise ValueError("--resume needs --output RUN_DIRECTORY")
-        config_path = output / "config.json" if args.resume else args.config or ROOT / "configs/deepforge.json"
+        config_path = output / "config.json" if args.resume else args.config or ROOT / "configs/openresearcher.json"
         config = load_config(config_path, args.experiment, args.seed)
         for name in ("limit", "offset", "attempts", "workers"):
             if getattr(args, name) is not None:

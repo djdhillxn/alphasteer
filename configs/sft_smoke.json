@@ -1,19 +1,19 @@
 {
   "seed": 42,
-  "base_config": "configs/deepforge.json",
+  "base_config": "configs/openresearcher.json",
   "sources": [
-    "runs/deepforge-8b-steering"
+    "runs/openresearcher-8b-steering"
   ],
   "heldout": {
-    "run": "runs/deepforge-8b-steering",
+    "run": "runs/openresearcher-8b-steering",
     "size": 1
   },
   "arms": {
     "sft-smoke": "completed_teacher_turns",
     "sft-dense-smoke": "rescued_branches"
   },
-  "buffer": "runs/deepforge-8b-{arm}",
-  "checkpoint": "checkpoints/deepforge-8b-{arm}",
+  "buffer": "runs/openresearcher-8b-{arm}",
+  "checkpoint": "checkpoints/openresearcher-8b-{arm}",
   "batch_size": 4,
   "epochs": 4,
   "learning_rate": 1e-05,

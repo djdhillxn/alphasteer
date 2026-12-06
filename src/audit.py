@@ -31,8 +31,13 @@ reasoning: Explain whether the facts needed for the [correct_answer] are present
 correct: Answer 'yes' if they are present, 'no' otherwise.
 
 confidence: The confidence score stated in the [response]. Put 100 if there is none."""
-SCORERS = {"browsecomp": "blind human review pending", "frames": "FRAMES containment criterion in the grader's format",
-           "gaia": "GAIA normalization with final-line extraction v1"}
+SCORERS = {
+    "browsecomp": "blind human review pending",
+    "browsecomp_plus": "blind human review pending",
+    "frames": "FRAMES containment criterion in the grader's format",
+    "dr_tulu2_finance": "Finance numeric/unit normalization with final-line extraction v1",
+    "gaia": "GAIA normalization with final-line extraction v1",
+}
 
 
 def gaia_match(answer, reference):
@@ -63,6 +68,31 @@ def gaia_match(answer, reference):
         values, gold = re.split(r"[,;]", value), re.split(r"[,;]", reference)
         return len(values) == len(gold) and all(matches(v, g, False) for v, g in zip(values, gold))
     return matches(value, reference, True)
+
+
+def finance_match(answer, reference):
+    """Deterministic second scorer for `dr_tulu2_finance` (numeric + unit class within rounding tolerance)."""
+    def parse_quantity(text):
+        low = (text or "").strip().casefold()
+        unit = ("pp" if "percentage point" in low or re.search(r"\bpp\b", low)
+                else "bps" if "basis point" in low or re.search(r"\bbps\b", low)
+                else "%" if "%" in low or "percent" in low
+                else "x" if re.search(r"\d\s*x\b", low)
+                else "scalar")
+        cleaned = re.sub(r"[$%,]", "", low)
+        match = re.search(r"[-+]?\d+(?:\.\d+)?", cleaned)
+        return (float(match.group(0)), unit) if match else (None, unit)
+
+    lines = [s.strip() for s in (answer or "").splitlines() if s.strip()]
+    if not lines:
+        return False
+    marked = [m.group(1) for line in lines if (m := re.match(r"^(?:[*]{0,2})(?:final|exact) answer\s*:\s*[*]{0,2}\s*(.+)$", line, re.I))]
+    value = (marked or lines)[-1].strip().strip("*").strip()
+    pred_num, pred_unit = parse_quantity(value)
+    gold_num, gold_unit = parse_quantity(reference)
+    if gold_num is not None and pred_num is not None:
+        return pred_unit == gold_unit and abs(pred_num - gold_num) <= max(0.05, 0.005 * abs(gold_num))
+    return normalize_question(value) == normalize_question(reference)
 
 
 def normalize_question(text):
@@ -98,11 +128,16 @@ def audit_identity(evaluation, cell, config, pool_digest):
                         cell["episodes_sha256"]])
 
 
+def training_pool_settings(evaluation):
+    base = load_json(ROOT / evaluation["base_config"])
+    return dataset_settings(base["data"]["name"])
+
+
 def current_audits(evaluation, cells):
     """Reattach a saved audit only while its exact frozen inputs and rules still match."""
     root = report_root(evaluation)
-    deep = dataset_settings("deepforge")
-    directory = ROOT / deep["directory"]
+    train_spec = training_pool_settings(evaluation)
+    directory = ROOT / train_spec["directory"]
     try:
         entry = load_json(directory / "manifest.json")["splits"]["train"]
         pool_digest = file_sha256(directory / entry["records_file"])
@@ -124,8 +159,8 @@ def current_audits(evaluation, cells):
 def audit_snapshot(evaluation, report):
     root = report_root(evaluation)
     settings = evaluation["audit"]
-    deep = dataset_settings("deepforge")
-    pool, manifest = load_dataset(deep, ROOT / deep["directory"], "train")
+    train_spec = training_pool_settings(evaluation)
+    pool, manifest = load_dataset(train_spec, ROOT / train_spec["directory"], "train")
     pool_digest = manifest["splits"]["train"]["records_sha256"]
     training = {}
     for task in pool:
@@ -154,7 +189,7 @@ def audit_snapshot(evaluation, report):
             raise ValueError(f"Episodes changed while auditing {row}/{name}")
         # Identical slots across checkpoints, chosen independently of their outcomes.
         ordered = sorted(verdicts, key=lambda r: json_sha256([settings["seed"], r["question_id"], r["attempt"]]))
-        sample = ordered if dataset == "gaia" else ordered[:settings["sample"]]
+        sample = ordered if dataset in ("gaia", "dr_tulu2_finance") else ordered[:settings["sample"]]
         selected = {(r["question_id"], r["attempt"]) for r in sample}
         judge, signals, flags, overlaps, labels = None, Counter(), [], set(), []
         try:
@@ -177,7 +212,9 @@ def audit_snapshot(evaluation, report):
                     continue
                 if dataset == "gaia":
                     audit = gaia_match(answer, gold)
-                elif dataset == "browsecomp":
+                elif dataset == "dr_tulu2_finance":
+                    audit = finance_match(answer, gold)
+                elif dataset in ("browsecomp", "browsecomp_plus"):
                     audit = None
                 elif episode["status"] != "answered":
                     audit = False
@@ -203,7 +240,7 @@ def audit_snapshot(evaluation, report):
         disagreements = [pair for pair in independent if pair[1]["headline"] != pair[1]["audit"]]
         agreements = [pair for pair in independent if pair[1]["headline"] == pair[1]["audit"]]
         rng = random.Random(settings["seed"])
-        review_sample = labels if dataset == "browsecomp" else disagreements + rng.sample(
+        review_sample = labels if dataset in ("browsecomp", "browsecomp_plus") else disagreements + rng.sample(
             agreements, min(len(agreements), settings["agreement_sample"]))
         for public, private in review_sample:
             review.append(public)
@@ -215,7 +252,7 @@ def audit_snapshot(evaluation, report):
                           "disagreements": len(disagreements) if independent else None,
                           "disagreement_rate": len(disagreements)/len(independent) if independent else None,
                           "consumed_training_overlap_ids": sorted(consumed_overlaps) if consumed is not None else None,
-                          "deepforge_pool_overlap_ids": sorted(overlaps), "visible_evidence_signals": dict(signals),
+                          "training_pool_overlap_ids": sorted(overlaps), "visible_evidence_signals": dict(signals),
                           "flagged_attempts": flags, "scanned_attempts": len(ordered),
                           "scorer": scorer,
                           "sample_verdicts": [private for _, private in labels]})

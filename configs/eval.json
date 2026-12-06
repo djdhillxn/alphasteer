@@ -1,14 +1,15 @@
 {
-  "base_config": "configs/deepforge.json",
+  "base_config": "configs/openresearcher.json",
   "output": "runs/eval",
   "tool_cache": "runs/eval/tool_cache",
   "workers": 32,
   "bootstrap": {"resamples": 10000, "confidence": 0.95, "seed": 769},
   "sets": {
-    "browsecomp": {"dataset": "browsecomp", "limit": 1266, "attempts": 1},
-    "gaia": {"dataset": "gaia", "subset": "text103", "limit": 103, "attempts": 4},
-    "frames": {"dataset": "frames", "limit": 824, "attempts": 4}
+    "browsecomp-plus": {"dataset": "browsecomp_plus", "corpus": "browsecomp_plus", "limit": 830, "attempts": 1},
+    "finance": {"dataset": "dr_tulu2_finance", "corpus": "dr_tulu2_finance", "limit": 100, "attempts": 4},
+    "frames": {"dataset": "frames", "corpus": "wikipedia_en", "limit": 824, "attempts": 4}
   },
+  "paper_sets": ["browsecomp-plus", "finance", "frames"],
   "models": {
     "qwen3-8b": {
       "label": "Qwen3-8B, untrained"
@@ -16,23 +17,23 @@
     "sft-intervention": {
       "label": "Intervention-only SFT",
       "versus": ["sft-dense", "qwen3-8b"],
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-intervention/final"}}
+      "config": {"models": {"checkpoint": "checkpoints/openresearcher-8b-sft-intervention/final"}}
     },
     "sft-dense": {
       "label": "Dense SFT on rescued trajectories",
       "versus": "qwen3-8b",
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-sft-dense/final"}}
+      "config": {"models": {"checkpoint": "checkpoints/openresearcher-8b-sft-dense/final"}}
     },
     "rl-mixed-rloo": {
       "label": "Intervention-only SFT + mixed-policy RLOO",
       "versus": ["sft-intervention", "qwen3-8b"],
-      "config": {"models": {"checkpoint": "checkpoints/deepforge-8b-mixed-rloo/global_step_30/hf"}},
+      "config": {"models": {"checkpoint": "checkpoints/openresearcher-8b-mixed-rloo/global_step_30/hf"}},
       "parent": "sft-intervention"
     }
   },
   "development": {
-    "frames-dev": {"dataset": "frames", "subset": "dev50", "limit": 50, "attempts": 1},
-    "browsecomp-dev": {"dataset": "browsecomp", "subset": "dev50", "limit": 50, "attempts": 1}
+    "frames-dev": {"dataset": "frames", "corpus": "wikipedia_en", "subset": "dev50", "limit": 50, "attempts": 1},
+    "browsecomp-plus-dev": {"dataset": "browsecomp_plus", "corpus": "browsecomp_plus", "subset": "dev50", "limit": 50, "attempts": 1}
   },
   "dev_output": "runs/eval-dev",
   "paper_rows": ["qwen3-8b", "sft-dense", "sft-intervention", "rl-mixed-rloo"],

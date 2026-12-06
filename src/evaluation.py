@@ -20,7 +20,10 @@ from grading import MODEL_FAILURES, SCORER, Judge, grade_run, grading_summary, b
 
 ROOT = Path(__file__).resolve().parents[1]
 # The task field each benchmark's accuracy is broken down by (a FRAMES question lists several reasoning types).
-BREAKDOWN = {"frames": "reasoning_types", "gaia": "level", "browsecomp": "topic"}
+BREAKDOWN = {"frames": "reasoning_types", "gaia": "level", "browsecomp": "topic",
+             "browsecomp_plus": "topic", "dr_tulu2_finance": "category"}
+PAPER_HEADERS = {"browsecomp-plus": "BrowseComp-Plus", "finance": "DR-Finance", "frames": "FRAMES",
+                 "browsecomp": "BrowseComp-EN", "gaia": "GAIA-103"}
 BEHAVIOUR = ("tool_calls", "search_queries", "browses", "blocked", "turns", "generated_tokens", "context_tokens",
              "cache_hits", "cache_requests", "reader_chunks", "reader_cache_misses", "search_cache_misses")
 
@@ -47,6 +50,8 @@ def set_config(evaluation, row, name, overrides=None):
     config["evaluation"]["set"] = name
     config["data"] = {"name": spec["dataset"], "directory": dataset_settings(spec["dataset"])["directory"],
                       **{key: spec[key] for key in ("split", "subset") if key in spec}}
+    if "corpus" in spec:
+        config["tools"] = {**config["tools"], "corpus": spec["corpus"]}
     config["baseline"] = {"offset": spec.get("offset", 0), "limit": spec["limit"],
                           "attempts": spec["attempts"],
                           "workers": model.get("workers", evaluation["workers"]), **(overrides or {})}
@@ -498,7 +503,7 @@ def eval_report(evaluation, run_audit=None):
                     for entry in arms:
                         entry["notes"].append(f"SFT lineage {field} {status}")
     compare(evaluation, cells, scores, bootstrap)
-    paper_sets = ("browsecomp", "gaia", "frames")
+    paper_sets = tuple(evaluation.get("paper_sets") or ("browsecomp-plus", "finance", "frames"))
     rows = []
     for row in evaluation["paper_rows"]:
         entries = [cells.get((row, n), {}) for n in paper_sets]
@@ -508,7 +513,7 @@ def eval_report(evaluation, run_audit=None):
     if not development:
         stream = io.StringIO(newline="")
         writer = csv.writer(stream)
-        writer.writerow(["Model", "BrowseComp-EN", "GAIA-103", "FRAMES"])
+        writer.writerow(["Model", *[PAPER_HEADERS.get(name, name) for name in paper_sets]])
         writer.writerows(rows)
         save_bytes(root / "paper_main.csv", stream.getvalue().encode())
     report = {"generated_at_utc": utc_now(), "bootstrap": bootstrap, "results": list(cells.values()), "paper_rows": len(rows)}

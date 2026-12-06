@@ -20,7 +20,7 @@ defaults:
 
 # Read by src/rl_agent.py and src/rl_trainer.py inside verl's workers (paths relative to the repository root).
 alphasteer:
-  base_config: configs/deepforge.json   # student prompt and budgets, web tools, judge and teacher, steering rule
+  base_config: configs/openresearcher.json   # student prompt and budgets, offline corpus tools, judge and teacher, steering rule
   tool_cache: runs/rl-tool-cache        # shared by RL runs: the same query gets the same observation
   rollout_retries: 2                    # restarts of a trajectory after a tool-provider failure
   student_server: null                  # live synchronized rollout policy for top-20 scoring
@@ -34,7 +34,7 @@ alphasteer:
     record_dir: ${oc.env:PWD}/runs/${trainer.experiment_name}/steered   # one JSON per all-fail question and step
 
 data:
-  train_files: ${oc.env:PWD}/runs/rl-data/deepforge-rl/train.parquet
+  train_files: ${oc.env:PWD}/runs/rl-data/openresearcher-rl/train.parquet
   val_files: ${data.train_files}  # verl initializes this loader even with validation disabled
   shuffle: false                        # file order: the pool is already a seeded, depth-stratified order
   train_batch_size: 32                  # questions per step; each gets rollout.n on-policy trajectories
@@ -47,7 +47,7 @@ data:
 
 actor_rollout_ref:
   model:
-    path: ${oc.env:PWD}/checkpoints/deepforge-8b-sft-intervention/final
+    path: ${oc.env:PWD}/checkpoints/openresearcher-8b-sft-intervention/final
     enable_gradient_checkpointing: true
     # FlashAttention-2 does not support the RTX PRO 6000 (sm_120): PyTorch SDPA, no sequence packing.
     use_remove_padding: false
@@ -109,7 +109,7 @@ reward:
     path: pkg://rl_agent                # rl_agent.compute_score (imported as a module, like the agent loop)
     name: compute_score
     reward_kwargs:
-      base_config: configs/deepforge.json
+      base_config: configs/openresearcher.json
   reward_model:
     # The Qwen3-32B judge, served by verl on its own GPU; each trajectory is judged as it finishes.
     # Steered groups also send it teacher scoring (prompts up to ~18K tokens) and teacher turns.
@@ -130,7 +130,7 @@ reward:
 
 trainer:
   project_name: alphasteer
-  experiment_name: deepforge-8b-mixed-rloo
+  experiment_name: openresearcher-8b-mixed-rloo
   logger: [console, tensorboard]
   nnodes: 1
   n_gpus_per_node: 1                    # the actor + rollout GPU; the judge has its own GPU above

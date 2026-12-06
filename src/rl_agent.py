@@ -16,7 +16,7 @@ from uuid import uuid4
 import httpx
 
 from agent import FINAL_STEP, final_answer, same_model, new_episode, utc_now
-from data import load_dataset, load_json, save_json, save_provenance
+from data import dataset_settings, load_dataset, load_json, save_json, save_provenance
 from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict, reference_answer
 from selection import teacher_problem
 from tools import TOOL_SCHEMAS, InfrastructureError, WebTools, tool_usage
@@ -46,38 +46,38 @@ def rl_row(config, task, index):
     The prompt is the exact starting state of a baseline episode (the system prompt, then the
     question). The reference goes to the reward function only; the agent never sees it.
     """
-    return {"data_source": "deepforge", "agent_name": AGENT_NAME,
+    return {"data_source": task["dataset"], "agent_name": AGENT_NAME,
             "prompt": new_episode(config, task, attempt=0)["messages"],
             "reward_model": {"style": "model", "ground_truth": reference_answer(task)},
             "extra_info": {"index": index, "question_id": task["id"], "depth": task.get("depth"),
-                           "question": task["question"]}}
+                           "tier": task.get("tier"), "question": task["question"]}}
 
 
 def prepare_rl_data(config, output=None):
-    """Prepare the DeepForge training slice for verl.
+    """Prepare the training slice for verl.
 
     The slice is one contiguous range of the prepared pool, an order that is already seeded and
-    depth-stratified, with one question per seed entity. verl reads it in file order, so a rerun
-    trains on the same questions, and a range apart from the SFT collection's shares no question
-    or seed entity with it (DATASETS.md).
+    stratified, with deduplicated questions. verl reads it in file order, so a rerun trains on the
+    same questions, and a range apart from SFT collection shares no question with it (DATASETS.md).
     """
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     base = load_json(ROOT / config["base_config"])
     data = base["data"]
-    if data["name"] != "deepforge":
-        raise ValueError("RL trains on DeepForge; evaluation benchmarks stay out of training")
+    if not dataset_settings(data["name"]).get("official_training_split"):
+        raise ValueError("RL requires an official training pool; evaluation benchmarks stay out of training")
     records, manifest = load_dataset(data, ROOT / data["directory"], data.get("split"))
     output = ROOT / Path(output or config["output"]).expanduser()
     start, count = config["train"]["offset"], config["train"]["limit"]
     if start < 0 or count < 1 or start + count > len(records):
-        raise ValueError("Invalid DeepForge training slice")
+        raise ValueError(f"Invalid {data['name']} training slice")
     tasks = records[start:start + count]
     rows = [rl_row(base, task, index) for index, task in enumerate(tasks)]
     output.mkdir(parents=True, exist_ok=False)
     pq.write_table(pa.Table.from_pylist(rows), output / "train.parquet")
-    summary = {"train": {"questions": len(tasks), "depth_counts": dict(Counter(str(t.get("depth")) for t in tasks))}}
+    bucket_key = "tier" if tasks and "tier" in tasks[0] else "depth"
+    summary = {"train": {"questions": len(tasks), f"{bucket_key}_counts": dict(Counter(str(t.get(bucket_key)) for t in tasks))}}
     save_json(output / "data_manifest.json", manifest)
     save_json(output / "manifest.json", {"stage": "rl_data", "created_at_utc": utc_now(), "config": config, **summary})
     save_provenance(output, "rl_data")
@@ -412,7 +412,7 @@ async def model_request(url, body, timeout, retries, work, stage, parse=None):
 
 
 async def compute_score(data_source, solution_str, ground_truth, extra_info, reward_router_address=None,
-                        reward_model_tokenizer=None, base_config="configs/deepforge.json"):
+                        reward_model_tokenizer=None, base_config="configs/openresearcher.json"):
     """Grade a completed answer through verl's reward router with the collection judge.
     Model failures score zero. A missing provider or judge outcome is excluded from group credit."""
     config = collection_config(base_config)

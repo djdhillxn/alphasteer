@@ -19,7 +19,10 @@ from functools import lru_cache
 from datetime import datetime, timezone
 from importlib.metadata import distributions
 from pathlib import Path
+from urllib.parse import urlparse
 from urllib.request import urlopen
+
+os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 
 
 @contextmanager
@@ -203,6 +206,10 @@ def download_frames(settings, directory):
     return manifest
 
 
+def dataset_registry():
+    return load_json(Path(__file__).resolve().parents[1] / "configs/datasets.json")
+
+
 def dataset_settings(name):
     """Read download choices without changing the active experiment configuration.
 
@@ -210,7 +217,7 @@ def dataset_settings(name):
     preparation/inspection; adding a download adapter does not silently enable a
     new benchmark's modalities or replace its official evaluation protocol.
     """
-    registry = load_json(Path(__file__).resolve().parents[1] / "configs/datasets.json")
+    registry = dataset_registry()
     if name not in registry["datasets"]:
         raise ValueError(f"Unknown dataset: {name}")
     return registry["datasets"][name]
@@ -644,9 +651,347 @@ def download_deepforge(settings, directory):
     return manifest
 
 
+def strip_boxed(answer):
+    text = (answer or "").strip()
+    match = re.fullmatch(r"\\boxed\{(.*)\}", text, flags=re.S)
+    return match.group(1).strip() if match else text
+
+
+def stratify_tier_records(records, settings):
+    """Deterministically interleave OpenResearcher questions across GPT-OSS-120B pass-rate tiers 1..4."""
+    schedule = [int(tier) for tier in settings["tier_schedule"]]
+    if not schedule or any(tier not in (1, 2, 3, 4) for tier in schedule):
+        raise ValueError("OpenResearcher tier_schedule must be a non-empty list of tiers in 1..4")
+    schedule_counts = Counter(schedule)
+    by_tier = {1: [], 2: [], 3: [], 4: []}
+    for row in sorted(records, key=lambda item: int(item["source_row"])):
+        by_tier[int(row["tier"])].append({**row, "source_split": "train"})
+    actual_tiers = {str(tier): len(by_tier[tier]) for tier in (1, 2, 3, 4)}
+    if actual_tiers != settings["tier_counts"]:
+        raise ValueError(f"OpenResearcher tier counts {actual_tiers} differ from pinned {settings['tier_counts']}")
+    rng = random.Random(settings["stratification_seed"])
+    for tier in (1, 2, 3, 4):
+        rng.shuffle(by_tier[tier])
+    cursors = {1: 0, 2: 0, 3: 0, 4: 0}
+    full_blocks = min(
+        len(by_tier[tier]) // count
+        for tier, count in schedule_counts.items()
+        if count > 0
+    )
+    train_records = []
+    for _ in range(full_blocks):
+        for tier in schedule:
+            item = dict(by_tier[tier][cursors[tier]])
+            item["stratified_index"] = len(train_records)
+            train_records.append(item)
+            cursors[tier] += 1
+    stratified_prefix_rows = len(train_records)
+    if "stratified_prefix_rows" in settings and stratified_prefix_rows != settings["stratified_prefix_rows"]:
+        raise ValueError(f"Expected {settings['stratified_prefix_rows']} stratified prefix rows, built {stratified_prefix_rows}")
+    active_tiers = [tier for tier in (1, 2, 3, 4) if schedule_counts[tier] > 0]
+    while any(cursors[tier] < len(by_tier[tier]) for tier in active_tiers):
+        for tier in schedule:
+            if cursors[tier] < len(by_tier[tier]):
+                item = dict(by_tier[tier][cursors[tier]])
+                item["stratified_index"] = len(train_records)
+                train_records.append(item)
+                cursors[tier] += 1
+    for tier in (1, 2, 3, 4):
+        while cursors[tier] < len(by_tier[tier]):
+            item = dict(by_tier[tier][cursors[tier]])
+            item["stratified_index"] = len(train_records)
+            train_records.append(item)
+            cursors[tier] += 1
+    if len(train_records) != settings["expected_rows"]:
+        raise ValueError(f"Expected {settings['expected_rows']} OpenResearcher train rows, built {len(train_records)}")
+    return train_records, {"tier_counts": actual_tiers, "stratified_prefix_rows": stratified_prefix_rows}
+
+
+def read_openresearcher(path, settings):
+    """Curate strict-English, concise-answer OpenResearcher questions backed by non-empty gold docs.
+
+    Why filter `gold_docs`:
+        In upstream `OpenResearcher/OpenResearcher-Corpus-Gold-Doc` (6,102 MiroVerse tasks), some
+        scraped gold URLs returned empty bodies. Admitting only rows with at least one valid,
+        non-empty, unblocked HTTP(S) gold document guarantees every training question in both SFT
+        and RL is solvable inside the offline 500K-document corpus. Query 4609 is excluded for
+        5-gram overlap with BrowseComp.
+    """
+    import pyarrow.parquet as pq
+    from tools import blocked_source, public_url
+
+    excluded = {int(qid) for qid in settings.get("excluded_query_ids", [])}
+    max_words = int(settings["max_answer_words"])
+    blocked = settings["blocked"]
+    pf = pq.ParquetFile(path)
+    all_records, eligible, seen_questions, filter_counts = [], [], set(), Counter()
+    for batch in pf.iter_batches(batch_size=512):
+        for row in batch.to_pylist():
+            qid = int(row["query_id"])
+            question = (row.get("query") or "").strip()
+            answer = strip_boxed(row.get("answer"))
+            pass_rate = float(row.get("pass_rate") or 0.0)
+            tier = 1 if pass_rate == 0.0 else 2 if pass_rate <= 0.4 else 3 if pass_rate <= 0.8 else 4
+            valid_gds = [
+                gd for gd in (row.get("gold_docs") or [])
+                if public_url((gd.get("url") or "").strip()) and (gd.get("text") or "").strip()
+                and not blocked_source(blocked, (gd.get("url") or "").strip(), gd.get("text") or "")
+            ]
+            if qid in excluded:
+                status = "excluded_benchmark_overlap"
+            elif not question or not answer or "\n" in answer or not (1 <= len(answer.split()) <= max_words):
+                status = "long_or_multiline_answer"
+            elif NON_ENGLISH_SCRIPT_RE.search(f"{question} {answer}"):
+                status = "non_en"
+            elif not valid_gds:
+                status = "missing_gold_doc"
+            else:
+                norm_q = " ".join(re.findall(r"\w+", question.casefold()))
+                if norm_q in seen_questions:
+                    status = "duplicate_question"
+                else:
+                    seen_questions.add(norm_q)
+                    status = "kept"
+            filter_counts[status] += 1
+            record = {
+                "id": f"openresearcher:{qid}",
+                "source_row": qid,
+                "dataset": "openresearcher",
+                "source_split": "all",
+                "source_revision": settings["revision"],
+                "question": question,
+                "answer": answer,
+                "answer_available": bool(answer),
+                "pass_rate": pass_rate,
+                "tier": tier,
+                "gold_doc_count": len(valid_gds),
+                "filter_status": status,
+            }
+            all_records.append(record)
+            if status == "kept":
+                eligible.append({**record, "source_split": "train"})
+    if len(all_records) != settings["raw_expected_rows"]:
+        raise ValueError(f"Expected {settings['raw_expected_rows']} raw OpenResearcher rows, found {len(all_records)}")
+    train_records, stats = stratify_tier_records(eligible, settings)
+    return train_records, all_records, {"filter_counts": dict(filter_counts), **stats}
+
+
+def download_openresearcher(settings, directory):
+    """Download the pinned OpenResearcher gold-doc release and build the stratified training split."""
+    if not re.fullmatch(r"[0-9a-f]{40}", settings["revision"]):
+        raise ValueError("OpenResearcher revision must be a full 40-character Hugging Face commit hash")
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    source = directory / settings["filename"]
+    readme = directory / "README.md"
+    if not source.is_file() or file_sha256(source) != settings["source_sha256"] or not readme.is_file():
+        from huggingface_hub import hf_hub_download
+
+        for filename in (settings["filename"], "README.md"):
+            hf_hub_download(repo_id=settings["repo_id"], repo_type="dataset", revision=settings["revision"],
+                            filename=filename, local_dir=directory, token=os.environ.get("HF_TOKEN") or False)
+    if file_sha256(source) != settings["source_sha256"]:
+        raise ValueError("Downloaded OpenResearcher source SHA256 differs from its pinned checksum")
+    train_records, all_records, stats = read_openresearcher(source, settings)
+    prepared_train = directory / "questions.jsonl"
+    prepared_all = directory / "questions-all.jsonl"
+    write_jsonl(prepared_train, train_records)
+    write_jsonl(prepared_all, all_records)
+    splits = {
+        "train": {
+            "records_file": prepared_train.name,
+            "records_sha256": file_sha256(prepared_train),
+            "record_count": len(train_records),
+            "answers_available": True,
+            "stratified_prefix_rows": stats["stratified_prefix_rows"],
+            "tier_counts": stats["tier_counts"],
+        },
+        "all": {
+            "records_file": prepared_all.name,
+            "records_sha256": file_sha256(prepared_all),
+            "record_count": len(all_records),
+            "answers_available": True,
+            "filter_counts": stats["filter_counts"],
+        },
+    }
+    manifest = {
+        "format_version": 2,
+        "name": "openresearcher",
+        "repo_id": settings["repo_id"],
+        "revision": settings["revision"],
+        "split": "train",
+        "source_files": {settings["filename"]: file_sha256(source), "README.md": file_sha256(readme)},
+        "records_file": prepared_train.name,
+        "records_sha256": splits["train"]["records_sha256"],
+        "record_count": len(train_records),
+        "raw_record_count": len(all_records),
+        "max_answer_words": settings["max_answer_words"],
+        "excluded_query_ids": list(settings["excluded_query_ids"]),
+        "stratification_seed": settings["stratification_seed"],
+        "tier_schedule": list(settings["tier_schedule"]),
+        "stratified_prefix_rows": stats["stratified_prefix_rows"],
+        "tier_counts": stats["tier_counts"],
+        "filter_counts": stats["filter_counts"],
+        "splits": splits,
+        "official_training_split": True,
+        "prepared_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    save_json(directory / "manifest.json", manifest)
+    return manifest
+
+
+def download_browsecomp_plus(settings, directory):
+    """Download and decrypt the 830-query BrowseComp-Plus benchmark and attach official topics."""
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
+
+    if not re.fullmatch(r"[0-9a-f]{40}", settings["revision"]):
+        raise ValueError("BrowseComp-Plus revision must be a full 40-character Hugging Face commit hash")
+    directory = Path(directory)
+    raw_dir = directory / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    shards = [f"data/test-{i:05d}-of-{settings['num_shards']:05d}.parquet" for i in range(settings["num_shards"])]
+    for filename in (*shards, "README.md"):
+        hf_hub_download(repo_id=settings["repo_id"], repo_type="dataset", revision=settings["revision"],
+                        filename=filename, local_dir=raw_dir, token=os.environ.get("HF_TOKEN") or False)
+
+    # Reuse the 1.2 MB official BrowseComp CSV (if already downloaded) to attach each query's topic.
+    topic_csv = raw_dir / "browse_comp_test_set.csv"
+    sibling_csv = Path(__file__).resolve().parents[1] / "data/browsecomp/browse_comp_test_set.csv"
+    if not topic_csv.is_file() or file_sha256(topic_csv) != settings["topic_source_sha256"]:
+        if sibling_csv.is_file() and file_sha256(sibling_csv) == settings["topic_source_sha256"]:
+            save_bytes(topic_csv, sibling_csv.read_bytes())
+        else:
+            with urlopen(settings["topic_source_url"], timeout=60) as response:
+                payload = response.read()
+            if hashlib.sha256(payload).hexdigest() != settings["topic_source_sha256"]:
+                raise ValueError("Official BrowseComp topic CSV checksum changed")
+            save_bytes(topic_csv, payload)
+    topics_by_question = {}
+    with topic_csv.open(encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            decoded_q = decrypt_browsecomp(row["problem"], row["canary"]).strip()
+            topics_by_question[decoded_q] = row["problem_topic"]
+
+    records, seen = [], set()
+    for filename in shards:
+        table = pq.read_table(raw_dir / filename, columns=["query_id", "query", "answer"])
+        for row in table.to_pylist():
+            qid = str(row["query_id"]).strip()
+            if not qid or qid in seen:
+                raise ValueError(f"Invalid or duplicate BrowseComp-Plus query_id: {qid!r}")
+            seen.add(qid)
+            question = decrypt_browsecomp(row["query"], settings["canary"]).strip()
+            answer = decrypt_browsecomp(row["answer"], settings["canary"]).strip()
+            if not question or not answer:
+                raise ValueError(f"Empty decoded BrowseComp-Plus question/answer for {qid}")
+            records.append({
+                "id": f"browsecomp_plus:{qid}",
+                "source_id": qid,
+                "dataset": "browsecomp_plus",
+                "source_split": "test",
+                "topic": topics_by_question.get(question, "Other"),
+                "question": question,
+                "answer": answer,
+                "answer_available": True,
+                "source_revision": settings["revision"],
+            })
+    if len(records) != settings["expected_rows"]:
+        raise ValueError(f"Expected {settings['expected_rows']} BrowseComp-Plus rows, found {len(records)}")
+    prepared = directory / "questions.jsonl"
+    write_jsonl(prepared, records)
+    source_files = {f"raw/{name}": file_sha256(raw_dir / name) for name in (*shards, "README.md", topic_csv.name)}
+    manifest = {
+        "format_version": 2,
+        "name": "browsecomp_plus",
+        "repo_id": settings["repo_id"],
+        "revision": settings["revision"],
+        "split": "test",
+        "source_files": source_files,
+        "records_file": prepared.name,
+        "records_sha256": file_sha256(prepared),
+        "record_count": len(records),
+        "official_training_split": False,
+        "prepared_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    save_json(directory / "manifest.json", manifest)
+    return manifest
+
+
+def finance_category(answer):
+    low = (answer or "").casefold()
+    if "point" in low or "bps" in low or "basis" in low:
+        return "Spread / basis points"
+    if "%" in low or "percent" in low:
+        return "Percentage"
+    if re.search(r"\d\s*x\b", low) or "multiple" in low or "ratio" in low:
+        return "Multiple / ratio"
+    return "Currency / numeric"
+
+
+def download_dr_tulu2_finance(settings, directory):
+    """Download the 100-question `allenai/dr-tulu2-finance` benchmark (held out from training)."""
+    from huggingface_hub import hf_hub_download
+
+    if not re.fullmatch(r"[0-9a-f]{40}", settings["revision"]):
+        raise ValueError("dr_tulu2_finance revision must be a full 40-character Hugging Face commit hash")
+    directory = Path(directory)
+    raw_dir = directory / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    source = raw_dir / settings["filename"]
+    readme = raw_dir / "README.md"
+    if not source.is_file() or file_sha256(source) != settings["source_sha256"] or not readme.is_file():
+        for filename in (settings["filename"], "README.md"):
+            hf_hub_download(repo_id=settings["repo_id"], repo_type="dataset", revision=settings["revision"],
+                            filename=filename, local_dir=raw_dir, token=os.environ.get("HF_TOKEN") or False)
+    if file_sha256(source) != settings["source_sha256"]:
+        raise ValueError("Downloaded dr_tulu2_finance SHA256 differs from its pinned checksum")
+    records, seen = [], set()
+    for row in read_jsonl(source):
+        source_id = str(row.get("id") or "").strip()
+        question = str(row.get("question") or "").strip()
+        answer = str(row.get("answer") or "").strip()
+        if not source_id or source_id in seen or not question or not answer:
+            raise ValueError(f"Invalid or duplicate dr_tulu2_finance row: {source_id!r}")
+        seen.add(source_id)
+        records.append({
+            "id": f"dr_tulu2_finance:{source_id}",
+            "source_id": source_id,
+            "dataset": "dr_tulu2_finance",
+            "source_split": "train",
+            "category": finance_category(answer),
+            "question": question,
+            "answer": answer,
+            "answer_available": True,
+            "source_revision": settings["revision"],
+        })
+    if len(records) != settings["expected_rows"]:
+        raise ValueError(f"Expected {settings['expected_rows']} dr_tulu2_finance rows, found {len(records)}")
+    prepared = directory / "questions.jsonl"
+    write_jsonl(prepared, records)
+    manifest = {
+        "format_version": 2,
+        "name": "dr_tulu2_finance",
+        "repo_id": settings["repo_id"],
+        "revision": settings["revision"],
+        "split": "test",
+        "source_files": {f"raw/{settings['filename']}": file_sha256(source), "raw/README.md": file_sha256(readme)},
+        "records_file": prepared.name,
+        "records_sha256": file_sha256(prepared),
+        "record_count": len(records),
+        "official_training_split": False,
+        "prepared_at_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    save_json(directory / "manifest.json", manifest)
+    return manifest
+
+
 def download_dataset(settings, directory):
     """Dispatch preparation only; no student, teacher, judge, or optimizer starts."""
     adapters = {
+        "openresearcher": download_openresearcher,
+        "browsecomp_plus": download_browsecomp_plus,
+        "dr_tulu2_finance": download_dr_tulu2_finance,
         "frames": download_frames,
         "browsecomp": download_browsecomp,
         "gaia": download_gaia,
@@ -662,9 +1007,9 @@ def load_dataset(settings, directory, split=None, subset=None):
 
     `download` verifies every source against its pinned checksum, and the prepared counts against
     their pins, once. Loading compares the prepared manifest with the configured release (and
-    DeepForge's stratification settings), which catches a stale preparation without re-hashing the
-    sources on every run. A subset is defined in the dataset registry: a published GAIA task list,
-    or the fixed IDs of a development panel (FRAMES and BrowseComp `dev50`).
+    stratification settings), which catches a stale preparation without re-hashing the sources on
+    every run. A subset is defined in the dataset registry: a published GAIA task list, or the
+    fixed IDs of a development panel (`dev50`).
     """
     # Merge canonical registry pins so experiment configs do not need to duplicate every split constant.
     settings = {**dataset_settings(settings["name"]), **settings}
@@ -676,7 +1021,12 @@ def load_dataset(settings, directory, split=None, subset=None):
     if not (directory / "manifest.json").is_file():
         raise FileNotFoundError(f"{name} is not prepared; run: python src/main.py download --dataset {name}")
     manifest = load_json(directory / "manifest.json")
-    release = {"frames": {"revision": settings.get("revision")},
+    release = {"openresearcher": {"revision": settings.get("revision"), "stratification_seed": settings.get("stratification_seed"),
+                                  "tier_schedule": list(settings.get("tier_schedule", [])),
+                                  "max_answer_words": settings.get("max_answer_words")},
+               "browsecomp_plus": {"revision": settings.get("revision")},
+               "dr_tulu2_finance": {"revision": settings.get("revision")},
+               "frames": {"revision": settings.get("revision")},
                "gaia": {"revision": settings.get("revision"), "release": settings.get("release")},
                "browsecomp": {"source_revision": settings.get("source_sha256")},
                "deepforge": {"revision": settings.get("revision"), "stratification_seed": settings.get("stratification_seed"),

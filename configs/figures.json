@@ -1,11 +1,11 @@
 {
   "output": "../the_final_countdown/figures/data",
-  "steering": "runs/deepforge-8b-steering",
+  "steering": "runs/openresearcher-8b-steering",
   "sft": "configs/sft.json",
   "eval": "configs/eval.json",
   "rl": {
-    "run": "runs/deepforge-8b-mixed-rloo",
-    "tensorboard": "tensorboard_log/alphasteer/deepforge-8b-mixed-rloo",
+    "run": "runs/openresearcher-8b-mixed-rloo",
+    "tensorboard": "tensorboard_log/alphasteer/openresearcher-8b-mixed-rloo",
     "bin_steps": 5
   },
   "stages": [["qwen3-8b", "sft-dense"], ["qwen3-8b", "sft-intervention"], ["sft-intervention", "rl-mixed-rloo"]],

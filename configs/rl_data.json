@@ -1,8 +1,8 @@
 {
-  "base_config": "configs/deepforge.json",
+  "base_config": "configs/openresearcher.json",
   "train": {
-    "offset": 3000,
+    "offset": 1020,
     "limit": 1000
   },
-  "output": "runs/rl-data/deepforge-rl"
+  "output": "runs/rl-data/openresearcher-rl"
 }

@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from corpus import corpus_settings, extract_excerpts
-from data import file_sha256, json_sha256, load_json, save_json
+from data import blocked_rules, blocked_source, file_sha256, json_sha256, load_json, save_json
 
 
 # Each RL tool call runs in its own thread with its own counters.
@@ -38,9 +38,9 @@ TOOL_SCHEMAS = [
     }},
 ]
 
-# Recorded in `harness_sha256` and `tool_cache` keys so changing passage ranking invalidates stale reader hits.
-READER_PROMPT = "offline-bm25-okapi-v1"
-REQUIRED_ENV = ()
+# How `browse` picks excerpts (`corpus.extract_excerpts`). Recorded in `harness_sha256` and in the excerpt
+# cache keys, so a change to passage ranking never reuses excerpts ranked the old way.
+EXCERPT_METHOD = "offline-bm25-okapi-v1"
 
 
 class InfrastructureError(RuntimeError):
@@ -134,14 +134,6 @@ def parse_call(function):
     return (None, error) if error else (arguments, None)
 
 
-def blocked_source(rules, url, text=""):
-    """Match a visible URL or text against the configured benchmark-source filters."""
-    host = (urlparse(url).hostname or "").rstrip(".").casefold()
-    return (any(host == domain or host.endswith("." + domain) for domain in rules["domains"])
-            or any(part in url.casefold() for part in rules["url_substrings"])
-            or any(part in text for part in rules["page_strings"]))
-
-
 class WebTools:
     """Client to the local `serve-corpus` BM25 server plus deterministic Mode A passage extraction."""
 
@@ -149,6 +141,7 @@ class WebTools:
         import httpx
 
         self.settings = settings
+        self.blocked = blocked_rules()
         corpus_name = settings["corpus"]
         corpus_settings(corpus_name)
         corpus_url = settings["corpus_url"].rstrip("/")
@@ -175,11 +168,12 @@ class WebTools:
                 raise InfrastructureError("corpus", f"{error}; {hint}", error.details["attempts"]) from None
             raise
         self.identity = {
-            "mode": READER_PROMPT,
+            "excerpt_method": EXCERPT_METHOD,
             "corpus": corpus_name,
             "corpus_url": corpus_url,
             "corpus_sha256": info["index_sha256"],
             "corpus_documents": info["document_count"],
+            "blocked_sha256": json_sha256(self.blocked),
         }
 
     def close(self):
@@ -241,13 +235,13 @@ class WebTools:
                 error.details.update(search_queries_attempted=index + 1, completed_cache=references)
                 raise
             references.append(reference)
-            hits = [hit for hit in result["hits"] if not blocked_source(self.settings["blocked"], hit["url"], f"{hit['title']}\n{hit['snippet']}")]
+            hits = [hit for hit in result["hits"] if not blocked_source(self.blocked, hit["url"], f"{hit['title']}\n{hit['snippet']}")]
             blocked += len(result["hits"]) - len(hits)
             results.append({"query": query, "results": hits})
         return {"observation": results, "cache": references, "search_queries": len(queries), "blocked": blocked}
 
     def browse(self, url, query):
-        if blocked_source(self.settings["blocked"], url):
+        if blocked_source(self.blocked, url):
             return {"observation": {"error": "blocked_source", "url": url}, "cache": [], "blocked": 1}
         page_request = {"corpus": self.corpus_name, "corpus_sha256": self.identity["corpus_sha256"], "url": url}
 
@@ -270,20 +264,20 @@ class WebTools:
         page, page_reference = self.cached("page", page_request, read_page)
         if page["text"] is None:
             return {"observation": {"error": "page_unavailable", "url": url}, "cache": [page_reference], "blocked": 0}
-        if blocked_source(self.settings["blocked"], url, page["text"]):
+        if blocked_source(self.blocked, url, page["text"]):
             return {"observation": {"error": "blocked_source", "url": url}, "cache": [page_reference], "blocked": 1}
         if not page["text"].strip():
             return {"observation": {"error": "empty_page", "url": url}, "cache": [page_reference], "blocked": 0}
 
-        reader_request = {
-            "mode": READER_PROMPT, "corpus": self.corpus_name, "corpus_sha256": self.identity["corpus_sha256"],
+        excerpt_request = {
+            "method": EXCERPT_METHOD, "corpus": self.corpus_name, "corpus_sha256": self.identity["corpus_sha256"],
             "url": url, "query": query, "excerpts": self.settings["browse_excerpts"],
             "window_words": self.settings["browse_window_words"], "overlap_words": self.settings["browse_overlap_words"],
             "max_page_words": self.settings["browse_max_page_words"],
         }
 
         def extract():
-            count_work("reader_requests")
+            count_work("excerpt_requests")
             return extract_excerpts(
                 page["text"], query,
                 max_excerpts=self.settings["browse_excerpts"],
@@ -292,11 +286,11 @@ class WebTools:
                 max_page_words=self.settings["browse_max_page_words"],
             )
 
-        extracted, reader_reference = self.cached("reader", reader_request, extract)
+        extracted, excerpt_reference = self.cached("excerpt", excerpt_request, extract)
         excerpts = extracted["excerpts"]
         observation = {"url": url, "query": query, "excerpts": excerpts} if excerpts else {"error": "unreadable_page", "url": url}
-        return {"observation": observation, "cache": [page_reference, reader_reference],
-                "reader_chunks": len(excerpts), "page_truncated": extracted["truncated"], "blocked": 0}
+        return {"observation": observation, "cache": [page_reference, excerpt_reference],
+                "page_truncated": extracted["truncated"], "blocked": 0}
 
     def execute(self, name, arguments):
         """Run one tool call. Every output counts the sources withheld by the blocklist (`blocked`)."""
@@ -320,10 +314,10 @@ def check_tools(config, directory, dry_run=False):
     # A new directory makes a smoke check issue fresh requests rather than reporting old cache hits as live success.
     directory.mkdir(parents=True, exist_ok=False)
     report = {"stage": "tool_check", "created_at_utc": datetime.now(timezone.utc).isoformat(),
-              "plan": plan, "reader": None, "checks": {}, "passed": False}
+              "plan": plan, "tools": None, "checks": {}, "passed": False}
     save_json(directory / "config.json", config)
     web = WebTools(config["tools"], directory / "tool_cache")
-    report["reader"] = web.identity
+    report["tools"] = web.identity
     try:
         for name, arguments in (("search", {"queries": probe["search_queries"]}),
                                 ("browse", {"url": probe["url"], "query": probe["query"]})):

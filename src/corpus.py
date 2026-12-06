@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse, urlsplit
 
-from data import dataset_registry, file_sha256, json_sha256, load_json, save_json
+from data import blocked_rules, blocked_source, dataset_registry, file_sha256, json_sha256, load_json, save_json
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -321,8 +321,9 @@ def build_corpus_index(name, directory, documents, sources_meta, extra_manifest=
         tantivy_dir = staging / "tantivy"
         tantivy_dir.mkdir(parents=True, exist_ok=True)
         index = tantivy.Index(tantivy_schema(), path=str(tantivy_dir))
-        threads = max(1, min(4, os.cpu_count() or 2))
-        writer = index.writer(heap_size=128_000_000, num_threads=threads)
+        # 256 MB of indexing memory per thread: fewer, larger segments in the 6.4M-article Wikipedia build.
+        threads = max(1, min(16, os.cpu_count() or 2))
+        writer = index.writer(heap_size=threads * 256_000_000, num_threads=threads)
 
         db_path = staging / "pages.sqlite"
         conn = sqlite3.connect(str(db_path))
@@ -402,12 +403,6 @@ def _hf_file(repo_id, revision, filename, cache_dir):
     return path
 
 
-def _blocked_for_training(rules, url, text):
-    from tools import blocked_source
-
-    return blocked_source(rules, url, text)
-
-
 def download_openresearcher_corpus(settings, directory, max_docs=None):
     """Build the 500K-doc OpenResearcher training corpus (all gold docs + FineWeb distractors)."""
     import pyarrow.parquet as pq
@@ -415,7 +410,7 @@ def download_openresearcher_corpus(settings, directory, max_docs=None):
     target = int(max_docs or settings["target_documents"])
     raw_dir = Path(directory).parent / ".sources" / "openresearcher"
     gold_spec, dist_spec = settings["gold_source"], settings["distractor_source"]
-    blocked = settings["blocked"]
+    blocked = blocked_rules()
 
     gold_cache = ROOT / gold_spec.get("directory", "data/openresearcher")
     gold_file = _hf_file(gold_spec["repo_id"], gold_spec["revision"], gold_spec["filename"], gold_cache)
@@ -426,7 +421,7 @@ def download_openresearcher_corpus(settings, directory, max_docs=None):
             for pos, gd in enumerate(row["gold_docs"] or []):
                 url = (gd.get("url") or "").strip()
                 text = (gd.get("text") or "").strip()
-                if not text or not valid_http_url(url) or _blocked_for_training(blocked, url, text):
+                if not text or not valid_http_url(url) or blocked_source(blocked, url, text):
                     continue
                 norm = canonical_url(url)
                 if norm not in gold_docs:
@@ -456,7 +451,7 @@ def download_openresearcher_corpus(settings, directory, max_docs=None):
             for row in batch.to_pylist():
                 url = (row.get("url") or "").strip()
                 text = (row.get("text") or "").strip()
-                if not text or not valid_http_url(url) or _blocked_for_training(blocked, url, text):
+                if not text or not valid_http_url(url) or blocked_source(blocked, url, text):
                     continue
                 norm = canonical_url(url)
                 if norm in seen_norms:

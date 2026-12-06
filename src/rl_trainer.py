@@ -700,7 +700,7 @@ def step_metrics(rows, credit, coef, teacher_tokens):
             "compute/student_trajectories": len(stored),
             **{f"compute/{key}": value for key, value in work.items()},
             "compute/judge_calls": work["judge_requests"],
-            "compute/search_queries": work["search_queries"], "compute/reader_chunks": work["reader_chunks"],
+            "compute/search_queries": work["search_queries"], "compute/browses": work["browses"],
             "compute/questions_stored": len(groups),
             "compute/padding_rows": len(rows) - len(stored),
             "compute/student_scoring_tokens": work["student_scoring_prompt_tokens"],

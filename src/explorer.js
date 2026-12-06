@@ -67,7 +67,7 @@ async function loadExperiment(name, hash=null) {
       [steering ? `${steering.accepted}/${steering.failed_trajectories}` : "—", "interventions accepted"]]
       .map(([v, l]) => `<span><strong>${escapeHTML(v)}</strong> ${l}</span>`).join('<span class="separator">·</span>');
     const categories = [...new Set(experiment.questions.map(q => q.category).filter(Boolean))].sort();
-    $("#category-filter").innerHTML = '<option value="">All hop depths</option>' + categories.map(c => `<option>${escapeHTML(c)}</option>`).join("");
+    $("#category-filter").innerHTML = '<option value="">All tiers</option>' + categories.map(c => `<option>${escapeHTML(c)}</option>`).join("");
     if (["trajectories","selection","settings"].includes(hash?.get("tab"))) state.tab = hash.get("tab");
     const q = experiment.questions.find(q => q.id === hash?.get("question") && q.attempt === Number(hash.get("attempt") || 0)) || visibleQuestions()[0];
     renderQuestions();

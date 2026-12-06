@@ -482,7 +482,7 @@ def rescue_example(fact, steering, grades, baseline, out):
 
     example = {"rule": "first accepted candidate in question order, steered at s*, from the most common accepted "
                        "(student action, teacher action) cell of #6",
-               "question_id": candidate["question_id"], "attempt": candidate["attempt"], "depth": candidate["task"].get("depth"),
+               "question_id": candidate["question_id"], "attempt": candidate["attempt"], "tier": candidate["task"]["tier"],
                "question": candidate["task"]["question"], "gold": candidate["task"]["answer"],
                "turn": turn + 1, "turns": len(selection["d"]), "d": selection["d"], "kinds": selection["kinds"],
                "student_action": fact["student"], "student_calls": describe_calls(student),
@@ -495,7 +495,7 @@ def rescue_example(fact, steering, grades, baseline, out):
     save_json(out.folder / "rescue_example.json", example)
     out.result["written"].append("rescue_example.json")
     excerpt = " ".join(reasoning[:60]) + (" …" if len(reasoning) > 60 else "")
-    macros = {"exQuestion": example["question"], "exGold": str(example["gold"]), "exDepth": str(example["depth"]),
+    macros = {"exQuestion": example["question"], "exGold": str(example["gold"]), "exTier": str(example["tier"]),
               "exTurn": str(turn + 1), "exTurns": str(example["turns"]), "exStudentAction": example["student_calls"] or fact["student"],
               "exOriginalAnswer": str(example["original_answer"] or example["original_status"]),
               "exOriginalAnswered": str(int(example["original_status"] == "answered")),
@@ -1039,12 +1039,12 @@ def ledger(config, out, evaluation, report, rl):
         usage = load_json(steering / "summary.json")["usage"]
         rows += [{"stage": "collection", "quantity": key, "value": value} for key, value in sorted(usage.items())]
         stages.append({"stage": "baseline", "search_queries": usage.get("baseline_search_queries"),
-                       "reader_chunks": usage.get("baseline_reader_chunks"),
+                       "browses": usage.get("baseline_browses"),
                        "student_tokens": usage.get("baseline_generated_tokens"), "student_scoring_tokens": 0,
                        "teacher_prefill_tokens": 0, "teacher_generated_tokens": 0})
         stages.append({"stage": "steering",
                        **{key: sum(usage.get(f"{prefix}{key}", 0) for prefix in ("teacher_", "rollout_", "control_rollout_"))
-                          for key in ("search_queries", "reader_chunks")},
+                          for key in ("search_queries", "browses")},
                        "student_tokens": usage.get("student_rollout_tokens", 0) + usage.get("control_student_rollout_tokens", 0),
                        "student_scoring_tokens": usage.get("student_scoring_tokens", 0),
                        "teacher_prefill_tokens": usage.get("teacher_scoring_tokens", 0) + usage.get("teacher_prompt_tokens", 0),
@@ -1070,7 +1070,7 @@ def ledger(config, out, evaluation, report, rl):
                       teacher_prefill_tokens=usage["teacher_scoring_prompt_tokens"] + usage["teacher_generation_prompt_tokens"],
                       teacher_generated_tokens=usage["teacher_generation_completion_tokens"])
         rows += [{"stage": "rl", "quantity": key, "value": value} for key, value in sorted(totals.items())]
-        stages.append({"stage": "rl", "search_queries": totals.get("search_queries"), "reader_chunks": totals.get("reader_chunks"),
+        stages.append({"stage": "rl", "search_queries": totals.get("search_queries"), "browses": totals.get("browses"),
                        "student_tokens": totals.get("student_tokens"), "student_scoring_tokens": totals.get("student_scoring_tokens"),
                        "teacher_prefill_tokens": totals.get("teacher_prefill_tokens"),
                        "teacher_generated_tokens": totals.get("teacher_generated_tokens")})
@@ -1078,10 +1078,10 @@ def ledger(config, out, evaluation, report, rl):
         cells = [entry for entry in (report or {}).get("results", []) if entry["row"] == row and entry.get("complete")]
         if cells:
             spent = {key: sum((entry["behaviour"].get(key) or 0) * entry["questions"] * entry["k"] for entry in cells)
-                     for key in ("search_queries", "reader_chunks", "generated_tokens", "tool_calls")}
+                     for key in ("search_queries", "browses", "generated_tokens", "tool_calls")}
             rows += [{"stage": f"eval:{row}", "quantity": key, "value": value} for key, value in spent.items()]
             stages.append({"stage": f"eval:{row}", "search_queries": spent["search_queries"],
-                           "reader_chunks": spent["reader_chunks"], "student_tokens": spent["generated_tokens"],
+                           "browses": spent["browses"], "student_tokens": spent["generated_tokens"],
                            "student_scoring_tokens": 0, "teacher_prefill_tokens": 0, "teacher_generated_tokens": 0})
     if not rows:
         out.skip("#15", "no run to account for")

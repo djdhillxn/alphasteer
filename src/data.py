@@ -12,7 +12,6 @@ import random
 import re
 import subprocess
 import tempfile
-import unicodedata
 from collections import Counter
 from contextlib import contextmanager
 from functools import lru_cache
@@ -223,6 +222,19 @@ def dataset_settings(name):
     return registry["datasets"][name]
 
 
+def blocked_rules():
+    """The benchmark-source filters, one list for data preparation, corpus builds, the agent's tools and the audit."""
+    return dataset_registry()["blocked"]
+
+
+def blocked_source(rules, url, text=""):
+    """Match a visible URL or text against the configured benchmark-source filters."""
+    host = (urlparse(url).hostname or "").rstrip(".").casefold()
+    return (any(host == domain or host.endswith("." + domain) for domain in rules["domains"])
+            or any(part in url.casefold() for part in rules["url_substrings"])
+            or any(part in text for part in rules["page_strings"]))
+
+
 def decrypt_browsecomp(ciphertext, canary):
     """Use the official SHA256-derived repeated-key XOR release convention.
 
@@ -235,420 +247,25 @@ def decrypt_browsecomp(ciphertext, canary):
     return bytes(value ^ key[index % len(key)] for index, value in enumerate(encrypted)).decode("utf-8")
 
 
-def read_browsecomp(path, settings):
-    """Preserve every official CSV field and use stable release-row identities."""
-    result = []
-    with Path(path).open(encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
-        if not {"problem", "answer", "problem_topic", "canary"}.issubset(reader.fieldnames or []):
-            raise ValueError("BrowseComp CSV is missing required release fields")
-        for index, row in enumerate(reader):
-            if not row["canary"]:
-                raise ValueError(f"Missing BrowseComp canary on row {index}")
-            question = decrypt_browsecomp(row["problem"], row["canary"])
-            answer = decrypt_browsecomp(row["answer"], row["canary"])
-            if not question.strip() or not answer.strip():
-                raise ValueError(f"Empty decoded BrowseComp question/answer on row {index}")
-            result.append({"id": f"browsecomp:{index}", "source_row": index,
-                           "dataset": "browsecomp", "source_split": "test", "topic": row["problem_topic"],
-                           "question": question, "answer": answer, "answer_available": True,
-                           "source_revision": settings["source_sha256"], "source_record": row})
-    if len(result) != settings["expected_rows"]:
-        raise ValueError(f"Expected {settings['expected_rows']} BrowseComp rows, found {len(result)}")
-    return result
-
-
-def download_browsecomp(settings, directory):
-    """Pin the publisher's mutable CSV URL by its independently verified SHA256."""
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    source = directory / "browse_comp_test_set.csv"
-    if not source.is_file() or file_sha256(source) != settings["source_sha256"]:
-        with urlopen(settings["url"], timeout=60) as response:
-            payload = response.read()
-        if hashlib.sha256(payload).hexdigest() != settings["source_sha256"]:
-            raise ValueError("Official BrowseComp release checksum changed; review the release before updating its pin")
-        save_bytes(source, payload)
-    records = read_browsecomp(source, settings)
-    prepared = directory / "questions.jsonl"
-    write_jsonl(prepared, records)
-    manifest = {"format_version": 2, "name": "browsecomp", "split": "test",
-                "source_url": settings["url"], "source_revision": settings["source_sha256"],
-                "decoder_reference": settings["decoder_reference"],
-                "source_files": {source.name: file_sha256(source)},
-                "records_file": prepared.name, "records_sha256": file_sha256(prepared),
-                "record_count": len(records), "official_training_split": False,
-                "prepared_at_utc": datetime.now(timezone.utc).isoformat()}
-    save_json(directory / "manifest.json", manifest)
-    return manifest
-
-
-def read_gaia_metadata(path, settings, split, raw_directory):
-    """Normalize the official Parquet table without executing dataset-supplied code.
-
-    Test answers are hidden by the publisher: represent them as unavailable and
-    keep the original placeholder in source_record. Attachments stay on disk as
-    inert assets; downloading a .py or archive never executes or extracts it.
-    Attachment-free is a mechanical file filter, not the literature's curated
-    text-only list; that list is the `text103` subset (`gaia_subset`).
-    """
-    import pyarrow.parquet as parquet
-
-    rows = parquet.read_table(path).to_pylist()
-    if len(rows) != settings["split_counts"][split]:
-        raise ValueError(f"GAIA {split}: expected {settings['split_counts'][split]} rows, found {len(rows)}")
-    records, seen = [], set()
-    for row in rows:
-        if not {"task_id", "Question", "Level", "Final answer", "file_name"}.issubset(row):
-            raise ValueError("GAIA metadata lacks required official columns")
-        task_id, question = row["task_id"], row["Question"]
-        if not isinstance(task_id, str) or not task_id or task_id in seen or not isinstance(question, str) or not question.strip():
-            raise ValueError("GAIA metadata contains an invalid or duplicate task")
-        seen.add(task_id)
-        answer = row["Final answer"] if split == "validation" else None
-        if split == "validation" and (not isinstance(answer, str) or not answer.strip() or answer.strip() == "?"):
-            raise ValueError(f"GAIA validation answer is unavailable for {task_id}")
-        filename = row.get("file_name") or ""
-        if not isinstance(filename, str) or (filename and (Path(filename).name != filename or filename in (".", ".."))):
-            raise ValueError(f"Unsafe GAIA attachment name for {task_id}")
-        attachment = f"{settings['release']}/{split}/{filename}" if filename else None
-        if attachment and not (Path(raw_directory) / attachment).is_file():
-            raise ValueError(f"Missing GAIA attachment for {task_id}: {attachment}")
-        records.append({"id": f"gaia:{task_id}", "source_id": task_id, "dataset": "gaia",
-                        "source_split": split, "source_revision": settings["revision"],
-                        "question": question, "answer": answer, "answer_available": split == "validation",
-                        "level": str(row["Level"]), "attachment": "raw/" + attachment if attachment else None,
-                        "attachment_free": not bool(filename), "source_record": row})
-    return records
-
-
-def download_gaia(settings, directory):
-    """Download the gated official release with the active Hub credential.
-
-    Keep both official splits and every attachment referenced by the release.
-    Credentials are supplied by the environment or Hub login, never written to
-    manifests. The dataset's own gate must be accepted on Hugging Face first.
-    """
-    from huggingface_hub import HfApi, get_token, snapshot_download
-    from huggingface_hub.errors import HfHubHTTPError
-
-    token = get_token()
-    if not token:
-        raise ValueError("Set HF_TOKEN or run hf auth login after accepting access at https://huggingface.co/datasets/gaia-benchmark/GAIA")
-    if not re.fullmatch(r"[0-9a-f]{40}", settings["revision"]):
-        raise ValueError("GAIA revision must be a full immutable Hugging Face commit")
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    raw = directory / "raw"
-    try:
-        info = HfApi().dataset_info(settings["repo_id"], revision=settings["revision"], token=token)
-        files = [entry.rfilename for entry in info.siblings if entry.rfilename == "README.md" or
-                 any(entry.rfilename.startswith(f"{settings['release']}/{split}/") and
-                     (not Path(entry.rfilename).name.startswith("metadata.") or Path(entry.rfilename).name == "metadata.parquet")
-                     for split in settings["split_counts"])]
-        if any(Path(name).is_absolute() or ".." in Path(name).parts for name in files):
-            raise ValueError("GAIA release contains an unsafe relative path")
-        snapshot_download(repo_id=settings["repo_id"], repo_type="dataset", revision=settings["revision"],
-                          allow_patterns=files, local_dir=raw, token=token)
-    except HfHubHTTPError as error:
-        status = getattr(getattr(error, "response", None), "status_code", None)
-        advice = "Check your read token and GAIA access." if status in (401, 403) else "Retry the download or check the pinned release."
-        raise ValueError(f"Official GAIA download failed (HTTP {status}). {advice}") from None
-    splits, records = {}, {}
-    for split in settings["split_counts"]:
-        records[split] = read_gaia_metadata(raw / settings["release"] / split / "metadata.parquet", settings, split, raw)
-        prepared = directory / f"questions-{split}.jsonl"
-        write_jsonl(prepared, records[split])
-        splits[split] = {"records_file": prepared.name, "records_sha256": file_sha256(prepared),
-                         "record_count": len(records[split]), "answers_available": split == "validation",
-                         "attachment_free_count": sum(row["attachment_free"] for row in records[split])}
-    source_files = {f"raw/{name}": file_sha256(raw / name) for name in sorted(files)}
-    for name, subset in settings["subsets"].items():
-        # A published task list, pinned by commit URL and checksum like the BrowseComp CSV.
-        path = directory / f"{name}.json"
-        if not path.is_file() or file_sha256(path) != subset["sha256"]:
-            with urlopen(subset["url"], timeout=60) as response:
-                payload = response.read()
-            if hashlib.sha256(payload).hexdigest() != subset["sha256"]:
-                raise ValueError(f"The GAIA {name} list changed at its source; review it before updating its pin")
-            save_bytes(path, payload)
-        gaia_subset(records[subset["split"]], path, subset)
-        source_files[path.name] = file_sha256(path)
-    manifest = {"format_version": 2, "name": "gaia", "repo_id": settings["repo_id"],
-                "revision": settings["revision"], "release": settings["release"], "splits": splits,
-                "subsets": sorted(settings["subsets"]), "source_files": source_files,
-                "official_training_split": False, "redistribution": "Private or gated storage only; see official dataset card",
-                "prepared_at_utc": datetime.now(timezone.utc).isoformat()}
-    save_json(directory / "manifest.json", manifest)
-    return manifest
-
-
-def gaia_subset(records, path, subset):
-    """The tasks of a published GAIA list (a JSON list of GAIA rows with `task_id`), in official order.
-
-    `text103` is the text-only validation list released with WebThinker, which most search-agent
-    papers report as "GAIA". Every listed task must be in the split and have no attachment.
-    """
-    raw = Path(path).read_bytes()
-    if hashlib.sha256(raw).hexdigest() != subset["sha256"]:
-        raise ValueError("GAIA subset checksum differs from its release")
-    rows = json.loads(raw)
-    listed = {row["task_id"] for row in rows}
-    if len(rows) != len(listed):
-        raise ValueError("Duplicate GAIA subset ID")
-    chosen = [record for record in records if record["source_id"] in listed]
-    if len(listed) != subset["count"] or len(chosen) != subset["count"] or any(record["attachment"] for record in chosen):
-        raise ValueError(f"{Path(path).name} must list {subset['count']} attachment-free GAIA {subset['split']} tasks")
-    if dict(Counter(str(r["level"]) for r in chosen)) != subset["levels"]:
-        raise ValueError("Unexpected GAIA text103 level counts")
-    return chosen
-
-
 NON_ENGLISH_SCRIPT_RE = re.compile(
     r"[\u0400-\u052f\u0590-\u08ff\u0900-\u109f\u1700-\u17ff\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]"
 )
 
 
-def stratify_deepforge_records(records, settings):
-    """Deterministically stratify strict-English DeepForge records across depths 1..4."""
-    schedule = [int(depth) for depth in settings["depth_schedule"]]
-    if not schedule or any(depth not in (1, 2, 3, 4) for depth in schedule):
-        raise ValueError("DeepForge depth_schedule must be a non-empty list of depths in 1..4")
-    schedule_counts = Counter(schedule)
-    by_depth = {1: [], 2: [], 3: [], 4: []}
-    for row in sorted(records, key=lambda item: int(item["source_row"])):
-        by_depth[int(row["depth"])].append({**row, "source_split": "train"})
-    actual_depths = {str(depth): len(by_depth[depth]) for depth in (1, 2, 3, 4)}
-    if actual_depths != settings["depth_counts"]:
-        raise ValueError(f"DeepForge strict-English depth counts {actual_depths} differ from pinned {settings['depth_counts']}")
-    rng = random.Random(settings["stratification_seed"])
-    for depth in (1, 2, 3, 4):
-        rng.shuffle(by_depth[depth])
-    cursors = {1: 0, 2: 0, 3: 0, 4: 0}
-    full_blocks = min(
-        len(by_depth[depth]) // count
-        for depth, count in schedule_counts.items()
-        if count > 0
-    )
-    train_records = []
-    for _ in range(full_blocks):
-        for depth in schedule:
-            item = dict(by_depth[depth][cursors[depth]])
-            item["stratified_index"] = len(train_records)
-            train_records.append(item)
-            cursors[depth] += 1
-    stratified_prefix_rows = len(train_records)
-    if "stratified_prefix_rows" in settings and stratified_prefix_rows != settings["stratified_prefix_rows"]:
-        raise ValueError(f"Expected {settings['stratified_prefix_rows']} stratified prefix rows, built {stratified_prefix_rows}")
-    active_depths = [depth for depth in (1, 2, 3, 4) if schedule_counts[depth] > 0]
-    while any(cursors[depth] < len(by_depth[depth]) for depth in active_depths):
-        for depth in schedule:
-            if cursors[depth] < len(by_depth[depth]):
-                item = dict(by_depth[depth][cursors[depth]])
-                item["stratified_index"] = len(train_records)
-                train_records.append(item)
-                cursors[depth] += 1
-    for depth in (1, 2, 3, 4):
-        while cursors[depth] < len(by_depth[depth]):
-            item = dict(by_depth[depth][cursors[depth]])
-            item["stratified_index"] = len(train_records)
-            train_records.append(item)
-            cursors[depth] += 1
-    if len(train_records) != settings["expected_rows"]:
-        raise ValueError(f"Expected {settings['expected_rows']} strict-English DeepForge rows, built {len(train_records)}")
-    return train_records, {"depth_counts": actual_depths, "stratified_prefix_rows": stratified_prefix_rows}
+# Sentences MiroVerse appends to some questions (774 of the kept ones). The agent is asked for no
+# answer format and the judge reads free text, so a question keeps only its content and the record
+# keeps the original beside it.
+FORMAT_INSTRUCTIONS = (
+    "You should follow the format instruction in the requestion strictly and wrap the final answer in \\boxed{}.",
+    "The answer must be suitable for wrapping in \\boxed{}.",
+)
 
 
-def read_deepforge(path, settings):
-    """Normalize OffSeeker/DeepForge QA and build the stratified English training pool.
-
-    The upstream repository (OffSeeker/DeepForge) bundles deepforge-qa.jsonl (~66K QA
-    pairs), deepforge-sft.jsonl, and deepforge-dpo.jsonl into a single root directory
-    with incompatible schemas, which causes Hugging Face's default dataset builder to
-    fail with a cast error. Reading deepforge-qa.jsonl directly from its pinned commit
-    bypasses that schema conflict while preserving every release row.
-
-    Language filtering:
-        OffSeeker synthesized tasks across both English and Chinese web graphs. Some
-        rows have English question/answer text translated from Chinese entity graphs
-        or Chinese scraped web properties (`extra_info.entity_dict`), which cannot be
-        resolved reliably through English search queries alone. A record is admitted
-        to the strict English training pool (`language == "en"`) only when zero CJK,
-        Cyrillic, Arabic, Indic, or Thai script characters appear in `question`,
-        `answer`, `original_question`, `entity`, `extra_info.transition_path`, or any
-        scraped property string in `extra_info.entity_dict`.
-
-    One question per seed entity:
-        Rows whose seed `entity` matches after NFKC normalization and casefolding, ignoring
-        punctuation and spacing ("Korea's Got Talent" = "Korea’s Got Talent"), start from
-        the same graph node. Only the first by source row enters the pool, so no two index
-        ranges of it (SFT collection, RL) share a seed entity, and neither stage needs an
-        exclusion list.
-
-    Depth stratification:
-        Within each depth bucket (1..4), questions are deterministically shuffled using
-        `stratification_seed` and interleaved using the 20-row `depth_schedule` (SSPO's
-        15 : 35 : 35 : 15 ratio), so that any contiguous `offset`/`limit` slice has the
-        same depth mix. Depth labels the synthesis path, not how hard a question is for a
-        given model. The interleaved prefix ends when the scarcest depth runs out
-        (`stratified_prefix_rows`); the remaining rows continue the pattern without it.
-
-    Compact task payload:
-        The raw `extra_info.entity_dict` (~7 KB of scraped entity descriptions per row)
-        remains on disk in `deepforge-qa.jsonl` and is intentionally omitted from the
-        per-question task dict so episode checkpoints and `turns.jsonl` stay compact
-        and never carry unredacted synthesis graph dumps.
-    """
-    required = {"question", "answer", "original_question", "entity", "depth", "extra_info", "source"}
-    all_records, strict_en_records, seen_questions, language_counts = [], [], set(), Counter()
-    with Path(path).open(encoding="utf-8") as handle:
-        for index, line in enumerate(handle):
-            if not line.strip():
-                raise ValueError(f"Blank line in DeepForge source at row {index}")
-            row = json.loads(line)
-            if not isinstance(row, dict) or not required.issubset(row):
-                raise ValueError(f"DeepForge row {index} is missing required columns")
-            question = str(row["question"] or "").strip()
-            answer = str(row["answer"] or "").strip()
-            original_question = str(row["original_question"] or "").strip()
-            entity = str(row["entity"] or "").strip()
-            depth = row["depth"]
-            extra = row["extra_info"]
-            if not question or not answer or not original_question or not entity:
-                raise ValueError(f"Empty question, answer, original_question, or entity on DeepForge row {index}")
-            if type(depth) is not int or depth not in (1, 2, 3, 4):
-                raise ValueError(f"Invalid DeepForge depth on row {index}: {depth!r}")
-            if question in seen_questions:
-                raise ValueError(f"Duplicate DeepForge question on row {index}")
-            seen_questions.add(question)
-            if not isinstance(extra, dict) or not isinstance(extra.get("transition_path"), list) or not isinstance(extra.get("entity_dict"), dict):
-                raise ValueError(f"Invalid DeepForge extra_info structure on row {index}")
-            transition_path = [str(node) for node in extra["transition_path"]]
-            entity_dict = extra["entity_dict"]
-            properties_text = " ".join(
-                " ".join(str(prop) for prop in info.get("properties", []))
-                for info in entity_dict.values() if isinstance(info, dict)
-            )
-            qa_text = f"{question} {answer} {original_question}"
-            graph_text = f"{entity} {' '.join(transition_path)} {properties_text}"
-            if NON_ENGLISH_SCRIPT_RE.search(qa_text):
-                language = "non_en"
-            elif NON_ENGLISH_SCRIPT_RE.search(graph_text):
-                language = "en_bilingual_graph"
-            else:
-                language = "en"
-            language_counts[language] += 1
-            base_record = {
-                "id": f"deepforge:{index}",
-                "source_row": index,
-                "dataset": "deepforge",
-                "source_split": "all",
-                "source_revision": settings["revision"],
-                "question": question,
-                "answer": answer,
-                "answer_available": True,
-                "original_question": original_question,
-                "entity": entity,
-                "depth": depth,
-                "language": language,
-                "transition_path": transition_path,
-                "entity_count": len(entity_dict),
-            }
-            all_records.append(base_record)
-            if language == "en":
-                strict_en_records.append({**base_record, "source_split": "train"})
-    if len(all_records) != settings["raw_expected_rows"]:
-        raise ValueError(f"Expected {settings['raw_expected_rows']} raw DeepForge rows, found {len(all_records)}")
-    seeds, pool = set(), []
-    for record in strict_en_records:
-        seed = " ".join(re.sub(r"[^\w\s]", " ", unicodedata.normalize("NFKC", record["entity"]).casefold()).split())
-        if seed not in seeds:
-            seeds.add(seed)
-            pool.append(record)
-    train_records, stats = stratify_deepforge_records(pool, settings)
-    return train_records, all_records, {"language_counts": dict(language_counts),
-                                        "seed_entity_duplicates": len(strict_en_records) - len(pool), **stats}
-
-
-def download_deepforge(settings, directory):
-    """Download deepforge-qa.jsonl from its pinned commit and write stratified splits.
-
-    Use hf_hub_download on the specific JSONL file rather than datasets.load_dataset
-    so the sibling SFT and DPO files are neither downloaded nor schema-merged. If the
-    raw file already exists on disk with its pinned SHA256, reuse it without a
-    redundant 477 MB network transfer.
-    """
-    if settings["name"] != "deepforge":
-        raise ValueError("Expected deepforge dataset settings")
-    if not re.fullmatch(r"[0-9a-f]{40}", settings["revision"]):
-        raise ValueError("DeepForge revision must be a full 40-character Hugging Face commit hash")
-    directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-    source = directory / settings["filename"]
-    readme = directory / "README.md"
-    if not source.is_file() or file_sha256(source) != settings["source_sha256"] or not readme.is_file():
-        from huggingface_hub import hf_hub_download
-
-        for filename in (settings["filename"], "README.md"):
-            hf_hub_download(
-                repo_id=settings["repo_id"],
-                repo_type="dataset",
-                revision=settings["revision"],
-                filename=filename,
-                local_dir=directory,
-                token=os.environ.get("HF_TOKEN") or False,
-            )
-    if file_sha256(source) != settings["source_sha256"]:
-        raise ValueError("Downloaded DeepForge source SHA256 differs from its pinned checksum")
-    train_records, all_records, stats = read_deepforge(source, settings)
-    prepared_train = directory / "questions.jsonl"
-    prepared_all = directory / "questions-all.jsonl"
-    write_jsonl(prepared_train, train_records)
-    write_jsonl(prepared_all, all_records)
-    splits = {
-        "train": {
-            "records_file": prepared_train.name,
-            "records_sha256": file_sha256(prepared_train),
-            "record_count": len(train_records),
-            "answers_available": True,
-            "stratified_prefix_rows": stats["stratified_prefix_rows"],
-            "depth_counts": stats["depth_counts"],
-            "seed_entity_duplicates": stats["seed_entity_duplicates"],
-        },
-        "all": {
-            "records_file": prepared_all.name,
-            "records_sha256": file_sha256(prepared_all),
-            "record_count": len(all_records),
-            "answers_available": True,
-            "language_counts": stats["language_counts"],
-        },
-    }
-    manifest = {
-        "format_version": 2,
-        "name": "deepforge",
-        "repo_id": settings["repo_id"],
-        "revision": settings["revision"],
-        "split": "train",
-        "source_files": {
-            source.name: file_sha256(source),
-            readme.name: file_sha256(readme),
-        },
-        "records_file": prepared_train.name,
-        "records_sha256": splits["train"]["records_sha256"],
-        "record_count": len(train_records),
-        "raw_record_count": len(all_records),
-        "stratification_seed": settings["stratification_seed"],
-        "depth_schedule": list(settings["depth_schedule"]),
-        "stratified_prefix_rows": stats["stratified_prefix_rows"],
-        "depth_counts": stats["depth_counts"],
-        "seed_entity_duplicates": stats["seed_entity_duplicates"],
-        "language_counts": stats["language_counts"],
-        "splits": splits,
-        "official_training_split": True,
-        "prepared_at_utc": datetime.now(timezone.utc).isoformat(),
-    }
-    save_json(directory / "manifest.json", manifest)
-    return manifest
+def strip_format_instruction(question):
+    for sentence in FORMAT_INSTRUCTIONS:
+        if question.endswith(sentence):
+            return question[:-len(sentence)].rstrip()
+    return question
 
 
 def strip_boxed(answer):
@@ -716,19 +333,23 @@ def read_openresearcher(path, settings):
         non-empty, unblocked HTTP(S) gold document guarantees every training question in both SFT
         and RL is solvable inside the offline 500K-document corpus. Query 4609 is excluded for
         5-gram overlap with BrowseComp.
+
+    The question drops a trailing `\\boxed{}` instruction (`FORMAT_INSTRUCTIONS`); the record keeps the
+    original in `question_original`, and duplicates are found on the question as the agent sees it.
     """
     import pyarrow.parquet as pq
-    from tools import blocked_source, public_url
+    from tools import public_url
 
     excluded = {int(qid) for qid in settings.get("excluded_query_ids", [])}
     max_words = int(settings["max_answer_words"])
-    blocked = settings["blocked"]
+    blocked = blocked_rules()
     pf = pq.ParquetFile(path)
     all_records, eligible, seen_questions, filter_counts = [], [], set(), Counter()
     for batch in pf.iter_batches(batch_size=512):
         for row in batch.to_pylist():
             qid = int(row["query_id"])
-            question = (row.get("query") or "").strip()
+            original = (row.get("query") or "").strip()
+            question = strip_format_instruction(original)
             answer = strip_boxed(row.get("answer"))
             pass_rate = float(row.get("pass_rate") or 0.0)
             tier = 1 if pass_rate == 0.0 else 2 if pass_rate <= 0.4 else 3 if pass_rate <= 0.8 else 4
@@ -767,6 +388,8 @@ def read_openresearcher(path, settings):
                 "gold_doc_count": len(valid_gds),
                 "filter_status": status,
             }
+            if question != original:
+                record["question_original"] = original
             all_records.append(record)
             if status == "kept":
                 eligible.append({**record, "source_split": "train"})
@@ -993,9 +616,6 @@ def download_dataset(settings, directory):
         "browsecomp_plus": download_browsecomp_plus,
         "dr_tulu2_finance": download_dr_tulu2_finance,
         "frames": download_frames,
-        "browsecomp": download_browsecomp,
-        "gaia": download_gaia,
-        "deepforge": download_deepforge,
     }
     if settings["name"] not in adapters:
         raise ValueError(f"Unsupported dataset: {settings['name']}")
@@ -1008,8 +628,7 @@ def load_dataset(settings, directory, split=None, subset=None):
     `download` verifies every source against its pinned checksum, and the prepared counts against
     their pins, once. Loading compares the prepared manifest with the configured release (and
     stratification settings), which catches a stale preparation without re-hashing the sources on
-    every run. A subset is defined in the dataset registry: a published GAIA task list, or the
-    fixed IDs of a development panel (`dev50`).
+    every run. A subset is defined in the dataset registry: the fixed IDs of a development panel (`dev50`).
     """
     # Merge canonical registry pins so experiment configs do not need to duplicate every split constant.
     settings = {**dataset_settings(settings["name"]), **settings}
@@ -1026,11 +645,7 @@ def load_dataset(settings, directory, split=None, subset=None):
                                   "max_answer_words": settings.get("max_answer_words")},
                "browsecomp_plus": {"revision": settings.get("revision")},
                "dr_tulu2_finance": {"revision": settings.get("revision")},
-               "frames": {"revision": settings.get("revision")},
-               "gaia": {"revision": settings.get("revision"), "release": settings.get("release")},
-               "browsecomp": {"source_revision": settings.get("source_sha256")},
-               "deepforge": {"revision": settings.get("revision"), "stratification_seed": settings.get("stratification_seed"),
-                             "depth_schedule": list(settings.get("depth_schedule", []))}}[name]
+               "frames": {"revision": settings.get("revision")}}[name]
     if manifest.get("format_version") != 2 or manifest.get("name") != name or any(manifest.get(k) != v for k, v in release.items()):
         raise ValueError(f"Prepared {name} differs from the configured release; download it again")
     entry = manifest["splits"].get(split) if "splits" in manifest else (manifest if split == manifest["split"] else None)
@@ -1044,9 +659,7 @@ def load_dataset(settings, directory, split=None, subset=None):
                 records.append(json.loads(line))
     if len(records) != entry["record_count"] or digest.hexdigest() != entry["records_sha256"]:
         raise ValueError(f"Prepared {name} {split} differs from its manifest; download it again")
-    if spec and "ids" in spec:
+    if spec:
         by_id = {r["id"]: r for r in records}
         records = [by_id[q] for q in spec["ids"]]
-    elif spec:
-        records = gaia_subset(records, directory / f"{subset}.json", spec)
     return records, manifest

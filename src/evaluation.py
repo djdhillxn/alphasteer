@@ -20,12 +20,10 @@ from grading import MODEL_FAILURES, SCORER, Judge, grade_run, grading_summary, b
 
 ROOT = Path(__file__).resolve().parents[1]
 # The task field each benchmark's accuracy is broken down by (a FRAMES question lists several reasoning types).
-BREAKDOWN = {"frames": "reasoning_types", "gaia": "level", "browsecomp": "topic",
-             "browsecomp_plus": "topic", "dr_tulu2_finance": "category"}
-PAPER_HEADERS = {"browsecomp-plus": "BrowseComp-Plus", "finance": "DR-Finance", "frames": "FRAMES",
-                 "browsecomp": "BrowseComp-EN", "gaia": "GAIA-103"}
+BREAKDOWN = {"frames": "reasoning_types", "browsecomp_plus": "topic", "dr_tulu2_finance": "category"}
+PAPER_HEADERS = {"browsecomp-plus": "BrowseComp-Plus", "finance": "DR-Finance", "frames": "FRAMES"}
 BEHAVIOUR = ("tool_calls", "search_queries", "browses", "blocked", "turns", "generated_tokens", "context_tokens",
-             "cache_hits", "cache_requests", "reader_chunks", "reader_cache_misses", "search_cache_misses")
+             "cache_hits", "cache_requests", "excerpt_cache_misses", "search_cache_misses")
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +275,7 @@ def interval(values, bootstrap):
         return None
     values = torch.tensor(values, dtype=torch.float64)
     generator = torch.Generator().manual_seed(bootstrap["seed"])
-    # Bound temporary memory for the full BrowseComp population.
+    # Bound temporary memory: 256 resamples at a time.
     batches = []
     for start in range(0, bootstrap["resamples"], 256):
         size = min(256, bootstrap["resamples"] - start)
@@ -336,7 +334,7 @@ def measure(table, window, bootstrap):
 
 
 def breakdown(table, scores, dataset):
-    """Avg@k per group of questions: FRAMES reasoning type, GAIA level, BrowseComp topic."""
+    """Avg@k per group of questions: FRAMES reasoning type, BrowseComp-Plus topic, finance category."""
     groups = defaultdict(list)
     for question_id, task, _ in table:
         for label in str(task[BREAKDOWN[dataset]]).split("|"):
@@ -388,7 +386,7 @@ def inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap):
         settings = load_json(grade_config)
         effective["judge"] = protocol(settings)["judge"]
     expected_protocol = protocol(reference)
-    environments = [{"reader": s.get("reader"), "cache": s.get("tool_cache"), "harness": s.get("harness_sha256")}
+    environments = [{"tools": s.get("tools"), "cache": s.get("tool_cache"), "harness": s.get("harness_sha256")}
                     for s in sessions]
     identities = [s.get("weights_sha256", config["models"]["student_revision"]) for s in sessions]
     parents = [s.get("lineage") for s in sessions]

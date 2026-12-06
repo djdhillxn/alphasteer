@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 from corpus import corpus_settings
 from data import json_sha256, weights_identity, load_dataset, load_json, read_jsonl, write_jsonl, save_json, save_provenance
 from selection import TOP_K, student_support, support_args
-from tools import InfrastructureError, REQUIRED_ENV, READER_PROMPT, TOOL_SCHEMAS, WebTools, local_corpus_url, parse_call, request_with_retries
+from tools import EXCERPT_METHOD, InfrastructureError, TOOL_SCHEMAS, WebTools, local_corpus_url, parse_call, request_with_retries
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -581,9 +581,8 @@ def plan(config):
               "corpus": config["tools"]["corpus"], "corpus_url": config["tools"]["corpus_url"],
               "questions": len(records), "first_question": records[0]["id"] if records else None,
               "attempts_per_question": config["baseline"]["attempts"], "workers": config["baseline"]["workers"],
-              "endpoint": config["inference"]["base_url"],
-              "required_environment": {name: bool(os.environ.get(name)) for name in REQUIRED_ENV}}
-    for key in ("depth", "tier", "level", "topic", "category"):
+              "endpoint": config["inference"]["base_url"]}
+    for key in ("tier", "topic", "category"):
         if records and key in records[0]:
             result[key + "_counts"] = dict(sorted(Counter(str(record[key]) for record in records).items()))
     return result
@@ -600,9 +599,8 @@ def episode_row(question_id, attempt, record):
                len(last["prompt_token_ids"]) + len(last["choices"][0]["token_ids"]) if last else 0)
     refs = [ref for result in results for ref in result.get("cache", [])]
     return {"cache_hits": sum(ref["cache_hit"] for ref in refs), "cache_requests": len(refs),
-            "reader_cache_misses": sum(r.get("kind") == "reader" and not r["cache_hit"] for r in refs),
+            "excerpt_cache_misses": sum(r.get("kind") == "excerpt" and not r["cache_hit"] for r in refs),
             "search_cache_misses": sum(r.get("kind") == "search" and not r["cache_hit"] for r in refs),
-            "reader_chunks": sum(r.get("reader_chunks", 0) for r in results),
             "provider_error": (record.get("error") or {}).get("service"), "seconds": record.get("seconds"),
             "question_id": question_id, "attempt": attempt, "retry": record["retry"], "status": record["status"],
             "turns": len(record["turns"]), "tool_calls": record["tool_calls"], "search_queries": record["search_queries"],
@@ -668,7 +666,7 @@ def summarize(directory):
     started = [row for row in rows if row["retry"] is not None]
     summary = {"planned_attempts": len(rows), "statuses": dict(statuses), "answered": statuses["answered"],
                **{key: sum(row[key] for row in started) for key in ("generated_tokens", "tool_calls", "search_queries", "browses", "blocked",
-                                                                      "reader_chunks", "reader_cache_misses", "search_cache_misses")},
+                                                                      "excerpt_cache_misses", "search_cache_misses")},
                "updated_at_utc": utc_now()}
     write_jsonl(directory / "index.jsonl", rows)
     save_json(directory / "summary.json", summary)
@@ -701,14 +699,14 @@ def run_baseline(config, directory, resume, tool_cache=None):
             student = Student(config, directory)
             cache = Path(tool_cache or directory / "tool_cache").resolve()
             web = WebTools(config["tools"], cache)
-            identity = {"harness_sha256": json_sha256([FINAL_STEP, TOOL_SCHEMAS, READER_PROMPT, "question-attempt-turn-seed-v1"])}
+            identity = {"harness_sha256": json_sha256([FINAL_STEP, TOOL_SCHEMAS, EXCERPT_METHOD, "question-attempt-turn-seed-v1"])}
             if "evaluation" in config and checkpoint_path(config["models"]):
                 weights = Path(checkpoint_path(config["models"]))
                 identity["weights_sha256"] = weights_identity(weights)
                 path = (weights.parents[1] / "lineage.json" if config["evaluation"].get("parent")
                         else weights / "training_lineage.json")
                 identity["lineage"] = load_json(path) if path.is_file() else None
-            save_provenance(directory, "baseline", {"student_server": student.identity, "reader": web.identity,
+            save_provenance(directory, "baseline", {"student_server": student.identity, "tools": web.identity,
                                                     "tool_cache": str(cache), **identity})
             by_id = {task["id"]: task for task in tasks}
             jobs = [(by_id[row["question_id"]], row["attempt"], 0 if row["retry"] is None else row["retry"] + 1)

@@ -25,7 +25,7 @@ alphasteer:
   rollout_retries: 2                    # restarts of a trajectory after a tool-provider failure
   student_server: null                  # live synchronized rollout policy for top-20 scoring
   teacher_router: null                  # set at start-up: verl's router to the Qwen3-32B server
-  teacher_timeout_seconds: 900          # teacher requests queue behind the judge on the shared server
+  teacher_timeout_seconds: 1800         # teacher requests queue behind the judge on the shared server
   mixed_rloo:
     enable_steering: true               # false runs the matched ordinary RLOO control
     verify_scoring: false               # smoke: independent teacher forcing on live selected positions
@@ -36,10 +36,10 @@ alphasteer:
 data:
   train_files: ${oc.env:PWD}/runs/rl-data/openresearcher-rl/train.parquet
   val_files: ${data.train_files}  # verl initializes this loader even with validation disabled
-  shuffle: false                        # file order: the pool is already a seeded, depth-stratified order
+  shuffle: false                        # file order: the pool is already a seeded, tier-stratified order
   train_batch_size: 32                  # questions per step; each gets rollout.n on-policy trajectories
   max_prompt_length: 2048
-  max_response_length: 16384            # generated + tool-observation tokens per trajectory
+  max_response_length: 30720            # generated + tool-observation tokens: collection's 32,768-token context less the prompt
   return_raw_chat: true                 # required by agent loops
   filter_overlong_prompts: true
   apply_chat_template_kwargs:
@@ -67,7 +67,7 @@ actor_rollout_ref:
     # steered rollouts overflow them (verl pads the batch to whole mini-batches with no-op rows).
     ppo_mini_batch_size: 16
     use_dynamic_bsz: true
-    ppo_max_token_len_per_gpu: 20480
+    ppo_max_token_len_per_gpu: 34816      # holds one whole trajectory (prompt + response)
     loss_agg_mode: token-mean           # every student token in the batch weighs the same (teacher turns: own term)
     clip_ratio_low: 0.2
     clip_ratio_high: 0.28
@@ -79,7 +79,7 @@ actor_rollout_ref:
   rollout:
     name: vllm
     logprobs_mode: raw_logprobs
-    max_model_len: 20480                  # scoring prefill needs one extra output position
+    max_model_len: 34816                  # scoring prefill needs one extra output position
     mode: async
     n: 4                                # on-policy trajectories per question; an all-fail group adds its steered ones
     temperature: 1.0                    # raw policy: the importance weights compare like with like
@@ -112,7 +112,7 @@ reward:
       base_config: configs/openresearcher.json
   reward_model:
     # The Qwen3-32B judge, served by verl on its own GPU; each trajectory is judged as it finishes.
-    # Steered groups also send it teacher scoring (prompts up to ~18K tokens) and teacher turns.
+    # Steered groups also send it teacher scoring (prompts up to a whole 32,768-token trajectory) and teacher turns.
     enable: true
     enable_resource_pool: true
     n_gpus_per_node: 1
@@ -123,8 +123,8 @@ reward:
       tensor_model_parallel_size: 1
       gpu_memory_utilization: 0.9
       enforce_eager: false              # CUDA graphs: teacher turns are long generations
-      max_model_len: 36864              # as the collection teacher/judge server
-      prompt_length: 28672
+      max_model_len: 40960              # as the collection teacher/judge server; Qwen3-32B's max_position_embeddings
+      prompt_length: 32768              # a whole trajectory, so a teacher turn keeps all of response_length
       logprobs_mode: raw_logprobs
       response_length: 8192
 

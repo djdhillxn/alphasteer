@@ -246,7 +246,7 @@ def prepare_sft_data(config):
                                        **{name: totals[f"teacher_{name}_tokens"] for name in ("scoring", "prompt", "completion")}},
                     "steering": {run: item["summary"] for run, item in snapshot.items()},
                     "turns": dict(sorted(Counter(r["source"]["turn"] for r in records).items())),
-                    "depths": dict(sorted(Counter(str(r["task"].get("depth")) for r in records).items())),
+                    "tiers": dict(sorted(Counter(str(r["task"]["tier"]) for r in records).items())),
                     "target_tokens": spread([len(r["response_token_ids"]) for r in records]),
                     "context_tokens": spread([len(r["prompt_token_ids"]) for r in records]),
                     "max_sequence_tokens": max((len(r["prompt_token_ids"]) + len(r["response_token_ids"]) for r in records), default=0),

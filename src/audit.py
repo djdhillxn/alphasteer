@@ -2,18 +2,16 @@
 
 import random
 import re
-import string
 from collections import Counter
 
 from agent import frozen_episode
-from data import dataset_settings, json_sha256, load_dataset, file_sha256, load_json, write_jsonl, save_json
+from data import blocked_rules, blocked_source, dataset_settings, json_sha256, load_dataset, file_sha256, load_json, write_jsonl, save_json
 from evaluation import ROOT, attempt_rows, eval_report, report_root, run_paths
 from grading import SCORER, Judge
-from tools import blocked_source
 
 
 # Second scorers. The headline is always the BrowseComp grader (grading.GRADER_TEMPLATE), which is
-# BrowseComp's own, so BrowseComp's headline is checked only by the human review. FRAMES's
+# BrowseComp's own, so BrowseComp-Plus's headline is checked only by the human review. FRAMES's
 # autorater asks whether the response contains the ground truth (Krishna et al., 2024), a looser
 # criterion than the grader's; FRAMES_TEMPLATE states it in the grader's format and fields.
 FRAMES_TEMPLATE = """Decide whether the following [response] to [question] contains the [correct_answer] below. Do not focus on exact wording: decide whether the meaning and the vital facts of the [correct_answer] are present in the [response]. Do not solve the question.
@@ -32,42 +30,10 @@ correct: Answer 'yes' if they are present, 'no' otherwise.
 
 confidence: The confidence score stated in the [response]. Put 100 if there is none."""
 SCORERS = {
-    "browsecomp": "blind human review pending",
     "browsecomp_plus": "blind human review pending",
     "frames": "FRAMES containment criterion in the grader's format",
     "dr_tulu2_finance": "Finance numeric/unit normalization with final-line extraction v1",
-    "gaia": "GAIA normalization with final-line extraction v1",
 }
-
-
-def gaia_match(answer, reference):
-    """GAIA leaderboard question_scorer semantics. Apply extraction before seeing the reference."""
-    def numeric(value):
-        try:
-            return float(value)
-        except ValueError:
-            return None
-
-    def normalize(value, punctuation):
-        value = "".join(value.lower().split())
-        return value.translate(str.maketrans("", "", string.punctuation)) if punctuation else value
-
-    def matches(value, gold, punctuation):
-        number = numeric(gold)
-        if number is not None:
-            parsed = numeric(re.sub(r"[$%,]", "", value))
-            return (float("inf") if parsed is None else parsed) == number
-        return normalize(value, punctuation) == normalize(gold, punctuation)
-
-    lines = [s.strip() for s in (answer or "").splitlines() if s.strip()]
-    if not lines:
-        return False
-    marked = [m.group(1) for line in lines if (m := re.match(r"^(?:[*]{0,2})(?:final|exact) answer\s*:\s*[*]{0,2}\s*(.+)$", line, re.I))]
-    value = (marked or lines)[-1].strip().strip("*").strip()
-    if numeric(reference) is None and re.search(r"[,;]", reference):
-        values, gold = re.split(r"[,;]", value), re.split(r"[,;]", reference)
-        return len(values) == len(gold) and all(matches(v, g, False) for v, g in zip(values, gold))
-    return matches(value, reference, True)
 
 
 def finance_match(answer, reference):
@@ -122,7 +88,7 @@ def leakage(episode, rules):
 
 def audit_identity(evaluation, cell, config, pool_digest):
     return json_sha256(["audit-v2", FRAMES_TEMPLATE, SCORER, SCORERS, evaluation["audit"],
-                        config["judge"], config["seed"], config["tools"]["blocked"], pool_digest,
+                        config["judge"], config["seed"], blocked_rules(), pool_digest,
                         cell["data_sha256"], cell["verdicts_sha256"], cell["observed_scorers"], cell["protocol"],
                         cell["weights"], cell["parent"],
                         cell["episodes_sha256"]])
@@ -166,7 +132,7 @@ def audit_snapshot(evaluation, report):
     for task in pool:
         training.setdefault(normalize_question(task["question"]), set()).add(task["id"])
     del pool
-    summaries, review, key = [], [], []
+    summaries, review, key, rules = [], [], [], blocked_rules()
     for cell in report["results"]:
         if not cell["complete"]:
             continue
@@ -189,7 +155,7 @@ def audit_snapshot(evaluation, report):
             raise ValueError(f"Episodes changed while auditing {row}/{name}")
         # Identical slots across checkpoints, chosen independently of their outcomes.
         ordered = sorted(verdicts, key=lambda r: json_sha256([settings["seed"], r["question_id"], r["attempt"]]))
-        sample = ordered if dataset in ("gaia", "dr_tulu2_finance") else ordered[:settings["sample"]]
+        sample = ordered if dataset == "dr_tulu2_finance" else ordered[:settings["sample"]]
         selected = {(r["question_id"], r["attempt"]) for r in sample}
         judge, signals, flags, overlaps, labels = None, Counter(), [], set(), []
         try:
@@ -204,17 +170,15 @@ def audit_snapshot(evaluation, report):
                     overlaps.add(q)
                     if consumed is not None and not consumed.isdisjoint(training_ids):
                         consumed_overlaps.add(q)
-                hits = leakage(episode, config["tools"]["blocked"])
+                hits = leakage(episode, rules)
                 if hits:
                     flags.append([q, a, dict(hits)])
                     signals.update(hits)
                 if (q, a) not in selected:
                     continue
-                if dataset == "gaia":
-                    audit = gaia_match(answer, gold)
-                elif dataset == "dr_tulu2_finance":
+                if dataset == "dr_tulu2_finance":
                     audit = finance_match(answer, gold)
-                elif dataset in ("browsecomp", "browsecomp_plus"):
+                elif dataset == "browsecomp_plus":
                     audit = None
                 elif episode["status"] != "answered":
                     audit = False
@@ -240,7 +204,7 @@ def audit_snapshot(evaluation, report):
         disagreements = [pair for pair in independent if pair[1]["headline"] != pair[1]["audit"]]
         agreements = [pair for pair in independent if pair[1]["headline"] == pair[1]["audit"]]
         rng = random.Random(settings["seed"])
-        review_sample = labels if dataset in ("browsecomp", "browsecomp_plus") else disagreements + rng.sample(
+        review_sample = labels if dataset == "browsecomp_plus" else disagreements + rng.sample(
             agreements, min(len(agreements), settings["agreement_sample"]))
         for public, private in review_sample:
             review.append(public)

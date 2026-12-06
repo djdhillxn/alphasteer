@@ -73,8 +73,8 @@ phases:
    the eligible turns, s\* first.
 2. **Teacher.** The teacher writes s\*, calls the tools validly within the student's remaining
    budget (with one resample and a fallback to the next-ranked turn), and its tools run.
-3. **Student.** The student continues once from there (`continuations`).
-4. **Judge.** The continuation is graded; the teacher turn is accepted if it is correct.
+3. **Student.** The student continues twice from there (`continuations`).
+4. **Judge.** The continuations are graded; the teacher turn is accepted if one of them is correct.
 
 If a server goes down (a crash, or a preempted spot VM), candidates stop at the phase that needs it
 and `steer` exits with code 2: restore `serve`, `serve-teacher`, and `serve-corpus` and rerun with

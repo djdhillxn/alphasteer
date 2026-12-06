@@ -334,7 +334,7 @@ def count_usage(usage, teacher_usages, rollouts):
         for turn in record["turns"]:
             for result in turn["tool_results"]:
                 usage["rollout_search_queries"] += result.get("search_queries", 0)
-                usage["rollout_reader_chunks"] += result.get("reader_chunks", 0)
+                usage["rollout_browses"] += result["name"] == "browse"
         usage["student_rollout_tokens"] += sum(len(t["response"]["choices"][0]["token_ids"]) for t in record["turns"])
         usage["judge_tokens"] += (((record.get("grade") or {}).get("response") or {}).get("usage") or {}).get("total_tokens", 0)
 
@@ -356,12 +356,12 @@ def steering_summary(directory):
     baseline = baseline_directory(grades_dir)
     baseline_plan = load_json(baseline / "run.json")
     baseline_usage = load_json(baseline / "summary.json") if (baseline / "summary.json").is_file() else {}
-    for key in ("generated_tokens", "search_queries", "reader_chunks", "reader_cache_misses", "search_cache_misses"):
+    for key in ("generated_tokens", "search_queries", "browses", "excerpt_cache_misses", "search_cache_misses"):
         if key in baseline_usage:
             usage["baseline_" + key] = baseline_usage[key]
     usage["baseline_judge_tokens"] = upstream.get("judge_tokens", 0)
     control_usage = Counter()
-    paired_outcomes, prompt_checks, ranks, depths = Counter(), Counter(), Counter(), Counter()
+    paired_outcomes, prompt_checks, ranks, tiers = Counter(), Counter(), Counter(), Counter()
     failures, binding_limits = Counter(), Counter()
     failed = failed_trajectories(grades_dir)
     upstream_current = json_sha256(failed) == upstream["failed_index_sha256"]
@@ -394,7 +394,7 @@ def steering_summary(directory):
         if intervention:
             for result in intervention["tool_results"]:
                 usage["teacher_search_queries"] += result.get("search_queries", 0)
-                usage["teacher_reader_chunks"] += result.get("reader_chunks", 0)
+                usage["teacher_browses"] += result["name"] == "browse"
         if candidate.get("control"):
             count_usage(control_usage, [], [candidate["control"]])
         if candidate.get("phase") == "done":
@@ -405,7 +405,7 @@ def steering_summary(directory):
             binding_limits.update(candidate.get("binding_limits", []))
             if entry["accepted"]:
                 ranks[str(selection["ranked"].index(intervention["turn"]) + 1)] += 1
-                depths[str(candidate["task"]["depth"])] += 1
+                tiers[str(candidate["task"]["tier"])] += 1
             if candidate.get("control"):
                 success = candidate["continuations"][0]["grade"]["verdict"]["correct"]
                 control = candidate["control"]["grade"]["verdict"]["correct"]
@@ -419,7 +419,7 @@ def steering_summary(directory):
                "terminal_baselines": upstream["eligible_attempts"], "graded_attempts": upstream["graded_attempts"],
                "accepted_questions": unique, "accepted_per_planned_question": unique / planned if planned else None,
                "paired_first_draw": dict(paired_outcomes), "prompt_reasoning": dict(prompt_checks),
-               "accepted_by_rank": dict(ranks), "accepted_by_depth": dict(depths), "baseline_failure_status": dict(failures),
+               "accepted_by_rank": dict(ranks), "accepted_by_tier": dict(tiers), "baseline_failure_status": dict(failures),
                "baseline_binding_limits": dict(binding_limits),
                "caught_up": completed == len(rows), "failed_trajectories": len(rows), "completed": completed, "accepted": accepted,
                "acceptance_rate": accepted / completed if completed else None,
@@ -495,7 +495,7 @@ def run_steering(config, grades_dir, directory, resume):
                 web = WebTools(config["tools"], baseline / "tool_cache")
             save_provenance(directory, "steering", {
                 "servers": {name: client.identity for name, client in servers.items() if client},
-                "reader": web.identity if web else None, "tool_cache": str(baseline / "tool_cache")})
+                "tools": web.identity if web else None, "tool_cache": str(baseline / "tool_cache")})
             question_ids = load_json(baseline / "run.json")["question_ids"]
             paired_ids = set(question_ids[:config["steering"].get("paired_control_questions", 0)])
             with ThreadPoolExecutor(max_workers=config["steering"]["workers"]) as pool:

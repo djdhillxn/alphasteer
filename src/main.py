@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ACTIONS = ("download", "download-corpus", "inspect", "serve", "serve-teacher", "serve-corpus",
            "check-tools", "check-steering", "check-rl", "baseline", "grade", "steer",
            "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report", "eval-audit", "figures")
-DATASETS = ("openresearcher", "browsecomp_plus", "dr_tulu2_finance", "frames", "browsecomp", "gaia", "deepforge")
+DATASETS = ("openresearcher", "browsecomp_plus", "dr_tulu2_finance", "frames")
 CORPORA = ("openresearcher", "browsecomp_plus", "wikipedia_en", "dr_tulu2_finance")
 
 

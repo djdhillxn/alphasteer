@@ -1,4 +1,4 @@
-"""DeepForge RL data, token-level search episodes and binary judge reward for verl.
+"""OpenResearcher RL data, token-level search episodes and binary judge reward for verl.
 Group formation, credit and actor updates live in rl_trainer.py."""
 
 import asyncio
@@ -49,8 +49,7 @@ def rl_row(config, task, index):
     return {"data_source": task["dataset"], "agent_name": AGENT_NAME,
             "prompt": new_episode(config, task, attempt=0)["messages"],
             "reward_model": {"style": "model", "ground_truth": reference_answer(task)},
-            "extra_info": {"index": index, "question_id": task["id"], "depth": task.get("depth"),
-                           "tier": task.get("tier"), "question": task["question"]}}
+            "extra_info": {"index": index, "question_id": task["id"], "tier": task["tier"], "question": task["question"]}}
 
 
 def prepare_rl_data(config, output=None):
@@ -76,8 +75,7 @@ def prepare_rl_data(config, output=None):
     rows = [rl_row(base, task, index) for index, task in enumerate(tasks)]
     output.mkdir(parents=True, exist_ok=False)
     pq.write_table(pa.Table.from_pylist(rows), output / "train.parquet")
-    bucket_key = "tier" if tasks and "tier" in tasks[0] else "depth"
-    summary = {"train": {"questions": len(tasks), f"{bucket_key}_counts": dict(Counter(str(t.get(bucket_key)) for t in tasks))}}
+    summary = {"train": {"questions": len(tasks), "tier_counts": dict(sorted(Counter(str(t["tier"]) for t in tasks).items()))}}
     save_json(output / "data_manifest.json", manifest)
     save_json(output / "manifest.json", {"stage": "rl_data", "created_at_utc": utc_now(), "config": config, **summary})
     save_provenance(output, "rl_data")
@@ -340,7 +338,7 @@ class AlphaSteerAgentLoop(ToolAgentLoop):
                     self.work.update(counts)
                 state["search_queries"] += output.get("search_queries", 0)
                 self.work["search_queries"] += output.get("search_queries", 0)
-                self.work["reader_chunks"] += output.get("reader_chunks", 0)
+                self.work["browses"] += tool_call.name == "browse"
                 observation = output["observation"]
         return ToolResponse(text=json.dumps(observation, ensure_ascii=False)), 0.0, {}
 

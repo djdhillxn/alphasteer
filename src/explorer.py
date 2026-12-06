@@ -83,14 +83,14 @@ def experiment(root, name):
                 outcome = "baseline_fail" if grade.get("correct") is False else "ungraded"
             task = tasks.get(question_id, {})
             questions.append({"id": question_id, "attempt": attempt, "question": task.get("question", ""),
-                              "category": f"{task['depth']}-hop" if task.get("depth") else None, "outcome": outcome,
+                              "category": f"Tier {task['tier']}" if "tier" in task else None, "outcome": outcome,
                               "selected_turn": candidate.get("steered_turn", candidate.get("selected_turn")), "turns": candidate.get("turns"),
                               "correct": candidate.get("correct"), "total": candidate.get("total")})
     return {"id": name, "questions": questions, "counts": dict(Counter(q["outcome"] for q in questions)),
             "paths": {stage: p.relative_to(root).as_posix() if p else None for stage, p in chain.items()},
             "summaries": {stage: load_json(p / "summary.json") for stage, p in chain.items() if p and (p / "summary.json").is_file()},
             "configs": {stage: load_json(p / "config.json") for stage, p in chain.items() if p},
-            "provenance": {stage: [{key: session.get(key) for key in ("stage", "started_at_utc", "git", "servers", "reader", "student_server")}
+            "provenance": {stage: [{key: session.get(key) for key in ("stage", "started_at_utc", "git", "servers", "tools", "student_server")}
                                    for session in load_json(p / "provenance.json")]
                            for stage, p in chain.items() if p and (p / "provenance.json").is_file()}}
 

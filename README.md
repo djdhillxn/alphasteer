@@ -383,6 +383,23 @@ slots are rescored with FRAMES's own criterion (does the response contain the gr
 the grader's format, by the same judge. BrowseComp sends its fixed sample directly to blind human review. Its independent accuracy and disagreement rate remain unset until independent labels exist. For GAIA and FRAMES, the blind review includes disagreements and up to ten sampled agreements per checkpoint and benchmark. Have both reviewers label independently before opening `review_key.jsonl`. The audit distinguishes exact overlap with the DeepForge pool from overlap with documented training IDs, and flags suspicious visible evidence. Keep review files private. The paper
 table always uses the prespecified headline judge.
 
+## Figures
+
+Write the figure tables from whatever runs exist:
+
+```bash
+python src/main.py figures
+```
+
+It reads the runs named in `configs/figures.json` (steering run, SFT config, RL run and its
+TensorBoard logs, evaluation config and `eval-report`'s `report.json`). It writes to `runs/figures/`:
+- one CSV per plotted table;
+- the worked examples as TeX macros (`rescue_example.tex`, `rl_example.tex`);
+- `manifest.json`, naming every figure skipped for a missing run.
+
+The pgfplots sources are kept with the paper, not here. They plot these files once copied to their
+`data/` folder.
+
 ## Runs and provenance
 
 Every stage folder has `config.json`, `run.json` (links to its input run), the data, and

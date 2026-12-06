@@ -52,7 +52,7 @@ DYNAMICS = {"accuracy": "alphasteer/root_accuracy", "entropy": "actor/entropy", 
 ROLE_ENTROPY = {f"{name}{suffix}": f"{tag}{suffix}" for name, tag in
                 (("onpolicy", "alphasteer/entropy"), ("steered", "steered/entropy"), ("teacher_nll", "steered/teacher_nll"))
                 for suffix in ("", "_think", "_action")}
-TEX = {"\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#", "_": r"\_", "{": r"\{", "}": r"\}",
+TEX = {"\ufffd": "", "\\": r"\textbackslash{}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#", "_": r"\_", "{": r"\{", "}": r"\}",
        "~": r"\textasciitilde{}", "^": r"\textasciicircum{}", "\n": r"\nl{}", "<": r"\textless{}", ">": r"\textgreater{}"}
 
 
@@ -463,7 +463,17 @@ def rescue_example(fact, steering, grades, baseline, out):
     act = [index for index, role in enumerate(roles) if role == "action"]
 
     def shaded(indices):
-        return "".join(f"\\kltok{{{kl_level(kl[index], roles[index])}}}{{{tex(texts[index])}}}" for index in indices)
+        """\\kltok{level}{text} per token. A token's leading and trailing whitespace goes between the
+        boxes, where a line may break; a token of whitespace alone keeps a box (a newline mark or a
+        thin space) so its shade still shows."""
+        parts = []
+        for index in indices:
+            text = texts[index]
+            core = text.strip()
+            box = tex(core) if core else ("\\nl{}" if "\n" in text else "\\,")
+            parts.append((" " if text[:1].isspace() else "") + f"\\kltok{{{kl_level(kl[index], roles[index])}}}{{{box}}}"
+                         + (" " if core and text[-1:].isspace() else ""))
+        return "".join(parts)
 
     student = message_calls(choice["message"])
     teacher_message = intervention["response"]["choices"][0]["message"]
@@ -488,6 +498,7 @@ def rescue_example(fact, steering, grades, baseline, out):
     macros = {"exQuestion": example["question"], "exGold": str(example["gold"]), "exDepth": str(example["depth"]),
               "exTurn": str(turn + 1), "exTurns": str(example["turns"]), "exStudentAction": example["student_calls"] or fact["student"],
               "exOriginalAnswer": str(example["original_answer"] or example["original_status"]),
+              "exOriginalAnswered": str(int(example["original_status"] == "answered")),
               "exTeacherAction": example["teacher_calls"], "exTeacherReasoning": excerpt,
               "exContinuationAnswer": str(example["continuation_answer"] or continuation["status"]),
               "exCorrect": str(int(example["continuation_correct"]))}

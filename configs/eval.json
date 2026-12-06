@@ -5,7 +5,7 @@
   "workers": 32,
   "bootstrap": {"resamples": 10000, "confidence": 0.95, "seed": 769},
   "sets": {
-    "browsecomp": {"dataset": "browsecomp", "limit": 1266, "attempts": 4},
+    "browsecomp": {"dataset": "browsecomp", "limit": 1266, "attempts": 1},
     "gaia": {"dataset": "gaia", "subset": "text103", "limit": 103, "attempts": 4},
     "frames": {"dataset": "frames", "limit": 824, "attempts": 4}
   },

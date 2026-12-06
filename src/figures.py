@@ -15,7 +15,7 @@ Sources, by figure number in the plan:
               and grades, and the SFT buffers' manifests
   SFT         #12: each arm's checkpoint metrics.jsonl
   RL          #1, #5, #10, #11, #16: verl's TensorBoard scalars, its rollout dumps and the
-              steered-group JSONs of mixed_rloo
+              steered-group JSONs from rl_trainer
   evaluation  #3, #4, #7, #9, #14: eval runs (per-question verdicts) and eval-report's report.json
   #15         the ledger, from all of the above
 """
@@ -41,7 +41,7 @@ STUDENT_ACTIONS = ("answer", "search", "browse", "several", "tool_without_reason
 TEACHER_ACTIONS = ("search", "browse", "several")
 TURN_BUCKETS = ("1", "2", "3", "4+")
 KL_LEVELS = (0.05, 0.2, 0.5, 1.0)  # Figure 2 shades a token by the KL bounds (nats) it reaches
-SKIP_REASONS = ("no_candidate_turn", "teacher_dropped", "teacher_error", "invalid_rollouts")  # mixed_rloo._skip
+SKIP_REASONS = ("no_candidate_turn", "teacher_dropped", "teacher_error", "invalid_rollouts", "model_contract")  # rl_trainer._skip
 # Per-step RL quantities (verl's TensorBoard tags) under the names the figure tables use.
 DYNAMICS = {"accuracy": "alphasteer/root_accuracy", "entropy": "actor/entropy", "tool_calls": "alphasteer/tool_calls",
             "search_queries": "alphasteer/search_queries", "browses": "alphasteer/browses",
@@ -783,7 +783,7 @@ def steering_points(points, size, out):
 def example_group(run, points, settings, out):
     """#16: one real steered group as a rollout tree. Rule: among steps with a rescued group, the
     median step (the lower one of an even count); in it, the rescued group first in question order."""
-    from mixed_rloo import assign_credit
+    from rl_trainer import assign_credit
 
     rescued = sorted({point["step"] for point in points if point["status"] == "steered" and point["correct"]})
     if not rescued:
@@ -972,8 +972,8 @@ def difficulty(tables, evaluation, stages, out):
 
 
 def report_figures(report, evaluation, out):
-    """#4: paired Avg@4 differences with intervals, one row per (set, row, versus) in the order of
-    configs/eval.json's `versus` lists. #14: Avg@4 per benchmark category."""
+    """#4: paired Avg@k differences with intervals, one row per (set, row, versus) in the order of
+    configs/eval.json's `versus` lists. #14: Avg@k per benchmark category."""
     cells = {(entry["row"], entry["set"]): entry for entry in report["results"]}
     comparisons = [(row, other) for row, model in evaluation["models"].items()
                    for other in ([model["versus"]] if isinstance(model.get("versus"), str) else model.get("versus", []))]
@@ -981,12 +981,12 @@ def report_figures(report, evaluation, out):
     for name in evaluation["sets"]:
         for y, (row, other) in enumerate(comparisons):
             paired = cells.get((row, name), {}).get("paired", {}).get(other)
-            forest.append({"set": name, "y": y, "row": row, "versus": other, "delta": paired and paired["delta"],
+            forest.append({"set": name, "k": cells.get((row, name), {}).get("k"), "y": y, "row": row, "versus": other, "delta": paired and paired["delta"],
                            "lo": paired and paired["ci"][0], "hi": paired and paired["ci"][1]})
         for row in evaluation["models"]:
             entry = cells.get((row, name), {})
             for x, (group, values) in enumerate((entry.get("breakdown") or {}).items()):
-                categories.append({"set": name, "row": row, "x": x, "group": tex(group),
+                categories.append({"set": name, "k": entry["k"], "row": row, "x": x, "group": tex(group),
                                    "questions": values["questions"], "avg": values["avg"]})
     out.table("forest", forest)
     out.table("categories", categories)
@@ -1020,9 +1020,7 @@ def ledger(config, out, evaluation, report, rl):
 
     Collection is the steering summary's usage (the baseline run, teacher scoring and turns, the
     continuations and the paired redraws); SFT adds the cost per exported question; RL sums the
-    compute/ counters over steps and its on-policy search queries (the logged mean times the
-    on-policy rollouts of each dumped step; steered rollouts and teacher turns are not counted,
-    FIGURES_PLAN #15); evaluation is mean usage × attempts of each finished cell.
+    per-dispatch work records, including retries and tool traffic from all rollout roles; evaluation is mean usage × attempts of each finished cell.
     """
     rows, stages = [], []
     steering = resolve(config["steering"])
@@ -1049,14 +1047,19 @@ def ledger(config, out, evaluation, report, rl):
                      for key, value in sorted(manifest["usage_per_exported_question"].items())]
             rows += [{"stage": f"sft:{arm}", "quantity": key, "value": manifest[key]}
                      for key in ("records", "groups", "supervised_tokens", "exported_questions")]
-    scalars = rl["scalars"]
-    if scalars:
-        totals = {tag.split("/", 1)[1]: sum(values.values()) for tag, values in scalars.items() if tag.startswith("compute/")}
-        searches = sum((scalars.get("alphasteer/search_queries", {}).get(step) or 0) * rollouts
-                       for step, rollouts in rl["rollouts"].items())
+    # Every completed dispatch has its own uid, including retries after a checkpoint.
+    # Step scalars describe only the batches that made it as far as training.
+    usage = Counter()
+    for path in (resolve(config["rl"]["run"]) / "usage").glob("step-*/*.json"):
+        dispatch = load_json(path)
+        usage.update(dispatch["work"])
+        usage[f"dispatch_{dispatch['status']}"] += 1
+    if usage:
+        totals = dict(usage, student_scoring_tokens=usage["student_scoring_prompt_tokens"],
+                      teacher_prefill_tokens=usage["teacher_scoring_prompt_tokens"] + usage["teacher_generation_prompt_tokens"],
+                      teacher_generated_tokens=usage["teacher_generation_completion_tokens"])
         rows += [{"stage": "rl", "quantity": key, "value": value} for key, value in sorted(totals.items())]
-        rows.append({"stage": "rl", "quantity": "search_queries", "value": searches})
-        stages.append({"stage": "rl", "search_queries": searches, "reader_chunks": None,
+        stages.append({"stage": "rl", "search_queries": totals.get("search_queries"), "reader_chunks": totals.get("reader_chunks"),
                        "student_tokens": totals.get("student_tokens"), "student_scoring_tokens": totals.get("student_scoring_tokens"),
                        "teacher_prefill_tokens": totals.get("teacher_prefill_tokens"),
                        "teacher_generated_tokens": totals.get("teacher_generated_tokens")})

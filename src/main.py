@@ -11,7 +11,7 @@ from data import dataset_settings, download_dataset, load_config, load_dataset, 
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ACTIONS = ("download", "inspect", "serve", "serve-teacher", "check-tools", "check-steering", "baseline", "grade", "steer",
+ACTIONS = ("download", "inspect", "serve", "serve-teacher", "check-tools", "check-steering", "check-rl", "baseline", "grade", "steer",
            "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report", "eval-audit", "figures")
 
 
@@ -53,8 +53,12 @@ def main():
             from explorer import serve_explorer
 
             return serve_explorer(args.runs_dir, args.port)
+        if args.action == "check-rl":
+            from rl_check import check_rl
+
+            return show(check_rl())
         if args.action == "prepare-rl":
-            from rl import prepare_rl_data
+            from rl_agent import prepare_rl_data
 
             return show(prepare_rl_data(load_config(args.config or ROOT / "configs/rl_data.json"), output))
         if args.action == "prepare-sft":

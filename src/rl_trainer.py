@@ -1,48 +1,18 @@
-"""Mixed-policy RLOO: this project's RL method, on verl's trainer (configs/rl_mixed_rloo.yaml).
+"""Mixed-policy RLOO on verl's synchronous trainer.
 
-The student makes n on-policy rollouts per question, and every group's credit is leave-one-out
-(RLOO). A question whose n rollouts all fail gives RLOO nothing to learn from, so it becomes a
-steered group: the teacher writes the one turn where the student went wrong, the student continues
-from there, and those steered rollouts join the group. Only a group of n real outcomes is steered:
-a tool-provider failure or a judge error is no outcome, so such a group stays as it is (its invalid
-rollouts train nothing).
+Four on-policy roots share a question. When all validly fail, draw one eligible source
+uniformly with the question-and-step seed. The live student and teacher score its turns
+on the student's top-20 support. Replace the winning turn with one valid teacher tool
+turn, execute its tools once, and add K student continuations from that state.
 
-1. Steering point. The largest peak drift selects the source among eligible failed rollouts. The current rollout policy
-   supplies its top 20 IDs at each generated position. The teacher scores those exact IDs on the
-   same prefix. Collection and RL share the per-turn score and drift-onset ranking.
+Each valid row receives reward minus the mean of the other valid rewards. Train only
+sampled student tokens and mask the selected source before the intervention. For each
+teacher turn, add βQ/M times its mean token NLL once. Q is the valid continuations'
+mean reward and M is the configured nominal question batch size. Teacher tokens stay
+outside PPO clipping, importance weighting, and the student-token denominator.
 
-2. Teacher turn. The teacher writes turn s* on exactly the student's context before it (τ up to s*:
-   its system prompt, history and budgets), as in collection. The turn must pass collection's
-   acceptance rule (`selection.teacher_problem`: complete, well formed, valid tool calls within the
-   remaining budget), and is resampled once if it does not. Its tools then run once. If it is
-   dropped (rejected twice, its tools fail, or its observations overflow the response budget), the
-   group stays its n failures, which train nothing.
-
-3. Steered rollouts. K student rollouts (`continuations`) continue from after the teacher turn's
-   observations and join the group, which then has n + K members.
-
-4. Credit, with rewards R in {0, 1}: every member's advantage is its reward minus the mean reward
-   of the group's other valid members (RLOO over the whole group). With all n on-policy rollouts
-   failed and c steered rollouts correct, each on-policy rollout gets −c/(n + K − 1) and a correct
-   steered rollout 1 − (c − 1)/(n + K − 1): n = 4 and K = 1 give −0.25 and +1.0 for c = 1. Only
-   tokens the student sampled get this credit: the steered rollouts' copied prefix and the
-   teacher's turn are context (mask 0). τ's own turns before s* are that same prefix, so they are
-   context too: the problem began at s*.
-
-5. Loss. The student's tokens get verl's clipped RLOO loss (token mean over student tokens). The
-   teacher's turn adds SFT's loss on that turn, weighted by Q, the mean reward of the group's
-   steered rollouts:
-       β · (1/M) · Σ_groups Q · (mean over the turn's tokens of −log π_θ(token | context)),
-   M being the questions of one optimizer mini-batch and β = imitation_coef. The teacher's tokens
-   were never sampled from the student, so they get a plain likelihood (no importance ratio, no
-   clipping), and they stay out of the student loss and its token count. With β = 0 the teacher's
-   turn would only place the student in a better state; nothing else changes.
-
-verl runs everything else. MixedRLOOAgentLoopWorker holds a question's rollouts until all are
-judged and steers an all-fail group; AlphaSteerTrainer replaces verl's advantages after its own
-pass and writes the imitation weights; alphasteer_ppo_loss adds the imitation term to verl's loss.
-setup_worker (a Ray worker setup hook in the config) installs the trainer and the loss.
-"""
+The worker owns group formation. The trainer writes masks and credit through TransferQueue.
+The actor's loss hook adds the imitation term to verl's clipped policy loss."""
 
 import asyncio
 import logging
@@ -58,8 +28,8 @@ import transfer_queue as tq
 import verl.trainer.ppo.v1.trainer_base as trainer_base
 from tensordict import TensorDict
 
-from data import load_json, save_json, weights_identity
-from rl import ROOT, AlphaSteerAgentLoop, restart_state
+from data import load_json, save_json, save_provenance, weights_identity
+from rl_agent import ROOT, AlphaSteerAgentLoop, collection_config, model_request, prefix_digest, restart_state, served_model
 from agent import logprob_tables
 from selection import TOP_K, eligible_turns, scored_turn, select_turn, student_support, support_args, token_roles
 from tools import InfrastructureError
@@ -75,9 +45,8 @@ from verl.workers.utils.padding import no_padding_2_padding
 logger = logging.getLogger(__name__)
 # A dropped teacher turn is resampled once unless its tools failed or its observations overflowed
 # the response budget: every other reason is selection.teacher_problem's, which collection resamples.
-NOT_RESAMPLED = {"tools_failed", "response_budget"}
-TEACHER_ERRORS = (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError)
-# Per-trajectory counters of rl.AlphaSteerAgentLoop that step_metrics averages.
+NOT_RESAMPLED = {"tools_failed", "response_budget", "generated_budget"}
+# Per-trajectory counters of rl_agent.AlphaSteerAgentLoop that step_metrics averages.
 COUNTERS = ("tool_calls", "search_queries", "browses", "generated_tokens")
 PARTS = ("all", "think", "action")  # token sets of role_sums
 
@@ -92,11 +61,24 @@ def check_settings(config):
     reward_model = config.reward.reward_model
     if not (reward_model.enable and reward_model.enable_resource_pool):
         raise ValueError("The teacher is the judge's Qwen3-32B server: serve the reward model on its own GPU")
+    rollout = config.actor_rollout_ref.rollout
+    if rollout.n < 2:
+        raise ValueError("RLOO needs at least two on-policy rollouts")
+    if settings.enable_steering and rollout.max_model_len <= rollout.prompt_length + rollout.response_length:
+        raise ValueError("Scoring needs a generation position beyond the maximum trajectory length")
+    if (config.actor_rollout_ref.actor.use_dynamic_bsz and
+            config.actor_rollout_ref.actor.ppo_max_token_len_per_gpu < rollout.prompt_length + rollout.response_length):
+        raise ValueError("Actor token capacity must cover a complete trajectory")
     if settings.continuations < 1 or settings.imitation_coef < 0:
         raise ValueError("mixed_rloo needs at least one steered rollout and imitation_coef >= 0")
     if not config.actor_rollout_ref.rollout.calculate_log_probs:
-        raise ValueError("Steering needs the student's log-probabilities of its own tokens (rollout.calculate_log_probs)")
+        raise ValueError("Rollout correction needs the sampled student log-probabilities")
     return settings
+
+
+def judge_usage(extra):
+    return {key: value for key, value in (extra.get("reward_extra_info") or {}).items()
+            if key.startswith("judge_") and key != "judge_error"}
 
 
 def turn_kinds(output, history, eos_ids):
@@ -124,20 +106,13 @@ def restart_points(output, history, max_tool_calls, max_assistant_turns):
 
 @ray.remote
 class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
-    """verl's TransferQueue agent-loop worker; all-fail training groups become steered groups.
-
-    verl's worker stores each trajectory as soon as it is judged. This one judges the n on-policy
-    trajectories of a training question, then decides: a group with a correct answer is stored as
-    it is; an all-fail group is stored with its steered rollouts, under the same question uid.
-    verl's replay buffer gathers a group by uid and pads the batch with no-op rows, so groups may
-    differ in size. Validation is verl's own path. Every stored training trajectory carries
-    `extra_fields["mixed_rloo"]`, its role for the trainer.
-    """
+    """Judge roots before storing them, steer eligible all-fail groups, and publish all
+    members under one uid. Validation follows verl's standard path."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.settings = self.config.alphasteer.mixed_rloo
-        collection = load_json(ROOT / self.config.alphasteer.base_config)
+        collection = collection_config(self.config.alphasteer.base_config)
         self.steering, self.teacher, self.inference = collection["steering"], collection["teacher"], collection["inference"]
         self.seed, self.generated_budget = collection["seed"], self.inference["max_generated_tokens"]
         self.eos_ids = {self.tokenizer.convert_tokens_to_ids(token) for token in ("<|im_end|>", "<|endoftext|>")}
@@ -148,28 +123,31 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         kwargs.pop("restart", None)
         if validate:
             return await super()._agent_loop_postprocess(output, validate, **kwargs)
+        counts = kwargs.pop("dispatch_work")
+        counts.update(output.extra_fields.get("work", {}))
+        counts["student_trajectories"] += 1
         await self._compute_score([output], kwargs=kwargs)
+        counts.update(judge_usage(output.extra_fields))
         return {"output": output, "kwargs": kwargs, "history": history}
 
     async def _run_prompt(self, prompt, sampling_params, trajectory, trace=False):
-        """Run the n on-policy rollouts of one question, steer the group if they all failed, store it.
-
-        As in verl's worker, the question's status turns "finished" only after every trajectory
-        is stored, and any error marks the whole group "failure" (verl's replay buffer drops it).
-        """
+        """Publish the group after all its sessions settle, including a per-dispatch usage record."""
         if trajectory["validate"]:
             return await super()._run_prompt(prompt, sampling_params, trajectory, trace)
         uid = prompt["uid"]
         await tq.async_kv_put(key=uid, partition_id="train", tag={"status": "running"})
+        work, steering_work = Counter(), Counter()
+        prompt = {**prompt, "dispatch_work": work}
         try:
             n = prompt.pop("__rollout_n__", self.config.actor_rollout_ref.rollout.n)
             params = dict(sampling_params)
             if not prompt.pop("__do_sample__", True):
                 apply_greedy_sampling_params(params)
-            sessions = await self._sessions(prompt, params, trajectory, trace, [None] * n)
+            sessions = await self._run_rollouts(prompt, params, trajectory, trace, [None] * n)
             for session in sessions:
                 session["output"].extra_fields["mixed_rloo"] = {"role": "on_policy"}
-            sessions += await self._steer(prompt, sessions, params, trajectory, trace)
+            if self.settings.enable_steering:
+                sessions += await self._steer(prompt, sessions, params, trajectory, trace, steering_work)
             # verl tags each trajectory with the policy versions that generated it, and its step
             # metrics need them on every trajectory. A tool-provider failure generated nothing, so
             # it takes its group's version (this step's policy, as in sync mode).
@@ -186,15 +164,18 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         except Exception:
             logger.exception(f"Rollouts of uid={uid} failed")
             status = "failure"
-        await tq.async_kv_put(key=uid, partition_id="train", tag={"status": status})
+        try:
+            if self.settings.record_dir:
+                path = Path(self.settings.record_dir).parent / "usage" / f"step-{int(trajectory['step']):05d}" / f"{uid}.json"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                save_json(path, {"question_id": prompt["extra_info"]["question_id"], "status": status,
+                                 "work": work + steering_work})
+        finally:
+            await tq.async_kv_put(key=uid, partition_id="train", tag={"status": status})
 
-    async def _sessions(self, prompt, params, trajectory, trace, restarts, first=0):
-        """Run one trajectory per restart state (None: from the question), concurrently.
-
-        Session IDs start at `first`: verl stores a trajectory under {uid}_{session}_{index}, so the
-        steered rollouts number on from the on-policy ones. Every trajectory finishes before an
-        error is raised, so none writes after its group failed.
-        """
+    async def _run_rollouts(self, prompt, params, trajectory, trace, restarts, first=0):
+        """Run all sessions concurrently and settle siblings before publishing a group failure.
+        Continuation session IDs follow the roots so TransferQueue keys stay unique."""
         tasks = [asyncio.create_task(self._run_agent_loop(params, trajectory=trajectory, trace=trace, session_id=first + index,
                                                           restart=restart, **prompt))
                  for index, restart in enumerate(restarts)]
@@ -204,7 +185,7 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                 raise result
         return results
 
-    async def _steer(self, prompt, sessions, params, trajectory, trace):
+    async def _steer(self, prompt, sessions, params, trajectory, trace, work):
         """The steered rollouts of an all-fail group (module docstring); none for any other group."""
         outputs = [session["output"] for session in sessions]
         if any(output.reward_score for output in outputs):
@@ -225,62 +206,59 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                                       self.inference["max_assistant_turns"])]
         if not sources:
             return self._skip(sessions, record, "no_candidate_turn")
-        # Shuffle once to break exact ties reproducibly. Compare each rollout at its own
-        # best eligible turn; the peak drift is a heuristic for intervention opportunity.
-        random.Random(f"{self.seed}:{question_id}:{step}").shuffle(sources)
-        best = (-1.0, -1.0)
-        prefill = 0
-        record["source_scores"] = []
+        index = random.Random(f"{self.seed}:{question_id}:{step}").choice(sources)
+        source = sessions[index]
+        record.update(source=index, eligible_sources=sources)
+        drops, attempts = [], []
+        accounting = {"work": work, "teacher_drops": drops}
         try:
-            for index in sources:
-                ranked = await self._select(sessions[index])
-                prefill += ranked["prefill_per_model"]
-                turn = ranked["selected_turn"]
-                score = (ranked["sigma"][turn], ranked["d"][turn])
-                record["source_scores"].append({"rollout": index, "turn": turn, "sigma": score[0], "d": score[1]})
-                if score > best:
-                    best, selection, record["source"] = score, ranked, index
-            source = sessions[record["source"]]
-            restart = restart_state(source["output"], source["history"], selection["selected_turn"])
-            token_ids, finish_reason = await self._teacher_sample(restart)
-        except TEACHER_ERRORS as error:
-            logger.warning(f"Teacher request for uid={uid} failed: {error!r}")
-            return self._skip(sessions, {**record, "error": repr(error)}, "teacher_error")
-        record["selection"] = selection
-        span = source["history"]["turns"][selection["selected_turn"]]
-        record["student_turn"] = self.tokenizer.decode(source["output"].response_ids[span["start"]:span["end"]],
-                                                       skip_special_tokens=False)
-        generated = len(token_ids)
-        entry, after = await self._teacher_turn(restart, token_ids, finish_reason)
-        drops = [entry["dropped"]] if after is None else []
-        if after is None and entry["dropped"] not in NOT_RESAMPLED:
-            # A teacher turn that collection would reject is resampled once, as in collection.
-            try:
-                token_ids, finish_reason = await self._teacher_sample(restart)
-            except TEACHER_ERRORS as error:
-                logger.warning(f"Teacher resample for uid={uid} failed: {error!r}")
-            else:
-                generated += len(token_ids)
-                second, after = await self._teacher_turn(restart, token_ids, finish_reason)
-                entry = {**second, "first_attempt": entry}
-                drops += [second["dropped"]] if after is None else []
-        record["teacher"] = entry
-        # The group's accounting for step_metrics, carried by its first on-policy rollout.
-        accounting = {"teacher_prefill": prefill,
-                      "student_prefill": prefill, "teacher_generated": generated, "teacher_drops": drops}
+            selection = await self._select(source, work)
+            turn = selection["selected_turn"]
+            record["selection"] = selection
+            restart = restart_state(source["output"], source["history"], turn)
+            span = source["history"]["turns"][turn]
+            if self.settings.verify_scoring and span["input_sha256"] != prefix_digest(restart["token_ids"]):
+                raise ValueError("Reconstructed source prefix differs from the original student generation request")
+            record["student_turn"] = self.tokenizer.decode(source["output"].response_ids[span["start"]:span["end"]],
+                                                           skip_special_tokens=False)
+            record["room_before_teacher"] = self._room(restart)
+            after = None
+            for _ in range(2):
+                room = self._room(restart)
+                if min(room.values()) <= 1:
+                    drops.append("generated_budget" if room["generated"] <= 1 else "response_budget")
+                    break
+                token_ids, finish_reason = await self._teacher_sample(restart, work)
+                entry, after = await self._teacher_turn(restart, token_ids, finish_reason, work)
+                entry["room_after_teacher"] = {k: v - len(token_ids) for k, v in room.items()}
+                attempts.append(entry)
+                record["teacher"] = entry
+                if after is not None:
+                    record["room_after_observation"] = self._room(after)
+                    break
+                drops.append(entry["dropped"])
+                if entry["dropped"] in NOT_RESAMPLED:
+                    break
+            record["earlier_teacher_attempts"] = attempts[:-1]
+        except httpx.TransportError as error:
+            return self._skip(sessions, {**record, "error": repr(error)}, "teacher_error", accounting)
+        except (httpx.HTTPStatusError, RuntimeError, ValueError, KeyError, IndexError, TypeError) as error:
+            # Surface serving/patch contract errors on the trainer before the optimizer update.
+            accounting["contract_error"] = repr(error)
+            return self._skip(sessions, record, "model_contract", accounting)
         if after is None:
-            return self._skip(sessions, {**record, **accounting}, "teacher_dropped", accounting)
-        steered = await self._sessions(prompt, params, trajectory, trace, [after] * self.settings.continuations,
-                                       first=len(sessions))
+            return self._skip(sessions, record, "teacher_dropped", accounting)
+        steered = await self._run_rollouts(prompt, params, trajectory, trace, [after] * self.settings.continuations,
+                                          first=len(sessions))
         turn = selection["selected_turn"]
         # τ's turns before s*: the prefix its steered rollouts continued from (no credit, see 4.).
         source["output"].extra_fields["mixed_rloo"]["steered_from"] = source["history"]["turns"][turn]["start"]
         sessions[0]["output"].extra_fields["mixed_rloo"]["group"] = {"all_fail": True, **accounting}
         record.update(accounting)
         record["steered"] = []
-        for session in steered:
+        for draw, session in enumerate(steered):
             extra = session["output"].extra_fields
-            extra["mixed_rloo"] = {"role": "steered", "turn": turn, "teacher_span": after["teacher_span"]}
+            extra["mixed_rloo"] = {"role": "steered", "draw": draw, "turn": turn, "teacher_span": after["teacher_span"]}
             record["steered"].append({"splice_check": extra.get("splice_check", {"reason": "no_student_turn"}),
                                       "status": extra["status"], "final_answer": extra["final_answer"],
                                       "reward": session["output"].reward_score,
@@ -290,14 +268,17 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         self._save(record)
         return steered
 
-    async def _teacher_turn(self, restart, token_ids, finish_reason):
+    async def _teacher_turn(self, restart, token_ids, finish_reason, work):
         """(record entry, the state after the teacher's turn and its observations, or None if dropped)."""
         entry = {"text": self.tokenizer.decode(token_ids, skip_special_tokens=False), "tokens": len(token_ids)}
+        loop = self._agent_loop()
         try:
             # Its own agent loop: teacher_turn keeps the trajectory's budgets on the loop object.
-            after = await self._agent_loop().teacher_turn(restart, token_ids, finish_reason)
+            after = await loop.teacher_turn(restart, token_ids, finish_reason)
         except InfrastructureError as error:
             return {**entry, "dropped": "tools_failed", "error": str(error)}, None
+        finally:
+            work.update(loop.work)
         if "dropped" in after:
             return {**entry, **after}, None
         return entry, after
@@ -305,7 +286,7 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
     def _skip(self, sessions, record, reason, accounting=None):
         """Store an all-fail group as it is (it trains nothing), recording why it was not steered."""
         sessions[0]["output"].extra_fields["mixed_rloo"]["group"] = {"all_fail": True, "skipped": reason, **(accounting or {})}
-        self._save({**record, "skipped": reason})
+        self._save({**record, **(accounting or {}), "skipped": reason})
         return []
 
     def _save(self, record):
@@ -322,57 +303,69 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                                    dataset_cls=self.dataset_cls, data_config=DictConfigWrap(self.config.data),
                                    tools=ToolListWrap(self.tools))
 
-    async def _model_request(self, body, student=False):
-        """POST to the Qwen3-32B server through verl's reward router, with the teacher's retries."""
+    async def _model_request(self, body, work, stage, student=False):
         address = self.config.alphasteer.student_server if student else self.config.alphasteer.teacher_router
         model = self.config.actor_rollout_ref.model.path if student else self.config.reward.reward_model.model_path
-        url = f"http://{address}/v1/completions"
-        for attempt in range(self.teacher["retries"] + 1):
-            try:
-                async with httpx.AsyncClient(timeout=self.config.alphasteer.teacher_timeout_seconds) as client:
-                    response = await client.post(url, json={"model": model, **body})
-                    response.raise_for_status()
-                return response.json()
-            except httpx.HTTPError:
-                if attempt == self.teacher["retries"]:
-                    raise
-                await asyncio.sleep(2 ** attempt)
+        return await model_request(f"http://{address}/v1/completions", {"model": model, **body},
+                                   self.config.alphasteer.teacher_timeout_seconds, self.teacher["retries"], work, stage)
 
-    async def _select(self, source):
-        """Rescore the synchronized rollout policy and teacher on identical token prefixes."""
+    async def _select(self, source, work):
+        """Prefill the exact emitted sequence. Only assistant spans contribute support and scores."""
         output, history = source["output"], source["history"]
         candidates = restart_points(output, history, self.inference["max_tool_calls"], self.inference["max_assistant_turns"])
         sequence = list(output.prompt_ids) + list(output.response_ids)
-        prefix_length = len(output.prompt_ids)
-        spans = [(prefix_length + turn["start"], min(len(sequence), prefix_length + turn["end"]))
-                 for turn in history["turns"]]
+        prefix = len(output.prompt_ids)
+        spans = [(prefix + turn["start"], prefix + turn["end"]) for turn in history["turns"]]
         first, last = spans[candidates[0]][0], spans[candidates[-1]][1]
-        # RL history is append-only, so one prefill per model covers all eligible turns.
+        if first <= 0 or last > len(sequence):
+            raise ValueError("Candidate span lies outside the emitted sequence")
         body = {"prompt": sequence[:last], "max_tokens": 1, "temperature": 0.0, "prompt_logprobs": TOP_K}
-        student = await self._model_request(body, student=True)
-        own = logprob_tables(student["choices"][0]["prompt_logprobs"][first:])
-        support = [student_support(row) for row in own]
-        teacher = await self._model_request({**body, "vllm_xargs": support_args(support)})
-        other = logprob_tables(teacher["choices"][0]["prompt_logprobs"][first:])
-        if len(own) != last - first or len(other) != last - first:
-            raise ValueError("Model score response is misaligned with the RL trajectory")
+
+        async def tables(request, student):
+            stage = "student_scoring" if student else "teacher_scoring"
+            result = await self._model_request(request, work, stage, student)
+            entries = result["choices"][0]["prompt_logprobs"]
+            if len(entries) != last:
+                raise ValueError("Prompt scores differ in length from the emitted trajectory")
+            return [logprob_tables(entries[start:end]) for start, end in (spans[i] for i in candidates)]
+
+        student = await tables(body, True)
+        # The patch expects a contiguous suffix. Gap rows use legal placeholder IDs;
+        # their results are discarded. This saves host parsing, not transformer prefill.
+        support = [range(TOP_K)] * (last - first)
+        for i, rows in zip(candidates, student, strict=True):
+            start, end = spans[i]
+            support[start - first:end - first] = [student_support(row) for row in rows]
+        teacher = await tables({**body, "vllm_xargs": support_args(support)}, False)
         turns = [None] * len(spans)
-        for index in candidates:
-            start, end = spans[index]
-            segment = slice(start - first, end - first)
-            turns[index], _, _ = scored_turn(sequence[start:end], own[segment], other[segment],
-                                             support[segment], self.steering["action_weight"])
+        for i, own, other in zip(candidates, student, teacher, strict=True):
+            start, end = spans[i]
+            ids = support[start - first:end - first]
+            turns[i], _, _ = scored_turn(sequence[start:end], own, other, ids, self.steering["action_weight"])
+            if self.settings.verify_scoring:
+                # First and last predictions of each span bracket tool gaps and any prefill chunks.
+                for pos in sorted({start, end - 1}):
+                    j = pos - start
+                    observed = sequence[pos]
+                    gap = abs(own[j][observed] - output.response_logprobs[pos - prefix])
+                    if not gap <= 0.05:
+                        raise ValueError(f"Student rollout/rescore mismatch at {pos}: {gap}")
+                    for token in {observed, ids[j][-1]}:
+                        check = {**body, "prompt": sequence[:pos] + [token], "prompt_logprobs": 1}
+                        raw = await self._model_request(check, work, "verification")
+                        forced = logprob_tables(raw["choices"][0]["prompt_logprobs"][-1:])[0][token]
+                        if not abs(forced - other[j][token]) <= 0.05:
+                            raise ValueError(f"Independent teacher forcing differs at {pos}, token {token}")
         result = select_turn([turn["d"] if turn else 0.0 for turn in turns], candidates)
         return {**result, "turns": turns, "estimator": "topk", "prefill_per_model": last}
 
-    async def _teacher_sample(self, restart):
-        """One teacher turn at the restart state: (generated token IDs, finish reason).
+    def _room(self, restart):
+        return {"response": self.config.actor_rollout_ref.rollout.response_length - restart["response_length"],
+                "generated": self.generated_budget - restart["budget"]["generated_tokens"]}
 
-        The teacher sees exactly the student's tokens: its system prompt, history and generation
-        prompt (as in collection). A turn may use the teacher's per-turn limit, but no more than
-        the student's remaining token budget or verl's response cap.
-        """
-        room = min(self.teacher["max_tokens_per_turn"], self.generated_budget - restart["budget"]["generated_tokens"],
+    async def _teacher_sample(self, restart, work):
+        """Generate on the exact restart tokens with room left for a continuation."""
+        room = min(self.teacher["max_tokens_per_turn"], self.generated_budget - restart["budget"]["generated_tokens"] - 1,
                    self.config.actor_rollout_ref.rollout.response_length - restart["response_length"] - 1)
         if room < 1:
             raise ValueError("No token budget is left for a teacher turn")
@@ -380,7 +373,7 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         payload = await self._model_request({
             "prompt": restart["token_ids"], "n": 1, "max_tokens": room,
             "temperature": teacher["temperature"], "top_p": teacher["top_p"], "top_k": teacher["top_k"],
-            "return_token_ids": True})
+            "return_token_ids": True}, work, "teacher_generation")
         choice = payload["choices"][0]
         return list(choice["token_ids"]), choice["finish_reason"]
 
@@ -424,6 +417,33 @@ def assign_credit(rows):
     return credit
 
 
+def training_fields(rows, masks, credit, coef, nominal_questions):
+    """Actor tensors aligned to response positions. The imitation scale uses nominal questions per update."""
+    # β · Q / (|turn| · M) on the teacher turn's tokens, M the configured nominal number of questions.
+    scale = coef / nominal_questions
+    advantages, new_masks, imitation_weights, teacher_tokens = [], [], [], 0
+    for index, (row, (advantage, weight)) in enumerate(zip(rows, credit)):
+        mask = masks[index].clone() if row["valid"] else torch.zeros_like(masks[index])
+        mask[:row.get("steered_from", 0)] = 0  # τ's turns before s*: the prefix its steered rollouts share
+        advantages.append(advantage * mask.to(torch.float32))
+        new_masks.append(mask)
+        turn = torch.zeros(len(mask), dtype=torch.float32)
+        if scale * weight > 0:
+            start, end = row["teacher_span"]
+            if not 0 <= start < end <= len(mask) or mask[start:end].any():
+                raise ValueError(f"Invalid teacher imitation span for {row['uid']}")
+            turn[start:end] = scale * weight / (end - start)
+            teacher_tokens += end - start
+        imitation_weights.append(turn)
+
+    def nested(tensors):
+        return torch.nested.as_nested_tensor(list(tensors), layout=torch.jagged)
+
+    output = {"advantages": nested(advantages), "returns": nested(advantages), "response_mask": nested(new_masks),
+              "loss_mask": nested(new_masks), "imitation_weights": nested(imitation_weights)}
+    return output, teacher_tokens
+
+
 def alphasteer_ppo_loss(config, model_output, data, dp_group=None):
     """verl's PPO loss on the student's tokens, plus the imitation term (module docstring).
 
@@ -432,6 +452,10 @@ def alphasteer_ppo_loss(config, model_output, data, dp_group=None):
     micro-batches, the term is β · (1/M) · Σ Q · mean NLL of the turn. Teacher tokens are not in
     the response mask, so verl's term and its token count never see them.
     """
+    # A mini-batch can be entirely invalid or padding. Its PG numerator is zero.
+    if data["batch_num_tokens"] == 0:
+        data = data.clone(recurse=False)
+        data.set_non_tensor("batch_num_tokens", 1)
     loss, metrics = ppo_loss(config, model_output, data, dp_group)
     log_prob = no_padding_2_padding(model_output["log_probs"], data)
     weights = data.select("imitation_weights").to_padded_tensor()["imitation_weights"]
@@ -442,29 +466,78 @@ def alphasteer_ppo_loss(config, model_output, data, dp_group=None):
 
 
 class AlphaSteerTrainer(PPOTrainerSync):
-    """verl's synchronous trainer; mixed groups get the credit of the module docstring.
-
-    verl computes everything up to the advantages as usual: rollout and actor log-probabilities,
-    the rollout-correction weights (on the student's own sampled tokens), and RLOO by question.
-    Then the advantages are replaced by `assign_credit` (identical to verl's RLOO for an ordinary
-    group without failed rows), and the teacher turns get their imitation weights
-    (`imitation_weights`, read by alphasteer_ppo_loss).
-    """
+    """Keep verl's rollout correction and replace its advantages with valid mixed-group credit."""
 
     def _setup(self):
         self.settings = check_settings(self.config)
         parent = Path(self.config.actor_rollout_ref.model.path).resolve()
         directory = Path(self.config.trainer.default_local_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        # The initialization, recorded for evaluation reports (a record, never a gate: a resume from
-        # a different parent simply records the new one).
-        save_json(directory / "lineage.json", {"parent_checkpoint": os.path.relpath(parent, ROOT),
-                                               "parent_sha256": weights_identity(parent)})
+        initialization = {"parent_checkpoint": os.path.relpath(parent, ROOT), "parent_sha256": weights_identity(parent)}
         super()._setup()
+        lineage = directory / "lineage.json"
+        if not self.global_steps:
+            save_json(lineage, initialization)
+        else:
+            original = lineage
+            if self.config.trainer.resume_mode == "resume_path":
+                original = Path(self.config.trainer.resume_from_path).resolve().parent / "lineage.json"
+            if original != lineage or not lineage.exists():
+                inherited = load_json(original) if original.is_file() else {
+                    "parent_checkpoint": None, "parent_sha256": None, "resumed_step": self.global_steps}
+                save_json(lineage, inherited)
+        save_provenance(directory, "rl", {"configured_parent": initialization, "resumed_step": self.global_steps,
+                                          "continuations": self.settings.continuations,
+                                          "steering_enabled": self.settings.enable_steering})
         # Steered groups send teacher requests to the judge's server through verl's reward router.
         # The workers are created after this, from this same config object.
         self.config.alphasteer.teacher_router = self.reward_loop_manager.reward_router_address
         self.config.alphasteer.student_server = self.llm_server_manager.server_addresses[0]
+
+    def _submit_batch_to_rollout(self, batch):
+        count = super()._submit_batch_to_rollout(batch)
+        self.questions_dispatched = getattr(self, "questions_dispatched", 0) + count
+        return count
+
+    def on_init_end(self):
+        super().on_init_end()  # the synchronized rollout engine is awake
+        # Exercise both routes before dispatching any live web-tool requests.
+        student = self.config.alphasteer.student_server
+        teacher = self.config.alphasteer.teacher_router
+        with httpx.Client(timeout=self.config.alphasteer.teacher_timeout_seconds) as client:
+            def model_id(address, expected):
+                response = client.get(f"http://{address}/v1/models")
+                response.raise_for_status()
+                return served_model(response.json(), expected)
+
+            def complete(address, name, body):
+                response = client.post(f"http://{address}/v1/completions", json={"model": name, **body})
+                response.raise_for_status()
+                return response.json()["choices"][0]
+
+            policy = model_id(student, self.config.actor_rollout_ref.model.path)
+            judge = model_id(teacher, self.config.reward.reward_model.model_path)
+            if self.settings.enable_steering:
+                prompt = [151644, 8948, 198, 40, 30]
+                body = {"prompt": prompt, "max_tokens": 1, "temperature": 0., "prompt_logprobs": TOP_K}
+                own = logprob_tables(complete(student, policy, body)["prompt_logprobs"][-2:])
+                ids = [student_support(row) for row in own]
+                other = logprob_tables(complete(teacher, judge, {**body, "vllm_xargs": support_args(ids)})["prompt_logprobs"][-2:])
+                scored_turn(prompt[-2:], own, other, ids, 0.5)
+                chosen = ids[-1][-1]
+                probe = {"prompt": [*prompt[:-1], chosen], "max_tokens": 1, "prompt_logprobs": 1, "return_token_ids": True}
+                result = complete(teacher, judge, probe)
+                forced = logprob_tables(result["prompt_logprobs"][-1:])[0][chosen]
+                if not result["token_ids"] or not abs(forced - other[-1][chosen]) <= 0.05:
+                    raise ValueError("Live teacher support differs from independent teacher forcing")
+            from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict
+            response = client.post(f"http://{teacher}/v1/chat/completions", json={
+                "model": judge, "messages": judge_messages("What is 1 + 1?", "2", "2"), "temperature": 0.,
+                "max_tokens": 512, "chat_template_kwargs": {"enable_thinking": False},
+                "response_format": JUDGE_RESPONSE_FORMAT})
+            response.raise_for_status()
+            if not parse_verdict(response.json()["choices"][0])["correct"]:
+                raise ValueError("The live judge rejected its known-answer startup check")
 
     def _compute_advantage(self, batch, metrics):
         batch = super()._compute_advantage(batch, metrics)
@@ -481,49 +554,49 @@ class AlphaSteerTrainer(PPOTrainerSync):
         for index, (uid, extra, scores) in enumerate(zip(list(data["uid"]), list(data["extra_fields"]),
                                                          data["rm_scores"].unbind())):
             padding = batch.tags[index].get("is_padding", False)
-            role = {"role": "padding"} if padding else (extra.get("mixed_rloo") or {"role": "on_policy"})
+            role = {"role": "padding"} if padding else extra["mixed_rloo"]
             judge_error = bool((extra.get("reward_extra_info") or {}).get("judge_error"))
             valid = not padding and extra.get("status") != "infrastructure_error" and not judge_error
             token_ids = responses[index].tolist()
             row = {"uid": uid, "reward": float(scores.sum()), "valid": valid, "status": extra.get("status"),
                    "judge_error": judge_error, **{key: extra.get(key) or 0 for key in COUNTERS},
                    "fresh_tokens": int(masks[index].sum()),
-                   "entropy": role_sums(token_ids, entropies[index], own_turns(masks[index])), **role}
+                   "entropy": role_sums(token_ids, entropies[index], student_turn_spans(masks[index])), **role}
             if row["role"] == "steered" and row["status"] != "infrastructure_error":
                 # A failed continuation is an empty trajectory: no teacher turn to score.
                 row["teacher_nll"] = role_sums(token_ids, -log_probs[index], [row["teacher_span"]])
+            row["work"] = extra.get("work", {})
+            row["judge_work"] = judge_usage(extra)
+            if not padding and row.get("group", {}).get("contract_error"):
+                raise RuntimeError(f"RL model contract failed for {uid}: {row['group']['contract_error']}")
             rows.append(row)
         credit = assign_credit(rows)
 
-        # β · Q / (|turn| · M) on the teacher turn's tokens, M the questions of one mini-batch.
-        scale = self.settings.imitation_coef / self.config.actor_rollout_ref.actor.ppo_mini_batch_size
-        advantages, new_masks, imitation_weights, teacher_tokens = [], [], [], 0
-        for index, (row, (advantage, weight)) in enumerate(zip(rows, credit)):
-            mask = masks[index].clone() if row["valid"] else torch.zeros_like(masks[index])
-            mask[:row.get("steered_from", 0)] = 0  # τ's turns before s*: the prefix its steered rollouts share
-            advantages.append(advantage * mask.to(torch.float32))
-            new_masks.append(mask)
-            turn = torch.zeros(len(mask), dtype=torch.float32)
-            if scale * weight > 0:
-                start, end = row["teacher_span"][0], min(row["teacher_span"][1], len(mask))
-                turn[start:end] = scale * weight / (end - start)
-                teacher_tokens += end - start
-            imitation_weights.append(turn)
-
-        def nested(tensors):
-            return torch.nested.as_nested_tensor(list(tensors), layout=torch.jagged)
-
-        output = {"advantages": nested(advantages), "returns": nested(advantages), "response_mask": nested(new_masks),
-                  "loss_mask": nested(new_masks), "imitation_weights": nested(imitation_weights)}
+        nominal_questions = self.config.actor_rollout_ref.actor.ppo_mini_batch_size
+        output, teacher_tokens = training_fields(rows, masks, credit, self.settings.imitation_coef, nominal_questions)
+        # For the configured single actor rank and sequential sampler these slices are
+        # exactly the optimizer batches. Keep the fixed nominal imitation scale visible.
+        actor = self.config.actor_rollout_ref.actor
+        if self.config.trainer.n_gpus_per_node * self.config.trainer.nnodes == 1 and not actor.shuffle:
+            width = nominal_questions * self.config.actor_rollout_ref.rollout.n
+            for j, start in enumerate(range(0, len(rows), width), 1):
+                stop = start + width
+                real = [row for row in rows[start:stop] if row["role"] != "padding"]
+                metrics.update({f"optimizer/{j}/real_rows": len(real),
+                                f"optimizer/{j}/questions": len({r["uid"] for r in real}),
+                                f"optimizer/{j}/student_tokens": sum(int(x.sum()) for x in output["response_mask"].unbind()[start:stop]),
+                                f"optimizer/{j}/teacher_weight": sum(float(x.sum()) for x in output["imitation_weights"].unbind()[start:stop])})
         # Return this write's metadata, as verl's own _compute_advantage does: the actor fetches only
         # the fields the metadata lists (verl's tqbridge), and `imitation_weights` is new here.
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id,
                                 fields=TensorDict(output, batch_size=len(batch.keys)))
         metrics.update(step_metrics(rows, credit, self.settings.imitation_coef, teacher_tokens))
+        metrics["compute/questions_dispatched"] = self.questions_dispatched
+        self.questions_dispatched = 0
         return batch
 
 
-def own_turns(mask):
+def student_turn_spans(mask):
     """(start, end) of every run of mask-1 response positions: each is one of the student's own
     turns, whole (tool observations, restored prefixes and teacher turns are mask 0)."""
     edges = torch.nn.functional.pad(mask.long(), (1, 1)).diff()
@@ -548,34 +621,8 @@ def role_sums(token_ids, values, spans):
 
 
 def step_metrics(rows, credit, coef, teacher_tokens):
-    """Per-step metrics (details per steered group: record_dir).
-
-    alphasteer/, over the on-policy rollouts (the policy's own, unassisted):
-      root_accuracy, answered, response_cap (stopped by verl's response-length cap),
-      infrastructure_errors, tool_calls, search_queries, browses, generated_tokens;
-      early_answer (answered after at most two tool calls) and early_wrong (answered after at
-      most two tool calls and judged wrong: evaluation's early-wrong rate);
-      entropy: the policy's entropy before this step's update, a token mean over its own tokens
-      (verl's actor/entropy also counts the steered rollouts); entropy_think and entropy_action
-      over the tokens `role_sums` assigns to reasoning and to the action after it;
-      and invalid_rows, over every row of the update: the share without a valid outcome (a
-      tool-provider or judge failure).
-    compute/: student trajectories, freshly generated student tokens (restored prefixes and teacher
-      turns excluded), judge calls, and the teacher's scoring prefill and generated tokens.
-    steered/:
-      all_fail_questions, steered_questions, skipped_<reason>, teacher_dropped[_<reason>];
-      q (mean reward of a group's steered rollouts), q_positive (share of steered groups with
-      Q > 0), imitation_weight (the applied β·Q), teacher_tokens (trained), response_cap (of the
-      steered rollouts);
-      entropy[_think|_action]: as for alphasteer/, over the steered rollouts' own tokens (the
-      continuation after the teacher turn);
-      teacher_nll[_think|_action]: the student's mean NLL of a teacher turn's tokens before this
-      step's update (over all of them, the quantity the imitation term trains), averaged over the
-      step's teacher turns, Q = 0 included;
-      signal_ordinary_questions and signal_steered_questions: the questions whose group trains
-      something (a nonzero advantage, or an applied imitation weight), by kind of group;
-      all_correct_questions: ordinary questions whose valid rollouts are all correct (no signal).
-    A token-mean metric is left out of a step that has no such tokens.
+    """Aggregate real rows by uid. Entropy is token-weighted, teacher NLL and Q are group means.
+    Invalid continuations supply neither a reward observation nor a teacher weight.
     """
     def mean(values):
         values = list(values)
@@ -598,7 +645,20 @@ def step_metrics(rows, credit, coef, teacher_tokens):
     trains = lambda members: any(advantage != 0 or coef * weight > 0 for _, advantage, weight in members)
     all_correct = lambda members: min((row["reward"] for row, _, _ in members if row["valid"]), default=0) > 0
     early = lambda row: row["status"] == "answered" and row["tool_calls"] <= 2
-    qs = [mean(row["reward"] for row, _, _ in members if row["role"] == "steered" and row["valid"]) for members in steered]
+    observed = [[row["reward"] for row, _, _ in members if row["role"] == "steered" and row["valid"]] for members in steered]
+    qs = [mean(rewards) for rewards in observed if rewards]
+    paired_draws = []
+    for members in steered:
+        draws = {row.get("draw"): row["reward"] for row, _, _ in members if row["role"] == "steered" and row["valid"]}
+        if 0 in draws and 1 in draws:
+            paired_draws.append((draws[0], draws[1]))
+    work = Counter()
+    for row in stored:
+        work.update(row["work"])
+        work.update(row["judge_work"])
+        work[f"{row['role']}_student_tokens"] += row["work"].get("student_tokens", 0)
+    for info in infos:
+        work.update(info.get("work", {}))
     skipped = Counter(info["skipped"] for info in infos if info.get("skipped"))
     drops = Counter(reason for info in infos for reason in info.get("teacher_drops", []))
     valid = [row for row in on_policy if row["valid"]]
@@ -623,18 +683,25 @@ def step_metrics(rows, credit, coef, teacher_tokens):
             "alphasteer/invalid_rows": mean(not row["valid"] for row in stored),
             **token_metrics,
             "compute/student_trajectories": len(stored),
-            "compute/student_tokens": sum(row["fresh_tokens"] for row in stored),
-            "compute/judge_calls": sum(row["status"] == "answered" for row in stored),
-            "compute/student_scoring_tokens": sum(info.get("student_prefill", 0) for info in infos),
-            "compute/teacher_prefill_tokens": sum(info.get("teacher_prefill", 0) for info in infos),
-            "compute/teacher_generated_tokens": sum(info.get("teacher_generated", 0) for info in infos),
+            **{f"compute/{key}": value for key, value in work.items()},
+            "compute/judge_calls": work["judge_requests"],
+            "compute/search_queries": work["search_queries"], "compute/reader_chunks": work["reader_chunks"],
+            "compute/questions_stored": len(groups),
+            "compute/padding_rows": len(rows) - len(stored),
+            "compute/student_scoring_tokens": work["student_scoring_prompt_tokens"],
+            "compute/teacher_prefill_tokens": work["teacher_scoring_prompt_tokens"] + work["teacher_generation_prompt_tokens"],
+            "compute/teacher_generated_tokens": work["teacher_generation_completion_tokens"],
+            "steered/valid_first_two": len(paired_draws),
+            "steered/second_only_rescues": sum(first == 0 and second == 1 for first, second in paired_draws),
+            "steered/eligible_questions": sum(info.get("skipped") not in ("invalid_rollouts", "no_candidate_turn") for info in infos),
+            "steered/no_valid_continuation": len(steered) - len(qs),
             "steered/all_fail_questions": sum(info.get("skipped") != "invalid_rollouts" for info in infos),
             "steered/steered_questions": len(steered),
             **{f"steered/skipped_{reason}": count for reason, count in skipped.items()},
             "steered/teacher_dropped": sum(drops.values()),
             **{f"steered/teacher_dropped_{reason}": count for reason, count in drops.items()},
-            "steered/q": mean(qs), "steered/q_positive": mean(q > 0 for q in qs),
-            "steered/imitation_weight": coef * mean(qs),
+            **({"steered/q": mean(qs), "steered/q_positive": mean(q > 0 for q in qs),
+                "steered/imitation_weight": coef * mean(qs)} if qs else {}),
             "steered/teacher_tokens": teacher_tokens,
             "steered/response_cap": mean(row["status"] == "response_cap" for members in steered
                                          for row, _, _ in members if row["role"] == "steered"),
@@ -644,14 +711,7 @@ def step_metrics(rows, credit, coef, teacher_tokens):
 
 
 def setup_worker():
-    """Ray worker setup hook (`ray_kwargs.ray_init.runtime_env` in configs/rl_mixed_rloo.yaml).
-
-    verl looks its trainer up by `trainer.v1.trainer_mode` and treats the name "sync" specially
-    (its replay buffer, checkpoint and refill rules), so AlphaSteerTrainer, a PPOTrainerSync,
-    takes over that registry entry instead of registering a new name. The actor worker binds its
-    loss to `engine_workers.ppo_loss` when it builds its model, so pointing that name at
-    alphasteer_ppo_loss adds the imitation term. Every verl process runs this at start-up; only the
-    task runner builds the trainer, and only the actor builds the loss.
-    """
+    """Install the custom sync trainer and actor loss in Ray workers before engine creation.
+    Keeping the sync registry key preserves verl's checkpoint, replay and refill behavior."""
     trainer_base.TRAINER_REGISTRY["sync"] = AlphaSteerTrainer
     engine_workers.ppo_loss = alphasteer_ppo_loss

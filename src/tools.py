@@ -3,11 +3,22 @@
 import json
 import os
 import time
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
 from data import file_sha256, json_sha256, load_json, save_json
+
+
+# Each RL tool call runs in its own thread with its own counters.
+tool_usage = ContextVar("tool_usage", default=None)
+
+
+def count_work(key, amount=1):
+    counts = tool_usage.get()
+    if counts is not None:
+        counts[key] += amount
 
 
 MAX_QUERIES = 3  # queries per search call, stated in the tool's own description
@@ -84,9 +95,13 @@ def request_with_retries(service, operation, retries):
     for index in range(retries + 1):
         started = time.monotonic()
         try:
+            count_work(f"{service}_requests")
             response = operation()
             if isinstance(response, httpx.Response):
                 response.raise_for_status()
+            if service == "reader" and getattr(response, "usage", None):
+                count_work("reader_prompt_tokens", response.usage.prompt_tokens or 0)
+                count_work("reader_generated_tokens", response.usage.completion_tokens or 0)
             attempts.append({"attempt": index, "seconds": time.monotonic() - started, "status": "ok"})
             return response, attempts
         except (httpx.HTTPError, APIConnectionError, APIStatusError) as error:
@@ -107,7 +122,10 @@ def request_with_retries(service, operation, retries):
                 attempt_info["detail"] = str(detail)[:200]
             attempts.append(attempt_info)
             retryable = status_code is None or status_code in (408, 429) or status_code >= 500
+            if status_code == 429:
+                count_work(f"{service}_429")
             if not retryable or index == retries:
+                count_work(f"{service}_failures")
                 suffix = f": {attempt_info['detail']}" if detail else ""
                 raise InfrastructureError(service, f"{service} request failed (HTTP {status_code or 'unavailable'}){suffix}", attempts) from None
             time.sleep(min(2 ** index, 8))
@@ -180,6 +198,7 @@ class WebTools:
         path = self.directory / f"{key}.json.gz"
         with FileLock(str(path) + ".lock", timeout=self.settings["browse_timeout_seconds"] * (self.settings["retries"] + 2)):
             hit = path.is_file()
+            count_work(f"{kind}_cache_hits" if hit else f"{kind}_cache_misses")
             if hit:
                 entry = load_json(path)
             else:

@@ -1,4 +1,4 @@
-# Mixed-policy RLOO (src/mixed_rloo.py): the RL run, on verl's own trainer. From the repository root:
+# Mixed-policy RLOO (src/rl_trainer.py): the RL run, on verl's own trainer. From the repository root:
 #
 #   PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_mixed_rloo
 #
@@ -18,7 +18,7 @@ defaults:
   - ppo_trainer
   - _self_
 
-# Read by src/rl.py and src/mixed_rloo.py inside verl's workers (paths relative to the repository root).
+# Read by src/rl_agent.py and src/rl_trainer.py inside verl's workers (paths relative to the repository root).
 alphasteer:
   base_config: configs/deepforge.json   # student prompt and budgets, web tools, judge and teacher, steering rule
   tool_cache: runs/rl-tool-cache        # shared by RL runs: the same query gets the same observation
@@ -27,6 +27,8 @@ alphasteer:
   teacher_router: null                  # set at start-up: verl's router to the Qwen3-32B server
   teacher_timeout_seconds: 900          # teacher requests queue behind the judge on the shared server
   mixed_rloo:
+    enable_steering: true               # false runs the matched ordinary RLOO control
+    verify_scoring: false               # smoke: independent teacher forcing on live selected positions
     continuations: 1                    # steered rollouts after the teacher's turn in an all-fail group
     imitation_coef: 1.0                 # beta on the teacher turn's imitation loss (weighted by Q)
     record_dir: ${oc.env:PWD}/runs/${trainer.experiment_name}/steered   # one JSON per all-fail question and step
@@ -93,10 +95,10 @@ actor_rollout_ref:
       default_agent_loop: alphasteer
       agent_loop_config_path: ${oc.env:PWD}/configs/rl_agent_loops.yaml
       # Holds each question's rollouts until all are judged, and steers all-fail groups.
-      agent_loop_manager_class: mixed_rloo.MixedRLOOAgentLoopManager
+      agent_loop_manager_class: rl_trainer.MixedRLOOAgentLoopManager
 
 algorithm:
-  adv_estimator: rloo                   # verl's own pass; AlphaSteerTrainer then credits each whole group (mixed_rloo.py)
+  adv_estimator: rloo                   # verl's own pass; AlphaSteerTrainer then credits each whole group (rl_trainer.py)
   use_kl_in_reward: false
   rollout_correction:
     rollout_is: token                   # truncated importance weights min(pi_train / pi_vllm, 2)
@@ -104,7 +106,7 @@ algorithm:
 
 reward:
   custom_reward_function:
-    path: pkg://rl                      # rl.compute_score (imported as a module, like the agent loop)
+    path: pkg://rl_agent                # rl_agent.compute_score (imported as a module, like the agent loop)
     name: compute_score
     reward_kwargs:
       base_config: configs/deepforge.json
@@ -144,8 +146,8 @@ trainer:
 ray_kwargs:
   ray_init:
     runtime_env:
-      # Runs in every verl process: verl's "sync" trainer becomes mixed_rloo.AlphaSteerTrainer, and
-      # the actor's loss gains the imitation term (mixed_rloo.alphasteer_ppo_loss).
+      # Runs in every verl process: verl's "sync" trainer becomes rl_trainer.AlphaSteerTrainer, and
+      # the actor's loss gains the imitation term (rl_trainer.alphasteer_ppo_loss).
       env_vars:
         VLLM_USE_V2_MODEL_RUNNER: "0"
-      worker_process_setup_hook: mixed_rloo.setup_worker
+      worker_process_setup_hook: rl_trainer.setup_worker

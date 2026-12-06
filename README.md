@@ -189,119 +189,92 @@ downloads. Standard library only, no GPU or keys.
 
 ## RL
 
-RL runs on verl's own trainer. `src/rl.py` supplies three pieces:
-- the training data (`prepare-rl`);
-- the search agent as a verl agent loop, with the same prompt, tools, budgets and final-step rule
-  as collection;
-- the reward: 1 if the Qwen3-32B judge marks the final answer correct, with the same request as
-  `grade`.
+Run from the AlphaSteer root in the `alphasteer` environment. The pinned, patched vLLM
+installation and tool credentials from Setup are required on GCP. Stop standalone policy and
+teacher servers before training. verl serves the 8B actor/rollout on one GPU and the frozen 32B
+judge/teacher on the other.
 
-`src/mixed_rloo.py` adds mixed-policy RLOO, the method of this project. The student makes 4
-on-policy rollouts per question, and every group is credited leave-one-out (RLOO). When all 4
-fail (all of them judged; a tool-provider or judge failure keeps the group as it is), the group is
-steered:
-- the live rollout policy and teacher score each eligible failed rollout with collection's top-20
-  rule. The largest winning drift score selects the source, then turn divergence breaks ties,
-  then a draw seeded by question and step. The group record retains each source score;
-- the teacher writes turn s* in the student's exact context. The turn must pass collection's
-  acceptance rule (a complete, well-formed turn whose tool calls are valid and fit the remaining
-  budget); one that fails is resampled once. A turn dropped twice leaves the group as its 4
-  failures;
-- its tools run once. One student continuation joins the four on-policy rollouts.
+| Follow a question through training | Entry point |
+| --- | --- |
+| Prepare the DeepForge slice, run the student, splice the teacher, grade a final answer | [rl_agent.py](src/rl_agent.py) · `prepare_rl_data`, `AlphaSteerAgentLoop`, `compute_score` |
+| Pick an eligible turn within the chosen source | [selection.py](src/selection.py) · `eligible_turns`, `scored_turn`, `select_turn` |
+| Form the rollout group, assign credit, train the actor | [rl_trainer.py](src/rl_trainer.py) · `MixedRLOOAgentLoopWorker`, `assign_credit`, `training_fields`, `alphasteer_ppo_loss` |
 
-Credit is RLOO over the whole group: each member's reward minus the mean reward of the others. With
-all 4 on-policy rollouts failed and one steered rollout correct, each on-policy rollout gets −0.25
-and the correct steered rollout +1.0. Only tokens the student sampled get this credit; a steered
-rollout's copied prefix and the teacher's turn are context, and so are the source rollout's own
-turns before s*, which the steered rollouts share. The teacher's turn adds β · Q · (its mean token
-NLL) to the loss, averaged over the questions of a mini-batch: SFT's loss, applied online, weighted
-by Q, the share of the steered rollouts that are correct. β is `imitation_coef` (1); at 0 the
-teacher's turn would only place the student in a better state. The module docstring has the full
-method.
+**Method.** Four live-policy rollouts share a question. Each valid outcome receives its reward
+minus the mean of the other valid outcomes. In an all-fail group with four valid outcomes,
+a question-and-step seeded draw chooses one eligible failed rollout uniformly. A singleton
+candidate remains eligible. The live student supplies its top 20 at each candidate assistant
+position. The teacher scores those IDs and the observed token on the same prefix. Collection's
+contested-position, reasoning/action and drift-onset rules choose the turn. The teacher must
+produce a complete valid tool turn. One resample is allowed on a format rejection. Its tools
+run once, then K student continuations share the resulting observations.
 
-[configs/rl_mixed_rloo.yaml](configs/rl_mixed_rloo.yaml) is the run. It sets:
-- 4 on-policy rollouts per question, and one steered continuation in an all-fail group;
-- token-mean loss with truncated importance weights, and fused log-probabilities (as in SFT);
-- lr 2e-6;
-- 30 steps of 32 questions, read in file order;
-- the 2-GPU layout.
+| Training signal | Positions and scale |
+| --- | --- |
+| Clipped RLOO | Fresh student tokens, excluding the source's pre-intervention turns. Copied prefixes, teacher turns, observations, invalid rows and padding have zero mask. |
+| Teacher imitation | Once per group, mean NLL across the teacher's full turn weighted by βQ/M. Q is the fraction correct among valid continuations. M is the configured nominal questions per optimizer mini-batch. |
+| Example | Four failures plus one valid rescue give each failed root −0.25, the continuation +1, and the teacher Q=1. Groups without valid continuations have no measured Q. |
 
-```bash
-python src/main.py prepare-rl          # configs/rl_data.json -> runs/rl-data/deepforge-rl/train.parquet
-PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_mixed_rloo
-```
+The intervention-SFT export initializes RL. The RL slice starts at offset 3,000 and has 1,000
+questions. The default run targets 960 of them in 30 steps of 32. The required validation
+loader uses the training file with validation disabled. RL samples at temperature 1 with
+unrestricted support, applies token importance weights capped at 2, and uses a 16,384-position
+response cap including observations. On the forced final step a generated tool call terminates
+the RL episode. Evaluation sampling and context budgets are listed below.
 
-verl gathers a group by question, so a steered group's 5 rollouts train together, and it pads each
-step's batch to whole mini-batches with no-op rows: a step with many steered groups takes one more
-optimizer update.
-
-**Smoke test.** It runs on the base model, so it can run before the SFT checkpoint exists. Run one
-step, then delete `checkpoints/smoke-*` and `runs/smoke-*`:
+**Prepare and check.** Run the CPU checks without credentials. Prepare the parquet once per slice.
+The smoke uses two training steps to exercise the first weight synchronization. Use a distinct
+experiment name for each fresh pilot. Set `actor_rollout_ref.model.path` to the pinned base
+snapshot for an early infrastructure smoke, then verify the intended SFT parent before promotion.
 
 ```bash
-base=$HOME/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/b968826d9c46dd6066d109eabc6255188de91218
-PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_mixed_rloo \
-  actor_rollout_ref.model.path=$base trainer.total_training_steps=1 data.train_batch_size=4 \
-  actor_rollout_ref.actor.ppo_mini_batch_size=4 trainer.experiment_name=smoke-mixed-rloo
+python src/main.py check-rl
+python src/main.py prepare-rl
+export PYTHONPATH="$PWD/src"
+python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_mixed_rloo \
+  trainer.experiment_name=smoke-mixed-rloo trainer.total_training_steps=2 trainer.save_freq=2 \
+  data.train_batch_size=4 actor_rollout_ref.actor.ppo_mini_batch_size=4 \
+  alphasteer.mixed_rloo.verify_scoring=true
 ```
 
-Expect `actor/imitation_loss` above 0 once a group was steered and one of its steered rollouts was
-correct. Record the step's stage times and peak memory on both GPUs, and its teacher drops and cap
-hits. The group record includes the drift score for each candidate rollout and token retention on the first steered generation.
+Startup checks the model cards, selected-ID gather, returned teacher token IDs, and a known
+judge verdict on the live servers. Smoke verification compares the student’s sampled logprobs
+and independent teacher-forced probabilities at candidate boundaries. Inspect one accepted
+group under `runs/<experiment>/steered/` for exact token retention, remaining room, and mask
+behavior. A natural smoke can finish without a rescue. Positive imitation loss requires positive
+Q and β. Check that the exported smoke actor loads before launching the full run.
 
-**Budget.** Time the first three steps. If 30 steps would not fit the calendar, use
-`trainer.total_training_steps=20`.
+**Train and measure.** The default K is 1. Price K=2 on a separate pilot with
+`alphasteer.mixed_rloo.continuations=2`. Record `steered/second_only_rescues` among `steered/valid_first_two` groups and compare requested tokens,
+provider work and wall time before fixing K for the full run. Use the same override on resume.
 
-Metrics, besides verl's:
-- `alphasteer/root_accuracy` is the policy's unassisted accuracy on each step's new questions: its
-  on-policy rollouts. `alphasteer/answered`, `response_cap` (stopped by verl's 16,384-token
-  response cap), `infrastructure_errors`, `tool_calls`, `search_queries`, `browses` and
-  `generated_tokens` describe the same rollouts, as do `early_answer` (answered after at most two
-  tool calls) and `early_wrong` (those judged wrong; evaluation's early-wrong rate).
-  `alphasteer/invalid_rows` is the share of the update's rows without a valid outcome (a
-  tool-provider or judge failure); they carry no gradient.
-- `alphasteer/entropy` is the policy's token-mean entropy over its on-policy tokens before the
-  step's update; `_think` and `_action` split it into reasoning and the tool call or answer after
-  it (`selection.token_roles`). verl's `actor/entropy` also counts the steered rollouts.
-- `compute/*`, for the compute table:
-  - student trajectories;
-  - freshly generated student tokens;
-  - judge calls;
-  - the teacher's scoring prefill and generated tokens.
-- `steered/*`:
-  - the all-fail and steered questions, and the skips by reason;
-  - the teacher turns dropped, by reason;
-  - Q, the share of steered groups with Q > 0, the applied weight β·Q, and the trained teacher
-    tokens;
-  - cap hits of the steered rollouts;
-  - the entropy of the steered rollouts' own tokens (after the teacher turn), split the same way;
-  - `steered/teacher_nll[_think|_action]`: the student's mean NLL of each teacher turn before the
-    step's update (the quantity the imitation term trains), averaged over the step's turns;
-  - where the step's signal comes from: the questions that train something, in ordinary groups
-    and in steered groups, and the ordinary questions with every rollout correct (no signal).
-- `actor/imitation_loss`. Each all-fail group is also saved as one JSON under
-  `runs/<experiment>/steered/`.
+```bash
+PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo \
+  --config-path="$PWD/configs" --config-name=rl_mixed_rloo
+```
 
-Before launching:
-- Launch from the repository root with `PYTHONPATH="$PWD/src"`; the config resolves repository
-  paths with `$PWD`, and verl's processes import our modules from there.
-- Export the tool credentials as for collection; rollouts search and browse live. If
-  `alphasteer/invalid_rows` exceeds 0.25, a provider or the judge is failing: stop the run, fix
-  the cause, and rerun the same command. verl resumes from the newest recovery checkpoint.
-- Two GPUs: the 8B policy trains and generates on one (FSDP2 keeps its training state in CPU
-  memory), and the Qwen3-32B judge and teacher has the other.
-- Disk: each recovery checkpoint is ~98 GB, and verl keeps the newest two (~196 GB). Once the final
-  step is merged to `hf` (see Evaluation) and loads, its `global_step_*/actor` directories can go.
+| Inspect after the first three production-shaped steps | What it tells you |
+| --- | --- |
+| `alphasteer/root_accuracy`, `early_wrong`, `response_cap`, `invalid_rows` | Unassisted behavior and lost outcomes. Investigate provider or judge failures if invalid rows exceed 0.25. |
+| `steered/eligible_questions`, `steered_questions`, `no_valid_continuation`, `q_positive`, `signal_steered_questions` | Eligible, accepted and informative interventions. Names after the first in this row share the `steered/` prefix. |
+| `optimizer/<index>/*`, `actor/imitation_loss`, verl gradient norm and timing | Real rows, questions, trained tokens and teacher weight per sequential optimizer batch on the configured single actor rank. Padding 129 real rows to 192 creates a third 64-row update. |
+| `compute/*` | Dispatched/stored questions, padding, generation and scoring, judge requests, provider attempts, cache activity and reader usage. Request-seconds include queue time and overlap. Failed transport requests may have unknown server-side token usage. |
+| GPU and host telemetry | Sample both GPUs with `nvidia-smi dmon -s pucm` and host RAM with `vmstat 1`. Record peak memory and full step wall time alongside the ledger. |
 
-The run initializes from the intervention-only SFT export and records its weight digest in
-`checkpoints/<experiment>/lineage.json`. Training uses DeepForge only. verl's required validation
-loader points at the training file with initial and periodic validation disabled. Every ten steps
-verl saves a recovery checkpoint. Training rollouts and steered-group records live under
-`runs/<experiment>/`.
+The cost figure sums per-dispatch records under `runs/<experiment>/usage/`, including completed
+dispatches from repeated steps after recovery. In-flight work interrupted before a record can
+be written requires the provider logs for reconciliation.
 
-`requirements.txt` installs CPU PyTorch and verl on a laptop. That is enough to compose the config
-and run the agent loop, the mixed-policy worker, the credit, the loss and the reward without a GPU;
-vLLM and training need the GPU machine.
+If 30 steps exceed the measured calendar budget, use the planned 20-step endpoint. Keep four
+roots per question. The optional matched ordinary-RLOO control uses the same parent, questions
+and evaluation with `alphasteer.mixed_rloo.enable_steering=false` and a separate experiment
+name. Setting β to zero retains mixed-group credit.
+
+**Recover and export.** The production run saves every ten steps. Rerun the same command and
+experiment name after preemption and verify the restored global step. Session provenance records
+the configured parent on each launch. The original lineage identifies the evaluated parent.
+Allow storage for the two retained recovery checkpoints (estimated 196 GB total) plus the HF
+export. The Evaluation section gives the merge, serving, evaluation and report commands.
 
 ## Evaluation
 
@@ -317,11 +290,11 @@ python src/main.py evaluate --model qwen3-8b --dry-run
 
 | Paper column | Population | Draws per question | Attempts per row |
 | --- | --- | ---: | ---: |
-| BrowseComp-EN | 1,266 English test questions | 4 | 5,064 |
+| BrowseComp-EN | 1,266 English test questions | 1 | 1,266 |
 | GAIA-103 | 103 pinned text-only validation questions | 4 | 412 |
 | FRAMES | 824 test questions, open web | 4 | 3,296 |
 
-A row is 8,772 attempts.
+A row is 4,974 attempts, or 19,896 across the four rows. BrowseComp reports single-draw accuracy. The four-draw coverage and split-half figures use GAIA and FRAMES.
 
 The dry run marks each local release as prepared or missing. Each policy sees the question
 and the same search, browse and reader tools. The budget is 32,768 context tokens, 24,576
@@ -351,7 +324,7 @@ Their outputs and tool cache live in `runs/eval-dev/`. A row's `profile.json` re
 time, newly graded attempts/hour, disk growth, provider failures and peak sampled GPU memory. The
 report includes search queries, reader chunks and cache usage per attempt.
 
-For a first cost estimate of a row, divide its 5,064 BrowseComp attempts by the BrowseComp
+For a first cost estimate of a row, divide its 1,266 BrowseComp attempts by the BrowseComp
 panel's graded attempts/hour, and its other 3,708 attempts by the FRAMES panel's rate. Budget API
 calls separately.
 

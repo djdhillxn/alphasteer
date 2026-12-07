@@ -28,7 +28,7 @@ import transfer_queue as tq
 import verl.trainer.ppo.v1.trainer_base as trainer_base
 from tensordict import TensorDict
 
-from data import load_json, save_json, save_provenance, weights_identity
+from data import save_json, save_provenance, weights_identity
 from rl_agent import ROOT, AlphaSteerAgentLoop, collection_config, model_request, prefix_digest, restart_state, served_model
 from agent import logprob_tables
 from selection import TOP_K, eligible_turns, scored_turn, select_turn, student_support, support_args, token_roles
@@ -58,9 +58,9 @@ def check_settings(config):
     # (assign_credit), so verl's own pass must be the same estimator.
     if config.algorithm.adv_estimator != "rloo":
         raise ValueError("Mixed-policy RLOO's credit is leave-one-out: set algorithm.adv_estimator to rloo")
-    reward_model = config.reward.reward_model
-    if not (reward_model.enable and reward_model.enable_resource_pool):
-        raise ValueError("The teacher is the judge's Qwen3-32B server: serve the reward model on its own GPU")
+    if config.reward.reward_model.enable:
+        raise ValueError("The judge and teacher are the collection config's Qwen3-32B server, which `main.py rl` starts "
+                         "beside verl: set reward.reward_model.enable to false")
     rollout = config.actor_rollout_ref.rollout
     if rollout.n < 2:
         raise ValueError("RLOO needs at least two on-policy rollouts")
@@ -114,6 +114,7 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
         self.settings = self.config.alphasteer.mixed_rloo
         collection = collection_config(self.config.alphasteer.base_config)
         self.steering, self.teacher, self.inference = collection["steering"], collection["teacher"], collection["inference"]
+        self.teacher_url = self.teacher["base_url"].rstrip("/") + "/completions"
         self.seed, self.generated_budget = collection["seed"], self.inference["max_generated_tokens"]
         self.eos_ids = {self.tokenizer.convert_tokens_to_ids(token) for token in ("<|im_end|>", "<|endoftext|>")}
 
@@ -304,10 +305,11 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
                                    tools=ToolListWrap(self.tools))
 
     async def _model_request(self, body, work, stage, student=False):
-        address = self.config.alphasteer.student_server if student else self.config.alphasteer.teacher_router
-        model = self.config.actor_rollout_ref.model.path if student else self.config.reward.reward_model.model_path
-        return await model_request(f"http://{address}/v1/completions", {"model": model, **body},
-                                   self.config.alphasteer.teacher_timeout_seconds, self.teacher["retries"], work, stage)
+        """A completion from the live rollout policy (`student`) or the teacher's server (the judge's)."""
+        url = f"http://{self.config.alphasteer.student_server}/v1/completions" if student else self.teacher_url
+        model = self.config.actor_rollout_ref.model.path if student else self.teacher["model"]
+        return await model_request(url, {"model": model, **body}, self.config.alphasteer.teacher_timeout_seconds,
+                                   self.teacher["retries"], work, stage)
 
     async def _select(self, source, work):
         """Prefill the exact emitted sequence. Only assistant spans contribute support and scores."""
@@ -475,24 +477,15 @@ class AlphaSteerTrainer(PPOTrainerSync):
         directory.mkdir(parents=True, exist_ok=True)
         initialization = {"parent_checkpoint": os.path.relpath(parent, ROOT), "parent_sha256": weights_identity(parent)}
         super()._setup()
-        lineage = directory / "lineage.json"
-        if not self.global_steps:
-            save_json(lineage, initialization)
-        else:
-            original = lineage
-            if self.config.trainer.resume_mode == "resume_path":
-                original = Path(self.config.trainer.resume_from_path).resolve().parent / "lineage.json"
-            if original != lineage or not lineage.exists():
-                inherited = load_json(original) if original.is_file() else {
-                    "parent_checkpoint": None, "parent_sha256": None, "resumed_step": self.global_steps}
-                save_json(lineage, inherited)
-        save_provenance(directory, "rl", {"configured_parent": initialization, "resumed_step": self.global_steps,
+        # The run saves only its final policy, so it always starts at step 0 from this parent; evaluation
+        # finds this file above the exported model (agent.training_lineage).
+        save_json(directory / "lineage.json", initialization)
+        save_provenance(directory, "rl", {"configured_parent": initialization,
                                           "flashinfer_sampler": os.getenv("VLLM_USE_FLASHINFER_SAMPLER"),
                                           "continuations": self.settings.continuations,
                                           "steering_enabled": self.settings.enable_steering})
-        # Steered groups send teacher requests to the judge's server through verl's reward router.
-        # The workers are created after this, from this same config object.
-        self.config.alphasteer.teacher_router = self.reward_loop_manager.reward_router_address
+        # Top-20 scoring asks the live rollout policy. The workers are created after this, from this
+        # same config object.
         self.config.alphasteer.student_server = self.llm_server_manager.server_addresses[0]
 
     def _submit_batch_to_rollout(self, batch):
@@ -503,21 +496,22 @@ class AlphaSteerTrainer(PPOTrainerSync):
     def on_init_end(self):
         super().on_init_end()  # the synchronized rollout engine is awake
         # Exercise both routes before dispatching any live web-tool requests.
-        student = self.config.alphasteer.student_server
-        teacher = self.config.alphasteer.teacher_router
-        with httpx.Client(timeout=self.config.alphasteer.teacher_timeout_seconds) as client:
+        collection = collection_config(self.config.alphasteer.base_config)
+        student = "http://" + self.config.alphasteer.student_server
+        teacher = collection["teacher"]["base_url"].rstrip("/").removesuffix("/v1")
+        with httpx.Client(timeout=self.config.alphasteer.teacher_timeout_seconds, trust_env=False) as client:
             def model_id(address, expected):
-                response = client.get(f"http://{address}/v1/models")
+                response = client.get(f"{address}/v1/models")
                 response.raise_for_status()
                 return served_model(response.json(), expected)
 
             def complete(address, name, body):
-                response = client.post(f"http://{address}/v1/completions", json={"model": name, **body})
+                response = client.post(f"{address}/v1/completions", json={"model": name, **body})
                 response.raise_for_status()
                 return response.json()["choices"][0]
 
             policy = model_id(student, self.config.actor_rollout_ref.model.path)
-            judge = model_id(teacher, self.config.reward.reward_model.model_path)
+            judge = model_id(teacher, collection["teacher"]["model"])
             if self.settings.enable_steering:
                 prompt = [151644, 8948, 198, 40, 30]
                 body = {"prompt": prompt, "max_tokens": 1, "temperature": 0., "prompt_logprobs": TOP_K}
@@ -546,7 +540,7 @@ class AlphaSteerTrainer(PPOTrainerSync):
                     del entries, support
                     print(f"Long Top-20 prefill passed on both servers ({length} prompt tokens)", flush=True)
             from grading import JUDGE_RESPONSE_FORMAT, judge_messages, parse_verdict
-            response = client.post(f"http://{teacher}/v1/chat/completions", json={
+            response = client.post(f"{teacher}/v1/chat/completions", json={
                 "model": judge, "messages": judge_messages("What is 1 + 1?", "2", "2"), "temperature": 0.,
                 "max_tokens": 512, "chat_template_kwargs": {"enable_thinking": False},
                 "response_format": JUDGE_RESPONSE_FORMAT})
@@ -583,7 +577,9 @@ class AlphaSteerTrainer(PPOTrainerSync):
             row["work"] = extra.get("work", {})
             row["judge_work"] = judge_usage(extra)
             if not padding and row.get("group", {}).get("contract_error"):
-                raise RuntimeError(f"RL model contract failed for {uid}: {row['group']['contract_error']}")
+                # The group was stored unsteered and trains nothing; `steered/skipped_model_contract`
+                # counts these per step (a run where it stays high is not steering).
+                logger.warning("Steering contract failed for %s: %s", uid, row["group"]["contract_error"])
             rows.append(row)
         credit = assign_credit(rows)
 

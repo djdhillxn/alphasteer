@@ -251,13 +251,13 @@ def grading_plan(config, baseline):
             "judge": config["judge"]["base_url"], "workers": config["grading"]["workers"]}
 
 
-def grade_run(config, source, directory, resume):
-    """Grade (or resume grading) the latest retry of every finished baseline attempt."""
+def grade_run(config, source, directory):
+    """Grade the latest retry of every finished baseline attempt not graded yet (a new run, or the one at `directory`)."""
     from filelock import FileLock
 
     validate_config(config)
     source, directory = Path(source).resolve(), Path(directory).resolve()
-    directory.mkdir(parents=True, exist_ok=resume)
+    directory.mkdir(parents=True, exist_ok=True)
     with FileLock(str(directory / ".grading.lock"), timeout=0):
         if not (directory / "run.json").is_file():
             (directory / "records").mkdir(exist_ok=True)

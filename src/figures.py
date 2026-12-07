@@ -6,9 +6,8 @@ beside it read. Every figure uses what exists: one whose runs are missing is ski
 the result, and an unfinished run is used as it stands (AGENTS.md).
 
 Conventions (FIGURES_PLAN §7). Rates are fractions. Accuracy intervals resample questions with
-evaluation's bootstrap (configs/eval.json), proportions get 95% Wilson intervals, paired binary
-outcomes an exact McNemar test, and RL curves use bins of `rl.bin_steps` steps. A missing number is
-written as nan, which pgfplots skips.
+evaluation's bootstrap (configs/eval.json), proportions get 95% Wilson intervals, and RL curves
+use bins of `rl.bin_steps` steps. A missing number is written as nan, which pgfplots skips.
 
 Sources, by figure number in the plan:
   collection  #2, #6, #8, #13 and Figure 2: the steering run's candidates, their baseline episodes
@@ -72,12 +71,6 @@ def wilson(successes, trials):
     centre = (rate + z2 / (2 * trials)) / (1 + z2 / trials)
     half = Z * math.sqrt(rate * (1 - rate) / trials + z2 / (4 * trials * trials)) / (1 + z2 / trials)
     return {"rate": rate, "lo": max(0.0, centre - half), "hi": min(1.0, centre + half)}
-
-
-def mcnemar(b, c):
-    """Exact two-sided McNemar p-value: b of the b + c discordant pairs against a fair coin."""
-    n = b + c
-    return min(1.0, 2 * sum(math.comb(n, i) for i in range(min(b, c) + 1)) / 2 ** n) if n else 1.0
 
 
 def average(values):
@@ -259,23 +252,7 @@ def candidate_facts(row, candidate, episode):
         facts.update(student=action(selection["kinds"][turn], student), teacher=action(None, teacher))
         if (facts["student"], facts["teacher"]) == ("search", "search"):
             facts["overlap"] = jaccard(query_words(student), query_words(teacher))
-        if candidate.get("control"):
-            facts["pair"] = (candidate["continuations"][0]["grade"]["verdict"]["correct"],
-                             candidate["control"]["grade"]["verdict"]["correct"])
     return facts
-
-
-def paired_redraw(facts, summary, out):
-    """#2a: the teacher's turn vs. the student's own redraw from the same state, on the paired states."""
-    pairs = Counter(fact["pair"] for fact in facts if "pair" in fact)
-    both, teacher, student, neither = (pairs[True, True], pairs[True, False], pairs[False, True], pairs[False, False])
-    total = sum(pairs.values())
-    out.table("steer_paired", [{"x": 0, "arm": "teacher", "correct": both + teacher, "pairs": total, **wilson(both + teacher, total)},
-                               {"x": 1, "arm": "student", "correct": both + student, "pairs": total, **wilson(both + student, total)}])
-    counts = {"both": both, "teacher_only": teacher, "student_only": student, "neither": neither}
-    out.table("steer_paired_counts", [{**counts, "pairs": total, "p_mcnemar": mcnemar(teacher, student)}])
-    out.result["checks"]["paired_counts_match_summary"] = (
-        {key: value for key, value in counts.items() if value} == summary.get("paired_first_draw", {}))
 
 
 def rescue_by_position(facts, out):
@@ -388,11 +365,10 @@ def entropy_by_position(baseline, positions, out):
 
 
 def collection_tree(facts, grading, plan, sft, out):
-    """#13: collection as a counted tree (node, parent, count), the paired redraw beside the
-    rescues, SFT records per arm, and teacher rejections by reason (every rejected sample)."""
+    """#13: collection as a counted tree (node, parent, count), SFT records per arm, and teacher
+    rejections by reason (every rejected sample)."""
     statuses = Counter(fact["status"] for fact in facts)
     checked = [fact for fact in facts if fact["status"] == "completed"]
-    pairs = Counter(fact["pair"] for fact in checked if "pair" in fact)
     rescued = sum(fact["accepted"] for fact in checked)
     scored = sum("selected" in fact for fact in facts)
     nodes = [("questions", "root", len(plan["question_ids"])),
@@ -402,8 +378,8 @@ def collection_tree(facts, grading, plan, sft, out):
              ("ungraded", "attempts", grading["planned_attempts"] - grading["correct"] - len(facts)),
              ("no_eligible_turn", "failed", statuses["no_eligible_turn"]),
              ("scored", "failed", scored),
-             # Stopped before or after scoring: pending, or a provider or judge failure (steer --resume
-             # continues them). Both are 0 in a finished run.
+             # Stopped before or after scoring: pending, or a provider, judge or code failure (the next
+             # collect or steer run continues them). Both are 0 in a finished run.
              ("unscored", "failed", len(facts) - statuses["no_eligible_turn"] - scored),
              ("teacher_rejected", "scored", statuses["teacher_rejected"]),
              ("checked", "scored", len(checked)),
@@ -412,10 +388,7 @@ def collection_tree(facts, grading, plan, sft, out):
              ("checked_at_fallback", "checked", sum(fact["rank"] != 1 for fact in checked)),
              ("rescued", "checked", rescued),
              ("not_rescued", "checked", len(checked) - rescued),
-             ("rescued_questions", "rescued", len({fact["question_id"] for fact in checked if fact["accepted"]})),
-             ("paired", "checked", sum(pairs.values())),
-             ("paired_both", "paired", pairs[True, True]), ("paired_teacher_only", "paired", pairs[True, False]),
-             ("paired_student_only", "paired", pairs[False, True]), ("paired_neither", "paired", pairs[False, False])]
+             ("rescued_questions", "rescued", len({fact["question_id"] for fact in checked if fact["accepted"]}))]
     for arm in sft["arms"]:
         manifest = resolve(sft["buffer"].format(arm=arm)) / "manifest.json"
         if manifest.is_file():
@@ -522,7 +495,6 @@ def collection_figures(config, out):
         candidate = load_json(steering / row["candidate_file"]) if row.get("candidate_file") else {}
         episode = load_json(grades / candidate["source"]["episode_file"]) if candidate.get("selection") else None
         facts.append(candidate_facts(row, candidate, episode))
-    paired_redraw(facts, load_json(steering / "summary.json"), out)
     rescue_by_position(facts, out)
     # #11's reference: the same selector on the base model, with s* steered only at rank 1 (RL has no fallback).
     selected = [{"turn": fact["selected"] + 1, "position": (fact["selected"] + 1) / fact["turns"], "teacher": fact.get("teacher"),
@@ -1029,8 +1001,8 @@ def eval_figures(config, out, evaluation):
 def ledger(config, out, evaluation, report, rl):
     """#15: what each stage spent, long (stage, quantity, value) and per stage for the plot.
 
-    Collection is the steering summary's usage (the baseline run, teacher scoring and turns, the
-    continuations and the paired redraws); SFT adds the cost per exported question; RL sums the
+    Collection is the steering summary's usage (the baseline run, teacher scoring and turns, and the
+    continuations); SFT adds the cost per exported question; RL sums the
     per-dispatch work records, including retries and tool traffic from all rollout roles; evaluation is mean usage × attempts of each finished cell.
     """
     rows, stages = [], []
@@ -1043,9 +1015,9 @@ def ledger(config, out, evaluation, report, rl):
                        "student_tokens": usage.get("baseline_generated_tokens"), "student_scoring_tokens": 0,
                        "teacher_prefill_tokens": 0, "teacher_generated_tokens": 0})
         stages.append({"stage": "steering",
-                       **{key: sum(usage.get(f"{prefix}{key}", 0) for prefix in ("teacher_", "rollout_", "control_rollout_"))
+                       **{key: sum(usage.get(f"{prefix}{key}", 0) for prefix in ("teacher_", "rollout_"))
                           for key in ("search_queries", "browses")},
-                       "student_tokens": usage.get("student_rollout_tokens", 0) + usage.get("control_student_rollout_tokens", 0),
+                       "student_tokens": usage.get("student_rollout_tokens", 0),
                        "student_scoring_tokens": usage.get("student_scoring_tokens", 0),
                        "teacher_prefill_tokens": usage.get("teacher_scoring_tokens", 0) + usage.get("teacher_prompt_tokens", 0),
                        "teacher_generated_tokens": usage.get("teacher_completion_tokens", 0)})

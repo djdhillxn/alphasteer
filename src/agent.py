@@ -16,20 +16,22 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from corpus import corpus_settings
+from corpus import retriever_settings
 from data import json_sha256, weights_identity, load_dataset, load_json, read_jsonl, write_jsonl, save_json, save_provenance
 from selection import TOP_K, student_support, support_args
 from tools import EXCERPT_METHOD, InfrastructureError, TOOL_SCHEMAS, WebTools, local_corpus_url, parse_call, request_with_retries
 
 
 ROOT = Path(__file__).resolve().parents[1]
-UNFINISHED = {"pending", "running", "interrupted", "infrastructure_error"}
+# Attempts a rerun retries. `error` is an unexpected exception in our own code, kept with its traceback.
+UNFINISHED = {"pending", "running", "interrupted", "infrastructure_error", "error"}
 FINAL_STEP = "Final step: no further tools are available. Give your final answer now."
 TOKENIZER_FILES = ["tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "config.json",
                    "generation_config.json", "special_tokens_map.json"]
@@ -75,7 +77,15 @@ def validate_config(config):
     counts(inference, "inference", ("max_tokens_per_turn", "max_generated_tokens", "max_tool_calls", "max_assistant_turns"))
     require(0 < inference.get("context_budget", inference["max_model_len"]) <= inference["max_model_len"],
             "inference.context_budget must be in (0, max_model_len]")
-    corpus_settings(tools["corpus"])
+    retriever = retriever_settings(tools["corpus"])
+    if "embedder" in config:
+        embedder = config["embedder"]
+        require(urlparse(embedder["base_url"]).path.rstrip("/") == "/v1", "embedder.base_url must end in /v1")
+        counts(embedder, "embedder", ("max_num_seqs", "max_num_batched_tokens", "timeout_seconds"))
+        require(0 < embedder["gpu_memory_utilization"] < 1, "embedder.gpu_memory_utilization must be in (0, 1)")
+        # The corpus server checks the live embedder on one page embedded at the index's full length.
+        require(embedder["max_num_batched_tokens"] >= retriever["max_document_tokens"],
+                "embedder.max_num_batched_tokens must hold one page at the retriever's max_document_tokens")
     require(local_corpus_url(tools["corpus_url"]), "tools.corpus_url must be a local http://127.0.0.1:PORT URL")
     counts(tools, "tools", ("search_results", "browse_excerpts", "browse_window_words", "browse_max_page_words",
                             "search_timeout_seconds", "browse_timeout_seconds"))
@@ -99,8 +109,6 @@ def validate_config(config):
         steering = config["steering"]
         require(0 <= steering["action_weight"] <= 1, "steering.action_weight must be in [0, 1]")
         counts(steering, "steering", ("continuations", "workers"))
-        paired = steering.get("paired_control_questions", 0)
-        require(type(paired) is int and paired >= 0, "steering.paired_control_questions must be a nonnegative integer")
         # Top-k re-scores each turn's whole sequence on the student server, and vLLM rejects a prompt
         # that fills its context (it needs room for one output token). A turn cut off at the agent's
         # budget therefore needs a server limit above that budget.
@@ -171,8 +179,18 @@ def vllm_command(model, revision, settings, weights=None):
 
 
 def checkpoint_path(models):
-    """The fine-tuned student's checkpoint directory, or None for the pinned base model."""
-    return str(ROOT / models["checkpoint"]) if models.get("checkpoint") else None
+    """The fine-tuned student's weights directory, or None for the pinned base model.
+
+    A verl run directory (it records `latest_checkpointed_iteration.txt`) stands for the Hugging
+    Face export of its newest saved step, so the RL row follows however many steps the run took.
+    """
+    if not models.get("checkpoint"):
+        return None
+    path = ROOT / models["checkpoint"]
+    if (path / "latest_checkpointed_iteration.txt").is_file():
+        step = int((path / "latest_checkpointed_iteration.txt").read_text().strip())
+        path = path / f"global_step_{step}" / "actor" / "huggingface"
+    return str(path)
 
 
 def server_command(config):
@@ -192,6 +210,33 @@ def launch(command, settings, api_key, dry_run=False):
 
 def serve(config, dry_run=False):
     launch(server_command(config), config["inference"], model_api_key(config, "student"), dry_run)
+
+
+def embedder_command(config):
+    """Serve the corpus's retriever (Qwen3-Embedding, `retriever` in configs/datasets.json).
+
+    vLLM's pooling runner reads the model's sentence-transformers modules: last-token pooling,
+    then L2 normalization. The corpus server sends token IDs, so it alone decides truncation; the
+    server's context holds the longest page the index embeds (`max_document_tokens`).
+    """
+    settings = config["embedder"]
+    retriever = retriever_settings(config["tools"]["corpus"])
+    endpoint = urlparse(settings["base_url"])
+    if endpoint.hostname not in ("127.0.0.1", "localhost") or endpoint.scheme != "http":
+        raise ValueError("Local serving expects an http://127.0.0.1:PORT/v1 base URL")
+    return [
+        sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+        "--model", retriever["model"], "--revision", retriever["revision"], "--runner", "pooling", "--convert", "embed",
+        "--served-model-name", settings["served_model"], "--host", endpoint.hostname, "--port", str(endpoint.port or 80),
+        "--dtype", "bfloat16", "--max-model-len", str(retriever["max_document_tokens"]),
+        "--gpu-memory-utilization", str(settings["gpu_memory_utilization"]),
+        "--max-num-seqs", str(settings["max_num_seqs"]), "--max-num-batched-tokens", str(settings["max_num_batched_tokens"]),
+    ]
+
+
+def serve_embedder(config, dry_run=False):
+    validate_config(config)
+    launch(embedder_command(config), config["embedder"], None, dry_run)
 
 
 def load_tokenizer(directory):
@@ -341,7 +386,7 @@ def teacher_command(config):
 
 
 def serve_teacher(config, dry_run=False):
-    """One Qwen3-32B server (GPU 1) handles both teacher and judge requests."""
+    """One Qwen3-32B server handles both teacher and judge requests."""
     launch(teacher_command(config), config["teacher"], model_api_key(config, "teacher"), dry_run)
 
 
@@ -352,21 +397,23 @@ class Teacher(Endpoint):
 
 
 def check_steering(config):
-    """Compare selected-ID teacher scores with ordinary teacher forcing on short fixed prefixes."""
-    from contextlib import ExitStack, closing
+    """Compare selected-ID teacher scores with ordinary teacher forcing on short fixed prefixes.
+
+    Collection scores the student's saved top 20 (never a live student), so only the teacher server
+    is needed. Each requested row is half the teacher's own top tokens and half tokens outside them:
+    the prompt-support patch must return every requested ID, at the teacher-forcing value.
+    """
+    from contextlib import closing
 
     validate_config(config)
     prompt, response = [151644, 8948, 198], [40, 30]
-    with ExitStack() as stack:
-        student = stack.enter_context(closing(Endpoint(config["inference"],
-            checkpoint_path(config["models"]) or config["models"]["student"], model_api_key(config, "student"))))
-        teacher = stack.enter_context(closing(Teacher(config, None)))
-        own = student.prompt_logprobs(prompt, response, TOP_K)
-        support = [student_support(row) for row in own]
-        # Include a token outside the teacher's natural top K to exercise the extension.
+    with closing(Teacher(config, None)) as teacher:
         native = teacher.prompt_logprobs(prompt, response, TOP_K)
-        for row, natural in zip(support, native):
-            row[-1] = next(token for token in range(2 * TOP_K + 2) if token not in natural and token not in row)
+        support = []
+        for natural in native:
+            own = sorted(natural, key=lambda token: (-natural[token], token))[:TOP_K // 2]
+            outside = [token for token in range(4 * TOP_K) if token not in natural][:TOP_K - len(own)]
+            support.append(own + outside)
         scored = teacher.prompt_logprobs(prompt, response, TOP_K, support_args(support))
         errors = []
         for i, row in enumerate(support):
@@ -501,6 +548,10 @@ def rollout(config, record, model, web, stop, seed_key, first_turn=0, save=None)
             record["status"] = "assistant_turn_budget_exhausted"
     except InfrastructureError as error:
         record["status"], record["error"] = "infrastructure_error", error.details
+    except Exception as error:
+        # A bug in one trajectory stops that trajectory, not the run; a rerun retries it.
+        record["status"], record["error"] = "error", {"type": type(error).__name__, "message": str(error),
+                                                      "traceback": traceback.format_exc()}
     finally:
         record["finished_at_utc"] = utc_now()
         record["seconds"] = time.monotonic() - started
@@ -673,8 +724,8 @@ def summarize(directory):
     return summary
 
 
-def run_baseline(config, directory, resume, tool_cache=None):
-    """Collect (or resume) student episodes; unfinished attempts get a new retry file.
+def run_baseline(config, directory, tool_cache=None):
+    """Collect student episodes, or continue a run that exists: unfinished attempts get a new retry file.
 
     `tool_cache` replaces the run's own cache folder with a shared one (evaluation shares one
     across all rows, so a repeated query gets the same observation).
@@ -683,7 +734,7 @@ def run_baseline(config, directory, resume, tool_cache=None):
 
     validate_config(config)
     directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=resume)
+    directory.mkdir(parents=True, exist_ok=True)
     with FileLock(str(directory / ".run.lock"), timeout=0):
         if not (directory / "run.json").is_file():
             tasks, manifest = selected_records(config)
@@ -703,9 +754,7 @@ def run_baseline(config, directory, resume, tool_cache=None):
             if "evaluation" in config and checkpoint_path(config["models"]):
                 weights = Path(checkpoint_path(config["models"]))
                 identity["weights_sha256"] = weights_identity(weights)
-                path = (weights.parents[1] / "lineage.json" if config["evaluation"].get("parent")
-                        else weights / "training_lineage.json")
-                identity["lineage"] = load_json(path) if path.is_file() else None
+                identity["lineage"] = training_lineage(weights)
             save_provenance(directory, "baseline", {"student_server": student.identity, "tools": web.identity,
                                                     "tool_cache": str(cache), **identity})
             by_id = {task["id"]: task for task in tasks}
@@ -727,6 +776,21 @@ def run_baseline(config, directory, resume, tool_cache=None):
                 student.close()
             summary = summarize(directory)
         return summary
+
+
+def training_lineage(weights):
+    """What a fine-tuned checkpoint was trained from: SFT exports `training_lineage.json` beside the
+    weights; an RL run writes `lineage.json` at its checkpoint root, some levels above an exported
+    step (`global_step_N/actor/huggingface`). None when neither is found below the repository."""
+    weights = Path(weights).resolve()
+    if (weights / "training_lineage.json").is_file():
+        return load_json(weights / "training_lineage.json")
+    for folder in weights.parents:
+        if folder == ROOT or ROOT not in folder.parents:
+            break
+        if (folder / "lineage.json").is_file():
+            return load_json(folder / "lineage.json")
+    return None
 
 
 def show_trajectory(directory, question_id, attempt=0, chatml=False, turn=-1):

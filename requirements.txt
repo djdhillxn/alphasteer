@@ -4,7 +4,8 @@ openai==2.54.0
 filelock==4.2.0
 tokenizers==0.22.2
 pyarrow==24.0.0
-tantivy==0.27.0
+# The dense indexes are NumPy arrays (NumPy also comes with PyTorch, pyarrow and vLLM).
+numpy
 
 # Training framework. On a laptop this installs CPU PyTorch, which is enough to check our
 # verl extensions (agent loop, reward, data, configs); requirements-gpu.txt pins the CUDA

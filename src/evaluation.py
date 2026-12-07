@@ -7,15 +7,14 @@ import subprocess
 import threading
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
 import torch
 
-from agent import UNFINISHED, attempt_key, indexed_attempts, retry_files, Endpoint, checkpoint_path, connect, model_api_key, plan, run_baseline, selected_records, summarize, utc_now
+from agent import UNFINISHED, attempt_key, indexed_attempts, retry_files, plan, run_baseline, selected_records, summarize, utc_now
 from data import dataset_settings, json_sha256, load_json, read_jsonl, save_bytes, save_json
-from grading import MODEL_FAILURES, SCORER, Judge, grade_run, grading_summary, baseline_entries, latest_grade
+from grading import MODEL_FAILURES, SCORER, grade_run, grading_summary, baseline_entries, latest_grade
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,11 +30,13 @@ BEHAVIOUR = ("tool_calls", "search_queries", "browses", "blocked", "turns", "gen
 # ---------------------------------------------------------------------------
 
 def row_config(evaluation, row):
-    """The collection config of one row: the base config with the row's section overrides."""
+    """The collection config of one row: the base config with the evaluation's section overrides
+    (`config`: the GPU shares beside the evaluation corpus's embedder), then the row's."""
     model = evaluation["models"][row]
     config = load_json(ROOT / evaluation["base_config"])
-    for section, values in model.get("config", {}).items():
-        config[section] = {**config[section], **values}
+    for overrides in (evaluation.get("config", {}), model.get("config", {})):
+        for section, values in overrides.items():
+            config[section] = {**config[section], **values}
     config["evaluation"] = {"row": row, "label": model["label"], "parent": model.get("parent")}
     config["inference"]["compact_trace"] = True
     return config
@@ -139,7 +140,7 @@ def evaluation_plan(evaluation, row, overrides=None):
 
 @contextmanager
 def development_profile(evaluation, row, runs, enabled):
-    """Time a development invocation including both servers and sample per-device VRAM."""
+    """Time a development generation run (student, embedder and corpus servers) and sample per-device VRAM."""
     if not enabled:
         yield
         return
@@ -148,9 +149,9 @@ def development_profile(evaluation, row, runs, enabled):
     def disk_bytes():
         return sum(p.stat().st_size for directory in (*[p for pair in runs.values() for p in pair], cache) for p in directory.rglob("*") if p.is_file())
 
-    def completed():
-        return sum(sum(r["correct"] is not None for r in attempt_rows(b, g))
-                   for b, g in runs.values() if (b / "index.jsonl").is_file())
+    def finished():
+        return sum(sum(row["status"] not in UNFINISHED for row in indexed_attempts(b))
+                   for b, _ in runs.values() if (b / "run.json").is_file())
 
     stop, peaks = threading.Event(), {}
     def sample():
@@ -166,7 +167,7 @@ def development_profile(evaluation, row, runs, enabled):
             stop.wait(2)
 
     started_ns = time.time_ns()
-    before, size, start = completed(), disk_bytes(), time.monotonic()
+    before, size, start = finished(), disk_bytes(), time.monotonic()
     monitor = threading.Thread(target=sample, daemon=True)
     monitor.start()
     try:
@@ -174,82 +175,73 @@ def development_profile(evaluation, row, runs, enabled):
     finally:
         stop.set()
         monitor.join()
-        elapsed, count = time.monotonic() - start, completed() - before
+        elapsed, count = time.monotonic() - start, finished() - before
         root.mkdir(parents=True, exist_ok=True)
         profile = root / "profile.json"
         history = load_json(profile) if profile.exists() else []
         failures = Counter()
-        for baseline, grades in runs.values():
+        for baseline, _ in runs.values():
             for path in (baseline / "episodes").glob("*.gz"):
                 if path.stat().st_mtime_ns < started_ns:
                     continue
                 episode = load_json(path)
-                if episode["status"] == "infrastructure_error":
-                    failures[(episode.get("error") or {}).get("service", "unknown")] += 1
-            for path in (grades / "records").glob("*.gz"):
-                if path.stat().st_mtime_ns >= started_ns and load_json(path)["status"] == "judge_error":
-                    failures["judge"] += 1
-        history.append({"sets": list(runs), "row": row, "provider_errors_this_invocation": dict(failures), "ended_at": utc_now(), "seconds": elapsed, "new_graded_attempts": count,
-                        "graded_per_hour": 3600 * count / elapsed, "disk_growth_bytes": disk_bytes() - size,
-                        "peak_sampled_vram_mib": peaks})
+                if episode["status"] in ("infrastructure_error", "error"):
+                    failures[(episode.get("error") or {}).get("service", episode["status"])] += 1
+        history.append({"sets": list(runs), "row": row, "failures_this_invocation": dict(failures), "ended_at": utc_now(),
+                        "seconds": elapsed, "new_finished_attempts": count, "finished_per_hour": 3600 * count / elapsed,
+                        "disk_growth_bytes": disk_bytes() - size, "peak_sampled_vram_mib": peaks})
         save_json(profile, history)
 
 
-def run_eval(evaluation, row, resume, overrides=None):
-    """Generate and grade every set of `row` as far as the online servers allow; returns their progress."""
-    runs = {name: run_paths(evaluation, row, name) for name in evaluation["sets"]}
-    if not resume and any(path.exists() for paths in runs.values() for path in paths):
-        raise ValueError(f"{ROOT / evaluation['output'] / row} already has runs; rerun with --resume")
-    if resume:
-        # A hard stop can leave durable episodes/verdicts newer than their derived indexes.
-        from filelock import FileLock
-        for baseline, grades in runs.values():
-            for folder, subdir, refresh, lock in ((baseline, "episodes", summarize, ".run.lock"),
-                                                  (grades, "records", grading_summary, ".grading.lock")):
-                if not (folder / "run.json").is_file():
-                    continue
-                with FileLock(str(folder / lock), timeout=0):
-                    index = folder / "index.jsonl"
-                    stamp = index.stat().st_mtime_ns if index.exists() else -1
-                    if stamp < 0 or any(p.stat().st_mtime_ns > stamp for p in (folder / subdir).glob("*.gz")):
-                        refresh(folder)
-    status = {name: progress(*paths) for name, paths in runs.items()}
-    if all(state["to_generate"] == 0 and state["to_grade"] == 0 for state in status.values()):
-        return status
-    config = row_config(evaluation, row)
-    student = connect(lambda: Endpoint(config["inference"], checkpoint_path(config["models"]) or config["models"]["student"],
-                                       model_api_key(config, "student")))
-    judge = connect(lambda: Judge(config))
-    shared_server = config["inference"]["base_url"] == config["judge"]["base_url"]
-    for client in (student, judge):
-        if client:
-            client.close()
-    if not student and not judge:
-        raise ValueError(f"No server is online: start `serve --model {row}` to generate or `serve-teacher` to grade")
-    # Grade a completed set while the next set generates on the other GPU.
-    def finish_grading(baseline, grades):
-        settings = load_json((grades if (grades / "config.json").is_file() else baseline) / "config.json")
-        grade_run(settings, baseline, grades, grades.exists())
+def progress_of(evaluation, row, names):
+    return {name: progress(*run_paths(evaluation, row, name)) for name in names}
 
-    dev = all(name in evaluation["development"] for name in runs)
-    with development_profile(evaluation, row, runs, dev), ThreadPoolExecutor(max_workers=1) as pool:
-        previous = None
+
+def refresh_indexes(evaluation, row, names):
+    """Rebuild the indexes a hard stop left older than the episodes or verdicts they list."""
+    from filelock import FileLock
+
+    for name in names:
+        baseline, grades = run_paths(evaluation, row, name)
+        for folder, subdir, refresh, lock in ((baseline, "episodes", summarize, ".run.lock"),
+                                              (grades, "records", grading_summary, ".grading.lock")):
+            if not (folder / "run.json").is_file():
+                continue
+            with FileLock(str(folder / lock), timeout=0):
+                index = folder / "index.jsonl"
+                stamp = index.stat().st_mtime_ns if index.exists() else -1
+                if stamp < 0 or any(p.stat().st_mtime_ns > stamp for p in (folder / subdir).glob("*.gz")):
+                    refresh(folder)
+
+
+def generate_row(evaluation, row, names, overrides=None):
+    """Generate the sets `names` of `row` with its student server online (pipeline.evaluate starts it).
+
+    A set whose run exists continues with its saved config; `overrides` (command-line baseline
+    settings) shape a new run, and `workers` also applies to one that exists.
+    """
+    refresh_indexes(evaluation, row, names)
+    runs = {name: run_paths(evaluation, row, name) for name in names}
+    with development_profile(evaluation, row, runs, all(name in evaluation["development"] for name in names)):
         for name, (baseline, grades) in runs.items():
-            if student and progress(baseline, grades)["to_generate"] != 0:
-                config = load_json(baseline / "config.json") if (baseline / "config.json").is_file() else set_config(evaluation, row, name, overrides)
+            if progress(baseline, grades)["to_generate"] != 0:
+                config = (load_json(baseline / "config.json") if (baseline / "config.json").is_file()
+                          else set_config(evaluation, row, name, overrides))
                 if overrides and "workers" in overrides:
                     config["baseline"]["workers"] = overrides["workers"]
-                run_baseline(config, baseline, baseline.exists(), ROOT / evaluation["tool_cache"])
-            if previous:
-                previous.result()
-            if judge and progress(baseline, grades)["to_grade"]:
-                if shared_server:
-                    finish_grading(baseline, grades)
-                else:
-                    previous = pool.submit(finish_grading, baseline, grades)
-        if previous:
-            previous.result()
-    return {name: progress(*paths) for name, paths in runs.items()}
+                run_baseline(config, baseline, ROOT / evaluation["tool_cache"])
+    return progress_of(evaluation, row, names)
+
+
+def grade_row(evaluation, row, names):
+    """Grade the generated attempts of `row` with the judge online, each set with its run's saved config."""
+    refresh_indexes(evaluation, row, names)
+    for name in names:
+        baseline, grades = run_paths(evaluation, row, name)
+        if progress(baseline, grades)["to_grade"]:
+            settings = load_json((grades if (grades / "config.json").is_file() else baseline) / "config.json")
+            grade_run(settings, baseline, grades)
+    return progress_of(evaluation, row, names)
 
 
 # ---------------------------------------------------------------------------

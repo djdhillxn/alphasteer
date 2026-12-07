@@ -115,6 +115,12 @@
           "data/train-00002-of-00098.parquet",
           "data/train-00003-of-00098.parquet"
         ]
+      },
+      "retriever": {
+        "model": "Qwen/Qwen3-Embedding-4B",
+        "revision": "5cf2132abc99cad020ac570b19d031efec650f2b",
+        "dimension": 2560,
+        "max_document_tokens": 4096
       }
     },
     "browsecomp_plus": {
@@ -122,7 +128,23 @@
       "repo_id": "Tevatron/browsecomp-plus-corpus",
       "revision": "b27b02bc3e45511b8b82a13e6f90ce761df726f6",
       "num_shards": 7,
-      "expected_documents": 100195
+      "expected_documents": 100195,
+      "retriever": {
+        "model": "Qwen/Qwen3-Embedding-8B",
+        "revision": "1d8ad4ca9b3dd8059ad90a75d4983776a23d44af",
+        "dimension": 4096,
+        "max_document_tokens": 4096,
+        "prebuilt": {
+          "repo_id": "Tevatron/browsecomp-plus-indexes",
+          "revision": "b3f37f70c33829eb09d04784a54277a31871fd63",
+          "files": [
+            "qwen3-embedding-8b/corpus.shard1_of_4.pkl",
+            "qwen3-embedding-8b/corpus.shard2_of_4.pkl",
+            "qwen3-embedding-8b/corpus.shard3_of_4.pkl",
+            "qwen3-embedding-8b/corpus.shard4_of_4.pkl"
+          ]
+        }
+      }
     },
     "wikipedia_en": {
       "directory": "data/corpora/wikipedia_en",

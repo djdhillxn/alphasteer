@@ -1,4 +1,4 @@
-"""Offline BM25 search and deterministic in-page BM25 passage browsing against `serve-corpus`."""
+"""The search and browse tools: dense retrieval and query-ranked page excerpts from `serve-corpus`."""
 
 import json
 import time
@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
-from corpus import corpus_settings, extract_excerpts
+from corpus import corpus_settings
 from data import blocked_rules, blocked_source, file_sha256, json_sha256, load_json, save_json
 
 
@@ -38,9 +38,11 @@ TOOL_SCHEMAS = [
     }},
 ]
 
-# How `browse` picks excerpts (`corpus.extract_excerpts`). Recorded in `harness_sha256` and in the excerpt
-# cache keys, so a change to passage ranking never reuses excerpts ranked the old way.
-EXCERPT_METHOD = "offline-bm25-okapi-v1"
+# How `browse` picks excerpts: the page's overlapping word windows ranked by the cosine between the
+# corpus retriever's embeddings of each window and of the browse query (`corpus.CorpusIndex.excerpts`).
+# Recorded in `harness_sha256` and in the excerpt cache keys, so a change to passage ranking never
+# reuses excerpts ranked the old way.
+EXCERPT_METHOD = "embedding-ranked-windows-v1"
 
 
 class InfrastructureError(RuntimeError):
@@ -135,7 +137,7 @@ def parse_call(function):
 
 
 class WebTools:
-    """Client to the local `serve-corpus` BM25 server plus deterministic Mode A passage extraction."""
+    """Client to the local `serve-corpus` server; results are cached on disk per corpus and retriever."""
 
     def __init__(self, settings, directory):
         import httpx
@@ -163,8 +165,8 @@ class WebTools:
             self.http.close()
             if isinstance(error, InfrastructureError):
                 status = (error.details["attempts"][-1].get("http_status") if error.details.get("attempts") else None)
-                hint = (f"prepare it with: python src/main.py download-corpus --corpus {corpus_name}" if status == 404
-                        else f"start the local server with: python src/main.py serve-corpus --corpus-url {corpus_url}")
+                hint = (f"prepare it with: python src/main.py download-corpus --corpus {corpus_name}, then index-corpus" if status == 404
+                        else "start serve-embedder and serve-corpus with this config")
                 raise InfrastructureError("corpus", f"{error}; {hint}", error.details["attempts"]) from None
             raise
         self.identity = {
@@ -173,6 +175,8 @@ class WebTools:
             "corpus_url": corpus_url,
             "corpus_sha256": info["index_sha256"],
             "corpus_documents": info["document_count"],
+            "retriever": info["retriever"],
+            "retriever_sha256": info["retriever_sha256"],
             "blocked_sha256": json_sha256(self.blocked),
         }
 
@@ -204,9 +208,11 @@ class WebTools:
     def search(self, queries):
         results, references, blocked = [], [], 0
         for index, query in enumerate(queries):
-            # Include corpus name and digest so shared evaluation caches never collide across benchmarks.
+            # The corpus and retriever digests key the cache, so caches shared across benchmarks or
+            # retrievers never collide.
             request = {"corpus": self.corpus_name, "corpus_sha256": self.identity["corpus_sha256"],
-                       "query": query, "results": self.settings["search_results"]}
+                       "retriever_sha256": self.identity["retriever_sha256"], "query": query,
+                       "results": self.settings["search_results"]}
 
             def produce():
                 response, attempts = request_with_retries(
@@ -271,20 +277,24 @@ class WebTools:
 
         excerpt_request = {
             "method": EXCERPT_METHOD, "corpus": self.corpus_name, "corpus_sha256": self.identity["corpus_sha256"],
-            "url": url, "query": query, "excerpts": self.settings["browse_excerpts"],
-            "window_words": self.settings["browse_window_words"], "overlap_words": self.settings["browse_overlap_words"],
-            "max_page_words": self.settings["browse_max_page_words"],
+            "retriever_sha256": self.identity["retriever_sha256"], "url": url, "query": query,
+            "excerpts": self.settings["browse_excerpts"], "window_words": self.settings["browse_window_words"],
+            "overlap_words": self.settings["browse_overlap_words"], "max_page_words": self.settings["browse_max_page_words"],
         }
 
         def extract():
             count_work("excerpt_requests")
-            return extract_excerpts(
-                page["text"], query,
-                max_excerpts=self.settings["browse_excerpts"],
-                window_words=self.settings["browse_window_words"],
-                overlap_words=self.settings["browse_overlap_words"],
-                max_page_words=self.settings["browse_max_page_words"],
+            body = {key: excerpt_request[key] for key in ("url", "query", "excerpts", "window_words", "overlap_words", "max_page_words")}
+            response, attempts = request_with_retries(
+                "corpus_excerpts",
+                lambda: self.http.post(f"{self.corpus_url}/corpora/{self.corpus_name}/excerpts", json=body,
+                                       timeout=self.settings["browse_timeout_seconds"]),
+                self.settings["retries"],
             )
+            payload = response.json()
+            if not payload.get("found") or not isinstance(payload.get("excerpts"), list):
+                raise InfrastructureError("corpus_excerpts", "Malformed corpus excerpts response", attempts)
+            return {key: payload[key] for key in ("excerpts", "chunks", "truncated")} | {"attempts": attempts}
 
         extracted, excerpt_reference = self.cached("excerpt", excerpt_request, extract)
         excerpts = extracted["excerpts"]
@@ -301,7 +311,7 @@ class WebTools:
 
 
 def check_tools(config, directory, dry_run=False):
-    """Exercise offline search and browse against `serve-corpus` independently of student/teacher servers."""
+    """Exercise search and browse against `serve-corpus` (and its embedder) without the model servers."""
     probe = config["tool_check"]
     if not isinstance(probe["expected_answer_contains"], str) or not probe["expected_answer_contains"].strip():
         raise ValueError("tool_check.expected_answer_contains must be a nonempty known answer")

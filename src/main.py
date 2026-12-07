@@ -1,6 +1,9 @@
-"""Command line for offline corpora, collection (baseline → grade → steer), SFT/RL data, evaluation, figures and explorer.
+"""Command line for offline corpora, collection (baseline → grade → steer), SFT/RL data, RL, evaluation, figures and explorer.
 
-RL training itself runs through verl's trainer; see configs/rl_mixed_rloo.yaml.
+`collect`, `evaluate` and `rl` start and stop the servers they need on the one GPU (pipeline.py);
+the single-server actions (`serve`, `serve-teacher`, `serve-embedder`, `serve-corpus`) and the
+single-stage actions (`baseline`, `grade`, `steer`) are for checks by hand. A run whose output
+folder exists is continued with its saved config.
 """
 
 import argparse
@@ -11,9 +14,9 @@ from data import dataset_settings, download_dataset, load_config, load_dataset, 
 
 
 ROOT = Path(__file__).resolve().parents[1]
-ACTIONS = ("download", "download-corpus", "inspect", "serve", "serve-teacher", "serve-corpus",
-           "check-tools", "check-steering", "check-rl", "baseline", "grade", "steer",
-           "summary", "trajectory", "explore", "prepare-sft", "prepare-rl", "evaluate", "eval-report", "eval-audit", "figures")
+ACTIONS = ("download", "download-corpus", "index-corpus", "inspect", "serve", "serve-teacher", "serve-embedder", "serve-corpus",
+           "check-tools", "check-steering", "check-rl", "collect", "baseline", "grade", "steer", "summary", "trajectory",
+           "explore", "prepare-sft", "prepare-rl", "rl", "evaluate", "eval-report", "eval-audit", "figures")
 DATASETS = ("openresearcher", "browsecomp_plus", "dr_tulu2_finance", "frames")
 CORPORA = ("openresearcher", "browsecomp_plus", "wikipedia_en", "dr_tulu2_finance")
 
@@ -21,25 +24,26 @@ CORPORA = ("openresearcher", "browsecomp_plus", "wikipedia_en", "dr_tulu2_financ
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=ACTIONS)
+    parser.add_argument("overrides", nargs="*", help="`rl` only: Hydra overrides for configs/rl_mixed_rloo.yaml (key=value)")
     parser.add_argument("--config", type=Path, help="JSON settings (default configs/openresearcher.json; configs/eval.json for "
                                                     "evaluate, eval-report and serve --model; configs/figures.json for "
-                                                    "figures); --resume reuses the run's saved config")
+                                                    "figures); an existing --output run uses its saved config")
     parser.add_argument("--show-config", action="store_true", help="Print the resolved settings and stop")
     parser.add_argument("--experiment", help="Override the experiment name")
     parser.add_argument("--seed", type=int, help="Override the experiment seed")
     parser.add_argument("--set", help="One evaluation set, including frames-dev or browsecomp-plus-dev for development")
-    parser.add_argument("--model", help="Row of configs/eval.json: the model `evaluate` runs and `serve` starts")
+    parser.add_argument("--model", help="Row(s) of configs/eval.json: the models `evaluate` runs (comma-separated) or the one "
+                                        "`serve` starts")
     parser.add_argument("--run", type=Path, help="Input run: baseline (for grade), grading (for steer), or any run (summary)")
-    parser.add_argument("--output", type=Path, help="New output directory for baseline, grade, steer, or check-tools; "
-                                                    "the runs folder for evaluate and eval-report")
-    parser.add_argument("--resume", action="store_true", help="Continue an existing --output run with its saved config")
+    parser.add_argument("--output", type=Path, help="Run directory for collect, baseline, grade or steer (continued if it "
+                                                    "exists), a new one for check-tools; the runs folder for evaluate and eval-report")
     parser.add_argument("--dry-run", action="store_true", help="Show the plan or server command without running it")
     for name in ("limit", "offset", "attempts", "workers"):
         parser.add_argument("--" + name, type=int, help=f"Override baseline.{name}")
     parser.add_argument("--dataset", choices=DATASETS, help="Dataset for download/inspect")
-    parser.add_argument("--corpus", choices=CORPORA, help="Offline search corpus for download-corpus")
+    parser.add_argument("--corpus", choices=CORPORA, help="Corpus for download-corpus and index-corpus; serve-corpus "
+                                                          "loads it before it listens")
     parser.add_argument("--max-docs", type=int, help="Optional document cap for smoke corpus builds")
-    parser.add_argument("--corpus-url", default="http://127.0.0.1:8008", help="Local URL for `serve-corpus`")
     parser.add_argument("--split", choices=("train", "test", "validation", "all"), help="Split to inspect")
     parser.add_argument("--index", type=int, default=0, help="First question to inspect")
     parser.add_argument("--count", type=int, default=1, help="Number of questions to inspect")
@@ -53,6 +57,9 @@ def main():
     run = ROOT / args.run.expanduser() if args.run else None
     output = ROOT / args.output.expanduser() if args.output else None
     show = lambda value: print(json.dumps(value, indent=2, ensure_ascii=False))
+
+    if args.overrides and args.action != "rl":
+        parser.error(f"unexpected arguments: {' '.join(args.overrides)}")
 
     try:
         if args.action == "explore":
@@ -69,11 +76,17 @@ def main():
             manifest = download_corpus(args.corpus, max_docs=args.max_docs)
             print(f"Prepared corpus {args.corpus} ({manifest['document_count']} documents, sha256={manifest['index_sha256'][:12]}...)")
             return show(manifest)
+        if args.action == "index-corpus":
+            from corpus import index_corpus
+
+            if not args.corpus:
+                raise ValueError(f"Supply --corpus ({', '.join(CORPORA)})")
+            return show(index_corpus(args.corpus, args.dry_run))
         if args.action == "serve-corpus":
             from corpus import serve_corpus
 
-            url = load_config(args.config)["tools"]["corpus_url"] if args.config else args.corpus_url
-            return serve_corpus(url, args.dry_run)
+            config = load_config(args.config or ROOT / "configs/openresearcher.json")
+            return serve_corpus(config["tools"]["corpus_url"], config["embedder"], [args.corpus] if args.corpus else [], args.dry_run)
         if args.action == "check-rl":
             from rl_check import check_rl
 
@@ -91,7 +104,7 @@ def main():
 
             return show(make_figures(load_config(args.config or ROOT / "configs/figures.json")))
         if args.action in ("evaluate", "eval-report", "eval-audit") or (args.action == "serve" and args.model):
-            from evaluation import eval_report, evaluation_plan, row_config, run_eval, select_sets
+            from evaluation import eval_report, evaluation_plan, row_config, select_sets
 
             evaluation = load_config(args.config or ROOT / "configs/eval.json")
             if args.action in ("eval-report", "eval-audit") and args.set and args.set not in evaluation["development"]:
@@ -99,8 +112,10 @@ def main():
             select_sets(evaluation, args.set)
             if output is not None:
                 evaluation["output"] = str(output)
-            if args.model is not None and args.model not in evaluation["models"]:
-                raise ValueError(f"--model must be one of: {', '.join(evaluation['models'])}")
+            rows = args.model.split(",") if args.model else []
+            if any(row not in evaluation["models"] for row in rows) or (args.action == "serve" and len(rows) != 1):
+                raise ValueError(f"--model must be one of: {', '.join(evaluation['models'])}"
+                                 + (" (one row for serve)" if args.action == "serve" else " (comma-separated)"))
             if args.dry_run and args.action in ("eval-report", "eval-audit"):
                 raise ValueError(f"{args.action} does not support --dry-run; use evaluate --dry-run to inspect progress")
             if args.action == "eval-audit":
@@ -108,27 +123,27 @@ def main():
                 return show(audit_runs(evaluation))
             if args.action == "eval-report":
                 return show(eval_report(evaluation))
-            if args.model is None:
-                raise ValueError("Supply --model ROW (a row of configs/eval.json)")
+            if not rows:
+                raise ValueError("Supply --model ROW[,ROW...] (rows of configs/eval.json)")
             if args.action == "serve":
                 from agent import serve
 
-                return serve(row_config(evaluation, args.model), args.dry_run)
+                return serve(row_config(evaluation, rows[0]), args.dry_run)
             if args.offset is not None:
                 raise ValueError("evaluate takes each set's offset from configs/eval.json")
             overrides = {name: getattr(args, name) for name in ("limit", "attempts", "workers") if getattr(args, name) is not None}
             if (args.limit or args.attempts) and output is None and not args.dry_run:
                 raise ValueError("Use --output runs/eval-pilot for custom limits or attempts")
             if args.dry_run:
-                return show(evaluation_plan(evaluation, args.model, overrides))
-            status = run_eval(evaluation, args.model, args.resume, overrides)
+                return show({row: evaluation_plan(evaluation, row, overrides) for row in rows})
+            from pipeline import evaluate
+
+            status = evaluate(evaluation, rows, overrides)
             show(status)
-            generate = [name for name, state in status.items() if state["to_generate"] != 0]
-            grade = [name for name, state in status.items() if state["to_grade"]]
-            needs = [f"generate {', '.join(generate)} (`serve --model {args.model}`)"] if generate else []
-            needs += [f"grade {', '.join(grade)} (`serve-teacher`)"] if grade else []
-            if needs:
-                parser.exit(2, f"Still to {'; to '.join(needs)}. Rerun with --resume.\n")
+            left = [f"{row}/{name}" for row, sets in status.items() for name, state in sets.items()
+                    if state["to_generate"] != 0 or state["to_grade"]]
+            if left:
+                parser.exit(2, f"Unfinished: {', '.join(left)} (failed attempts are retried by rerunning evaluate).\n")
             return
         if args.action in ("summary", "trajectory"):
             if run is None:
@@ -146,9 +161,8 @@ def main():
                 from agent import summarize
             return show(summarize(run))
 
-        if args.resume and output is None:
-            raise ValueError("--resume needs --output RUN_DIRECTORY")
-        config_path = output / "config.json" if args.resume else args.config or ROOT / "configs/openresearcher.json"
+        resume = output is not None and (output / "config.json").is_file() and args.action in ("baseline", "grade", "steer")
+        config_path = output / "config.json" if resume else args.config or ROOT / "configs/openresearcher.json"
         config = load_config(config_path, args.experiment, args.seed)
         for name in ("limit", "offset", "attempts", "workers"):
             if getattr(args, name) is not None:
@@ -175,11 +189,36 @@ def main():
             from agent import serve_teacher
 
             serve_teacher(config, args.dry_run)
+        elif args.action == "serve-embedder":
+            from agent import serve_embedder
+
+            serve_embedder(config, args.dry_run)
+        elif args.action == "collect":
+            from agent import plan
+            from pipeline import collect
+
+            if args.dry_run:
+                return show(plan(config))
+            if output is None:
+                raise ValueError("Supply collect --output RUN_DIRECTORY (grades and steering go beside it)")
+            state = collect(config, output)
+            show(state)
+            if not state["done"]:
+                parser.exit(2, "Collection stopped with work left (a round changed nothing): see the statuses above and "
+                               "the candidates' errors, then rerun collect.\n")
+        elif args.action == "rl":
+            from pipeline import rl_server_config, train_rl
+
+            if args.dry_run:
+                return show(rl_server_config(config))
+            code = train_rl(config, config_path, args.overrides)
+            if code:
+                parser.exit(code, f"verl exited with code {code}\n")
         elif args.action == "check-steering":
             from agent import check_steering
 
             if args.dry_run:
-                return show({"student": config["inference"]["base_url"], "teacher": config["teacher"]["base_url"],
+                return show({"teacher": config["teacher"]["base_url"],
                              "positions": 2, "comparisons": 40})
             result = check_steering(config)
             show(result)
@@ -200,24 +239,24 @@ def main():
             if args.dry_run:
                 return show(plan(config))
             if output is None:
-                raise ValueError("Supply baseline --output NEW_RUN_DIRECTORY")
-            summary = run_baseline(config, output, args.resume)
+                raise ValueError("Supply baseline --output RUN_DIRECTORY")
+            summary = run_baseline(config, output)
             show(summary)
             if any(summary["statuses"].get(status) for status in UNFINISHED):
-                parser.exit(2, "Some attempts are unfinished; rerun with --resume.\n")
+                parser.exit(2, "Some attempts are unfinished; rerun the same command.\n")
         elif args.action == "grade":
             from grading import grade_run, grading_plan
 
-            if args.resume and run is None:
+            if resume and run is None:
                 run = (output / load_json(output / "run.json")["source_run"]).resolve()
             if run is None or (output is None and not args.dry_run):
                 raise ValueError("Supply grade --run BASELINE --output GRADES")
             if args.dry_run:
                 return show(grading_plan(config, run))
-            summary = grade_run(config, run, output, args.resume)
+            summary = grade_run(config, run, output)
             show(summary)
             if not summary["grading_complete"]:
-                parser.exit(2, "Collection incomplete. Finish pending baselines, then resume grading.\n")
+                parser.exit(2, "Collection incomplete. Finish pending baselines, then grade again.\n")
         elif args.action == "steer":
             from steering import run_steering, steering_plan
 
@@ -225,14 +264,14 @@ def main():
                 if run is None:
                     raise ValueError("Supply steer --run GRADES")
                 return show(steering_plan(config, run))
-            if output is None or (run is None and not args.resume):
-                raise ValueError("Supply steer --run GRADES --output STEERING (or --output STEERING --resume)")
+            if output is None or (run is None and not resume):
+                raise ValueError("Supply steer --run GRADES --output STEERING (--run may be left out for an existing run)")
             grades = run or (output / load_json(output / "run.json")["grades_directory"]).resolve()
-            summary = run_steering(config, grades, output, args.resume)
+            summary = run_steering(config, grades, output)
             show(summary)
             if not summary["steering_complete"]:
-                parser.exit(2, f"Collection incomplete {summary['statuses']}; finish baseline and grading, check the servers, "
-                               "and rerun with --resume.\n")
+                parser.exit(2, f"Steering incomplete {summary['statuses']}: start the servers its phases need "
+                               f"({summary['phases']}) and rerun.\n")
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         parser.exit(1, f"Error: {error}\n")
 

@@ -259,13 +259,21 @@ FORMAT_INSTRUCTIONS = (
     "You should follow the format instruction in the requestion strictly and wrap the final answer in \\boxed{}.",
     "The answer must be suitable for wrapping in \\boxed{}.",
 )
+# MiroVerse also ends 26 questions (14 of the kept ones) with a note naming an Excel or audio file
+# "associated with this task". The offline agent has no such file and only searches and browses, so
+# the note goes too; on the audio questions it sits before the `\boxed{}` instruction.
+ATTACHMENT_NOTE = re.compile(r"\s*Note: An? (?:Excel|audio) file '[^']*' is associated with this task\. "
+                             r"You may use available tools to read its content if necessary\.\Z")
 
 
-def strip_format_instruction(question):
+def agent_question(original):
+    """The question as the agent sees it: `original` without MiroVerse's appended instructions."""
+    question = original
     for sentence in FORMAT_INSTRUCTIONS:
         if question.endswith(sentence):
-            return question[:-len(sentence)].rstrip()
-    return question
+            question = question[:-len(sentence)].rstrip()
+            break
+    return ATTACHMENT_NOTE.sub("", question)
 
 
 def strip_boxed(answer):
@@ -334,8 +342,9 @@ def read_openresearcher(path, settings):
         and RL is solvable inside the offline 500K-document corpus. Query 4609 is excluded for
         5-gram overlap with BrowseComp.
 
-    The question drops a trailing `\\boxed{}` instruction (`FORMAT_INSTRUCTIONS`); the record keeps the
-    original in `question_original`, and duplicates are found on the question as the agent sees it.
+    The question drops a trailing `\\boxed{}` instruction (`FORMAT_INSTRUCTIONS`) and a trailing
+    attachment note (`ATTACHMENT_NOTE`); the record keeps the original in `question_original`, and
+    duplicates are found on the question as the agent sees it.
     """
     import pyarrow.parquet as pq
     from tools import public_url
@@ -349,7 +358,7 @@ def read_openresearcher(path, settings):
         for row in batch.to_pylist():
             qid = int(row["query_id"])
             original = (row.get("query") or "").strip()
-            question = strip_format_instruction(original)
+            question = agent_question(original)
             answer = strip_boxed(row.get("answer"))
             pass_rate = float(row.get("pass_rate") or 0.0)
             tier = 1 if pass_rate == 0.0 else 2 if pass_rate <= 0.4 else 3 if pass_rate <= 0.8 else 4

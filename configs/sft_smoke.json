@@ -2,10 +2,10 @@
   "seed": 42,
   "base_config": "configs/openresearcher.json",
   "sources": [
-    "runs/openresearcher-8b-steering"
+    "runs/pilot-openresearcher-8b-steering"
   ],
   "heldout": {
-    "run": "runs/openresearcher-8b-steering",
+    "run": "runs/pilot-openresearcher-8b-steering",
     "size": 1
   },
   "arms": {

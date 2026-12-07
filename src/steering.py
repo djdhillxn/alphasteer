@@ -1,16 +1,19 @@
 """Teacher steering: pick a turn of a failed trajectory, let the teacher write it, let the student finish.
 
 Every failed baseline trajectory becomes one candidate file that moves through four phases:
-  score    both servers score every turn; the selection rule ranks the eligible turns, s* first
+  score    the teacher scores every eligible turn on the student's top-20 support, which the
+           baseline saved with each token; the selection rule ranks the turns, s* first
   teacher  the teacher writes s* (a turn that calls the tools validly; resampled once, and tried at
            the next-ranked turn if s* is still rejected), and its tools run
   student  the student continues from the spliced state h⁺ = (h_{s*}, ã, õ): `continuations`
-           rollouts, one in the configs
+           rollouts
   judge    grade the continuations; the teacher turn is accepted when one of them is correct
-With the student on GPU 0 and the teacher/judge on GPU 1, one `steer` command runs every phase. If
-a server is down, each candidate stops at the phase it needs and `steer --resume` continues it.
+A `steer` command advances every candidate through the phases whose servers are online and stops
+each at the first phase whose server is not. On one GPU the student and the teacher take turns
+(`collect` in pipeline.py): score, teacher and judge run while the teacher is up, student while
+the student is up.
 
-Steering takes the failed trajectories its grading run has graded so far (`steer --resume` picks up
+Steering takes the failed trajectories its grading run has graded so far (rerunning `steer` picks up
 any graded later), and uses their baseline's tokenizer and tool cache: a query the original
 trajectory issued gets the same results again, so the continuation sees the same snapshot of the web.
 """
@@ -21,6 +24,7 @@ import os
 import re
 import threading
 import time
+import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -64,11 +68,12 @@ def rejected(reason):
     return {"accepted": False, "rescue_rate": 0.0, "correct": 0, "total": 0, "reason": reason}
 
 
-def score_and_select(config, episode, teacher, student):
+def score_and_select(config, episode, teacher):
     """Score and rank eligible turns on the student's exact context.
 
-    Returns the scoring cost (prefill tokens per server) and the selection, None when no turn is
-    eligible. The teacher scores the same top-20 support as the student.
+    Returns the scoring cost (teacher prefill tokens) and the selection, None when no turn is
+    eligible. The student's side is the top-20 support (and log-probabilities) the baseline saved
+    with every generated token; the teacher scores the same support.
     """
     steering, settings, turns = config["steering"], config["inference"], episode["turns"]
     choices = [turn["response"]["choices"][0] for turn in turns]
@@ -76,9 +81,9 @@ def score_and_select(config, episode, teacher, student):
     candidates = eligible_turns([{"token_ids": choice["token_ids"], "tool_calls_before": count} for choice, count in zip(choices, before)],
                                 settings["max_tool_calls"], settings["max_assistant_turns"])
     if not candidates:
-        return {"student": 0, "teacher": 0}, None
+        return {"teacher": 0}, None
     stats, scores, teacher_lps, tables = [], [], [], []
-    cost = {"student": 0, "teacher": 0}
+    cost = {"teacher": 0}
     for index, (turn, choice) in enumerate(zip(turns, choices)):
         if index not in candidates:
             stats.append({"scored": False, "d": 0.0, "think_tokens": 0, "think_contested": 0,
@@ -88,13 +93,8 @@ def score_and_select(config, episode, teacher, student):
             tables.append(None)
             continue
         prompt, ids = turn["response"]["prompt_token_ids"], choice["token_ids"]
-        content = choice["logprobs"]["content"]
-        if all("student_top20" in entry for entry in content):
-            own = [{**dict(entry["student_top20"]), token: entry["logprob"]}
-                   for entry, token in zip(content, ids, strict=True)]
-        else:
-            own = student.prompt_logprobs(prompt, ids, TOP_K)
-            cost["student"] += len(prompt) + len(ids)
+        own = [{**dict(entry["student_top20"]), token: entry["logprob"]}
+               for entry, token in zip(choice["logprobs"]["content"], ids, strict=True)]
         support = [student_support(row) for row in own]
         other = teacher.prompt_logprobs(prompt, ids, TOP_K, support_args(support))
         features, values, lps = scored_turn(ids, own, other, support, steering["action_weight"])
@@ -165,9 +165,9 @@ def branch(config, owner, state, student, web, stop, seed_key, first_turn, **ids
     return rollout(config, record, student, web, stop, seed_key, first_turn)
 
 
-def score_phase(config, candidate, row, episode, teacher, student):
+def score_phase(config, candidate, row, episode, teacher):
     started = time.monotonic()
-    cost, selection = score_and_select(config, episode, teacher, student)
+    cost, selection = score_and_select(config, episode, teacher)
     cost["seconds"] = time.monotonic() - started
     candidate.update(task=episode["task"], baseline_status=episode["status"], binding_limits=episode.get("binding_limits", []),
                      source=row, created_at_utc=utc_now(), scoring_tokens=cost,
@@ -260,12 +260,6 @@ def student_phase(config, candidate, student, web, stop):
                 finished[record["continuation"]] = record
     candidate["continuations"] = [finished[index] for index in sorted(finished)]
     unfinished = [c["status"] for c in candidate["continuations"] if c["status"] in UNFINISHED]
-    if candidate["paired"] and (candidate.get("control") or {}).get("status", "pending") in UNFINISHED:
-        # The control starts before the replacement, with the same prefix counters and cache.
-        candidate["control"] = branch(config, candidate, candidate["prefix"], student, web, stop,
-                                      f"{candidate['question_id']}:control", intervention["turn"])
-    if candidate.get("control") and candidate["control"]["status"] in UNFINISHED:
-        unfinished.append(candidate["control"]["status"])
     candidate.update(phase="student" if unfinished else "judge", status=unfinished[0] if unfinished else "awaiting_judge")
 
 
@@ -279,7 +273,7 @@ def grade_all(config, judge, rollouts):
 
 def judge_phase(config, candidate, judge):
     """Grade ungraded continuations; the teacher turn is accepted when one of them is correct."""
-    if not grade_all(config, judge, candidate["continuations"] + ([candidate["control"]] if candidate.get("control") else [])):
+    if not grade_all(config, judge, candidate["continuations"]):
         candidate["status"] = "judge_error"
         return
     correct = sum(c["grade"]["verdict"]["correct"] for c in candidate["continuations"])
@@ -288,27 +282,33 @@ def judge_phase(config, candidate, judge):
     candidate.update(phase="done", status="completed")
 
 
+# The server each phase runs on (the teacher's server is also the judge).
+PHASE_SERVER = {"score": "teacher", "teacher": "teacher", "student": "student", "judge": "judge"}
+
+
 def ready(servers, phase):
-    """Is every server this phase needs online? Scoring needs both: top-k re-scores on each."""
-    if phase == "score":
-        return servers.get("teacher") is not None and servers.get("student") is not None
-    return servers.get(phase) is not None
+    return servers.get(PHASE_SERVER[phase]) is not None
 
 
-def advance(config, row, directory, grades_dir, servers, web, stop, paired=False):
-    """Move one candidate through every phase whose servers are online."""
+def advance(config, row, directory, grades_dir, servers, web, stop):
+    """Move one candidate through every phase whose servers are online.
+
+    A tool or server failure leaves the candidate at its phase as `infrastructure_error`; any other
+    exception as `error`, with its traceback. Either is retried by the next run.
+    """
     path = candidate_path(directory, row)
-    candidate = load_json(path) if path.is_file() else {"question_id": row["question_id"], "attempt": row["attempt"], "phase": "score"}
     save = lambda value: save_json(path, value)
-    candidate["paired"] = paired
+    candidate = {"question_id": row["question_id"], "attempt": row["attempt"], "phase": "score"}
     episode = None
     try:
+        if path.is_file():
+            candidate = load_json(path)
         while candidate["phase"] != "done" and ready(servers, candidate["phase"]) and not stop.is_set():
             phase = candidate["phase"]
             if phase in ("score", "teacher") and episode is None:
                 episode = load_json(Path(grades_dir) / row["episode_file"])
             if phase == "score":
-                score_phase(config, candidate, row, episode, servers["teacher"], servers.get("student"))
+                score_phase(config, candidate, row, episode, servers["teacher"])
             elif phase == "teacher":
                 teacher_phase(config, candidate, episode, servers["teacher"], web, stop, save)
             elif phase == "student":
@@ -321,6 +321,10 @@ def advance(config, row, directory, grades_dir, servers, web, stop, paired=False
                 break
     except InfrastructureError as error:
         candidate.update(status="infrastructure_error", error=error.details)
+        save(candidate)
+    except Exception as error:
+        candidate.update(status="error", error={"type": type(error).__name__, "message": str(error),
+                                                "traceback": traceback.format_exc()})
         save(candidate)
     return candidate
 
@@ -342,7 +346,6 @@ def count_usage(usage, teacher_usages, rollouts):
 def count_scoring(usage, owner):
     scoring = owner.get("scoring_tokens") or {}
     usage["teacher_scoring_tokens"] += scoring.get("teacher", 0)
-    usage["student_scoring_tokens"] += scoring.get("student", 0)
     usage["candidate_scoring_seconds"] += scoring.get("seconds", 0)
 
 
@@ -360,8 +363,7 @@ def steering_summary(directory):
         if key in baseline_usage:
             usage["baseline_" + key] = baseline_usage[key]
     usage["baseline_judge_tokens"] = upstream.get("judge_tokens", 0)
-    control_usage = Counter()
-    paired_outcomes, prompt_checks, ranks, tiers = Counter(), Counter(), Counter(), Counter()
+    phases, prompt_checks, ranks, tiers = Counter(), Counter(), Counter(), Counter()
     failures, binding_limits = Counter(), Counter()
     failed = failed_trajectories(grades_dir)
     upstream_current = json_sha256(failed) == upstream["failed_index_sha256"]
@@ -370,6 +372,7 @@ def steering_summary(directory):
         candidate = load_json(path) if path.is_file() else {}
         status = candidate.get("status", "pending")
         statuses[status] += 1
+        phases[candidate.get("phase", "score")] += 1
         entry = {"question_id": row["question_id"], "attempt": row["attempt"], "status": status,
                  "candidate_file": path.relative_to(directory).as_posix() if candidate else None}
         if candidate.get("selection"):
@@ -395,8 +398,6 @@ def steering_summary(directory):
             for result in intervention["tool_results"]:
                 usage["teacher_search_queries"] += result.get("search_queries", 0)
                 usage["teacher_browses"] += result["name"] == "browse"
-        if candidate.get("control"):
-            count_usage(control_usage, [], [candidate["control"]])
         if candidate.get("phase") == "done":
             completed += 1
             accepted += candidate["validation"]["accepted"]
@@ -406,24 +407,19 @@ def steering_summary(directory):
             if entry["accepted"]:
                 ranks[str(selection["ranked"].index(intervention["turn"]) + 1)] += 1
                 tiers[str(candidate["task"]["tier"])] += 1
-            if candidate.get("control"):
-                success = candidate["continuations"][0]["grade"]["verdict"]["correct"]
-                control = candidate["control"]["grade"]["verdict"]["correct"]
-                paired_outcomes[{(True, True): "both", (True, False): "teacher_only",
-                                 (False, True): "student_only", (False, False): "neither"}[success, control]] += 1
         rows.append(entry)
     unique = len({r["question_id"] for r in rows if r.get("accepted")})
     planned = len(baseline_plan["question_ids"])
-    usage.update({"control_" + key: value for key, value in control_usage.items()})
     summary = {"planned_questions": planned, "planned_attempts": upstream["planned_attempts"],
                "terminal_baselines": upstream["eligible_attempts"], "graded_attempts": upstream["graded_attempts"],
                "accepted_questions": unique, "accepted_per_planned_question": unique / planned if planned else None,
-               "paired_first_draw": dict(paired_outcomes), "prompt_reasoning": dict(prompt_checks),
+               "prompt_reasoning": dict(prompt_checks),
                "accepted_by_rank": dict(ranks), "accepted_by_tier": dict(tiers), "baseline_failure_status": dict(failures),
                "baseline_binding_limits": dict(binding_limits),
                "caught_up": completed == len(rows), "failed_trajectories": len(rows), "completed": completed, "accepted": accepted,
                "acceptance_rate": accepted / completed if completed else None,
-               "steering_complete": upstream_current and upstream["grading_complete"] and completed == len(rows), "statuses": dict(statuses),
+               "steering_complete": upstream_current and upstream["grading_complete"] and completed == len(rows),
+               "statuses": dict(statuses), "phases": dict(phases),
                "teacher_rejections": dict(reasons), "continuations_without_teacher_reasoning": prompt_checks["omitted"],
                "usage": dict(usage), "updated_at_utc": utc_now()}
     summary["candidate_index_sha256"] = json_sha256(rows)
@@ -441,18 +437,18 @@ def steering_plan(config, grades_dir):
             "student_endpoint": config["inference"]["base_url"], "judge_endpoint": config["judge"]["base_url"]}
 
 
-def open_run(config, grades_dir, directory, resume):
-    """The resolved (grades, run) directories of a new or resumed steering run."""
+def open_run(config, grades_dir, directory):
+    """The resolved (grades, run) directories of a new steering run, or of the one that exists there."""
     validate_config(config)
     grades_dir, directory = Path(grades_dir).resolve(), Path(directory).resolve()
-    if not resume:
-        directory.mkdir(parents=True, exist_ok=False)
-        (directory / "candidates").mkdir()
+    if not (directory / "run.json").is_file():
+        (directory / "candidates").mkdir(parents=True, exist_ok=True)
         save_json(directory / "config.json", config)
         save_json(directory / "run.json", {"stage": "steering", "created_at_utc": utc_now(),
                                            "grades_directory": os.path.relpath(grades_dir, directory)})
-    elif not (directory / "run.json").is_file():
-        raise ValueError("Resume requires an existing steering run")
+    saved = (directory / load_json(directory / "run.json")["grades_directory"]).resolve()
+    if saved != grades_dir:
+        raise ValueError(f"Steering run {directory} belongs to {saved}, got {grades_dir}")
     return grades_dir, directory
 
 
@@ -464,11 +460,11 @@ def close(web, servers):
             client.close()
 
 
-def run_steering(config, grades_dir, directory, resume):
-    """Create or resume a steering run and advance every candidate the online servers allow."""
+def run_steering(config, grades_dir, directory):
+    """Create or continue a steering run and advance every candidate the online servers allow."""
     from filelock import FileLock
 
-    grades_dir, directory = open_run(config, grades_dir, directory, resume)
+    grades_dir, directory = open_run(config, grades_dir, directory)
     with FileLock(str(directory / ".steering.lock"), timeout=0):
         rows = failed_trajectories(grades_dir)
         phases = {}
@@ -482,26 +478,20 @@ def run_steering(config, grades_dir, directory, resume):
         servers, web, stop = {}, None, threading.Event()
         try:
             # Every online server, so a candidate resumed at any phase goes on through the later ones;
-            # an offline server is None and its phases wait for the next --resume.
+            # an offline server is None and its phases wait for the next run.
             if phases:
                 servers = {"teacher": connect(lambda: Teacher(config, tokenizer)), "judge": connect(lambda: Judge(config)),
                            "student": connect(lambda: Student(config, directory, tokenizer))}
             runnable = [row for row in rows if (row["question_id"], row["attempt"]) in phases
                         and ready(servers, phases[(row["question_id"], row["attempt"])])]
-            if phases and not runnable:
-                raise ValueError("The servers for the pending phases are not online: start `serve` (student, GPU 0) and "
-                                 "`serve-teacher` (teacher and judge, GPU 1), then rerun with --resume")
             if servers.get("teacher") or servers.get("student"):
                 web = WebTools(config["tools"], baseline / "tool_cache")
             save_provenance(directory, "steering", {
                 "servers": {name: client.identity for name, client in servers.items() if client},
                 "tools": web.identity if web else None, "tool_cache": str(baseline / "tool_cache")})
-            question_ids = load_json(baseline / "run.json")["question_ids"]
-            paired_ids = set(question_ids[:config["steering"].get("paired_control_questions", 0)])
             with ThreadPoolExecutor(max_workers=config["steering"]["workers"]) as pool:
                 try:
-                    futures = [pool.submit(advance, config, row, directory, grades_dir, servers, web, stop,
-                                           row["question_id"] in paired_ids) for row in runnable]
+                    futures = [pool.submit(advance, config, row, directory, grades_dir, servers, web, stop) for row in runnable]
                     for future in as_completed(futures):
                         candidate = future.result()
                         selection = candidate.get("selection") or {}

@@ -23,8 +23,8 @@
     "dtype": "bfloat16",
     "max_model_len": 36864,
     "context_budget": 32768,
-    "gpu_memory_utilization": 0.9,
-    "max_num_seqs": 32,
+    "gpu_memory_utilization": 0.82,
+    "max_num_seqs": 64,
     "max_num_batched_tokens": 8192,
     "enable_thinking": true,
     "temperature": 0.6,
@@ -34,7 +34,7 @@
     "max_generated_tokens": 24576,
     "max_tool_calls": 40,
     "max_assistant_turns": 64,
-    "timeout_seconds": 300,
+    "timeout_seconds": 1800,
     "system_prompt": "You are a helpful assistant.",
     "cuda_visible_devices": "0",
     "retries": 2
@@ -44,12 +44,22 @@
     "corpus_url": "http://127.0.0.1:8008",
     "search_results": 10,
     "search_timeout_seconds": 30,
-    "browse_timeout_seconds": 60,
+    "browse_timeout_seconds": 120,
     "retries": 2,
     "browse_excerpts": 3,
     "browse_window_words": 400,
     "browse_overlap_words": 80,
     "browse_max_page_words": 120000
+  },
+  "embedder": {
+    "base_url": "http://127.0.0.1:8004/v1",
+    "served_model": "embedder",
+    "gpu_memory_utilization": 0.11,
+    "max_num_seqs": 128,
+    "max_num_batched_tokens": 8192,
+    "timeout_seconds": 120,
+    "retries": 2,
+    "cuda_visible_devices": "0"
   },
   "tool_check": {
     "search_queries": [
@@ -60,52 +70,55 @@
     "expected_answer_contains": "North Melbourne"
   },
   "teacher": {
-    "model": "Qwen/Qwen3-32B",
-    "revision": "9216db5781bf21249d130ec9da846c4624c16137",
+    "model": "Qwen/Qwen3-32B-FP8",
+    "revision": "aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df",
     "base_url": "http://127.0.0.1:8002/v1",
-    "served_model": "qwen3-32b",
+    "served_model": "qwen3-32b-fp8",
     "dtype": "bfloat16",
     "tensor_parallel_size": 1,
     "max_model_len": 40960,
-    "gpu_memory_utilization": 0.92,
-    "max_num_seqs": 16,
-    "max_num_batched_tokens": 8192,
+    "gpu_memory_utilization": 0.82,
+    "max_num_seqs": 32,
+    "max_num_batched_tokens": 4096,
     "enable_thinking": true,
     "temperature": 0.6,
     "top_p": 0.95,
     "top_k": 20,
     "max_tokens_per_turn": 8192,
-    "timeout_seconds": 300,
+    "timeout_seconds": 1800,
     "retries": 2,
-    "cuda_visible_devices": "1"
+    "cuda_visible_devices": "0"
   },
   "steering": {
     "action_weight": 0.5,
-    "continuations": 2,
-    "paired_control_questions": 100,
-    "workers": 12
+    "continuations": 4,
+    "workers": 16
   },
   "judge": {
-    "model": "Qwen/Qwen3-32B",
-    "revision": "9216db5781bf21249d130ec9da846c4624c16137",
+    "model": "Qwen/Qwen3-32B-FP8",
+    "revision": "aa55da1ecc13d006e8b8e4f54579b1ea8c3db2df",
     "base_url": "http://127.0.0.1:8002/v1",
-    "served_model": "qwen3-32b",
+    "served_model": "qwen3-32b-fp8",
     "dtype": "bfloat16",
     "tensor_parallel_size": 1,
     "max_model_len": 40960,
-    "gpu_memory_utilization": 0.92,
-    "max_num_seqs": 16,
-    "max_num_batched_tokens": 8192,
+    "gpu_memory_utilization": 0.82,
+    "max_num_seqs": 32,
+    "max_num_batched_tokens": 4096,
     "max_tokens": 2048,
     "temperature": 0.0,
     "top_p": 1.0,
     "top_k": -1,
-    "timeout_seconds": 300,
+    "timeout_seconds": 1800,
     "retries": 2,
-    "cuda_visible_devices": "1"
+    "cuda_visible_devices": "0"
   },
   "grading": {
     "format_reward_weight": 0.2,
-    "workers": 16
+    "workers": 32
+  },
+  "rl_servers": {
+    "teacher": {"gpu_memory_utilization": 0.5, "max_num_seqs": 16, "max_num_batched_tokens": 2048},
+    "embedder": {"gpu_memory_utilization": 0.1}
   }
 }

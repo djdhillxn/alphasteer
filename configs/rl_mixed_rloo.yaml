@@ -1,14 +1,17 @@
 # Mixed-policy RLOO (src/rl_trainer.py): the RL run, on verl's own trainer. From the repository root:
 #
-#   PYTHONPATH="$PWD/src" python -m verl.trainer.main_ppo --config-path="$PWD/configs" --config-name=rl_mixed_rloo
+#   python src/main.py rl [key=value ...]
 #
-# Anything not set here is verl's default (verl/trainer/config/ppo_trainer.yaml); override any key on
-# the command line (key=value). Repository paths use $PWD because verl's Ray workers resolve paths
-# from their own working directory, so launch from the repository root.
+# which starts the collection config's servers (the Qwen3-32B-FP8 judge and teacher, the
+# Qwen3-Embedding-4B embedder and the corpus server, at the shares in its `rl_servers`) and then runs
+# verl.trainer.main_ppo with this file. Anything not set here is verl's default
+# (verl/trainer/config/ppo_trainer.yaml); override any key on the command line (key=value).
+# Repository paths use $PWD because verl's Ray workers resolve paths from their own working
+# directory; `main.py rl` sets it to the repository root.
 #
-# Two GPUs (2 x RTX PRO 6000, 96 GB each): the Qwen3-32B judge and teacher has one to itself; the
-# 8B policy trains and generates on the other, taking turns (vLLM sleeps during the update, and the
-# FSDP2 parameters, gradients and Adam states stay in CPU memory).
+# One GPU (RTX PRO 6000, 96 GB): the teacher (0.50) and embedder (0.10) stay up; the 8B policy
+# generates in vLLM (0.32) and trains with FSDP2, taking turns (vLLM sleeps during the update, and the
+# parameters, gradients and Adam states stay in CPU memory).
 
 hydra:
   searchpath:
@@ -23,8 +26,7 @@ alphasteer:
   base_config: configs/openresearcher.json   # student prompt and budgets, offline corpus tools, judge and teacher, steering rule
   tool_cache: runs/rl-tool-cache        # shared by RL runs: the same query gets the same observation
   rollout_retries: 2                    # restarts of a trajectory after a tool-provider failure
-  student_server: null                  # live synchronized rollout policy for top-20 scoring
-  teacher_router: null                  # set at start-up: verl's router to the Qwen3-32B server
+  student_server: null                  # set at start-up: the live synchronized rollout policy, for top-20 scoring
   teacher_timeout_seconds: 1800         # teacher requests queue behind the judge on the shared server
   mixed_rloo:
     enable_steering: true               # false runs the matched ordinary RLOO control
@@ -63,6 +65,8 @@ actor_rollout_ref:
     strategy: fsdp2
     fsdp_config:
       offload_policy: true              # FSDP2 CPU offload: the ~131 GB of fp32 training state lives in CPU memory
+    checkpoint:
+      save_contents: [hf_model]         # the final policy only, as a Hugging Face model (global_step_N/actor/huggingface)
     # Questions per optimizer step: 2 updates for a step's 32 questions, plus one more when the
     # steered rollouts overflow them (verl pads the batch to whole mini-batches with no-op rows).
     ppo_mini_batch_size: 16
@@ -87,7 +91,9 @@ actor_rollout_ref:
     top_k: -1
     calculate_log_probs: true
     tensor_model_parallel_size: 1
-    gpu_memory_utilization: 0.85        # vLLM's share while awake; the actor's state is in CPU memory then
+    gpu_memory_utilization: 0.32        # vLLM's share while awake, beside the teacher (0.50) and embedder (0.10)
+    enable_chunked_prefill: true
+    max_num_batched_tokens: 2048        # top-20 scoring prefills in 2,048-token chunks: small logit peaks on a shared GPU
     multi_turn:
       enable: true
       format: hermes
@@ -111,33 +117,23 @@ reward:
     reward_kwargs:
       base_config: configs/openresearcher.json
   reward_model:
-    # The Qwen3-32B judge, served by verl on its own GPU; each trajectory is judged as it finishes.
-    # Steered groups also send it teacher scoring (prompts up to a whole 32,768-token trajectory) and teacher turns.
-    enable: true
-    enable_resource_pool: true
-    n_gpus_per_node: 1
-    nnodes: 1
-    model_path: ${oc.env:HOME}/.cache/huggingface/hub/models--Qwen--Qwen3-32B/snapshots/9216db5781bf21249d130ec9da846c4624c16137
-    rollout:
-      name: vllm
-      tensor_model_parallel_size: 1
-      gpu_memory_utilization: 0.9
-      enforce_eager: false              # CUDA graphs: teacher turns are long generations
-      max_model_len: 40960              # as the collection teacher/judge server; Qwen3-32B's max_position_embeddings
-      prompt_length: 32768              # a whole trajectory, so a teacher turn keeps all of response_length
-      logprobs_mode: raw_logprobs
-      response_length: 8192
+    # The judge is the collection config's Qwen3-32B-FP8 server (`main.py rl` starts it); each trajectory
+    # is judged as it finishes. Steered groups also send it teacher scoring (prompts up to a whole
+    # 32,768-token trajectory) and teacher turns.
+    enable: false
 
 trainer:
   project_name: alphasteer
   experiment_name: openresearcher-8b-mixed-rloo
   logger: [console, tensorboard]
   nnodes: 1
-  n_gpus_per_node: 1                    # the actor + rollout GPU; the judge has its own GPU above
+  n_gpus_per_node: 1                    # the actor + rollout GPU, which the teacher and embedder servers share
   total_epochs: 1
-  total_training_steps: 30              # 30 steps x 32 questions (README, RL)
-  save_freq: 10
-  max_actor_ckpt_to_keep: 2            # a checkpoint (weights + Adam states) is ~98 GB; resuming uses the newest
+  total_training_steps: 8               # 8 x 32 of the 1,000 prepared questions; the policy is saved only at the end,
+                                        # so set it at launch from the measured step time (LAUNCH_PLAN §7)
+  save_freq: ${trainer.total_training_steps}   # save once, after the last step (a Spot preemption restarts the run)
+  resume_mode: disable                  # the saved policy has no optimizer state to resume from
+  max_actor_ckpt_to_keep: 1
   test_freq: -1
   val_before_train: false
   default_local_dir: ${oc.env:PWD}/checkpoints/${trainer.experiment_name}

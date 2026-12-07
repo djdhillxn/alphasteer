@@ -185,9 +185,10 @@ def check_rl():
     with initialize_config_dir(version_base=None, config_dir=str(ROOT / "configs")):
         config = compose(config_name="rl_mixed_rloo")
     check_settings(config)
-    for rollout in (config.actor_rollout_ref.rollout, config.reward.reward_model.rollout):
-        assert rollout.enable_chunked_prefill and rollout.max_num_batched_tokens == 8192
+    # The rollout engine shares the GPU with the teacher: its top-20 scoring prefill runs in small chunks.
+    rollout = config.actor_rollout_ref.rollout
+    assert rollout.enable_chunked_prefill and rollout.max_num_batched_tokens == 2048
     check_gradient(config)
     asyncio.run(check_selector())
     asyncio.run(check_response_boundary())
-    return {"chunked_prefill_both_servers": "passed", "actor_gradient_and_sft_parity": "passed", "online_selection_fixture": "passed", "response_boundaries": "passed"}
+    return {"chunked_prefill_rollout": "passed", "actor_gradient_and_sft_parity": "passed", "online_selection_fixture": "passed", "response_boundaries": "passed"}

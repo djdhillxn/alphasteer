@@ -409,9 +409,8 @@ async def model_request(url, body, timeout, retries, work, stage, parse=None):
         await asyncio.sleep(2 ** attempt)
 
 
-async def compute_score(data_source, solution_str, ground_truth, extra_info, reward_router_address=None,
-                        reward_model_tokenizer=None, base_config="configs/openresearcher.json"):
-    """Grade a completed answer through verl's reward router with the collection judge.
+async def compute_score(data_source, solution_str, ground_truth, extra_info, base_config="configs/openresearcher.json"):
+    """Grade a completed answer with the collection judge (its server, which `main.py rl` starts beside verl).
     Model failures score zero. A missing provider or judge outcome is excluded from group credit."""
     config = collection_config(base_config)
     status = extra_info.get("status")
@@ -421,16 +420,13 @@ async def compute_score(data_source, solution_str, ground_truth, extra_info, rew
     if status != "answered":
         return result
     judge = config["judge"]
-    request = {"messages": judge_messages(extra_info["question"], ground_truth, extra_info["final_answer"]),
+    request = {"model": judge["model"], "messages": judge_messages(extra_info["question"], ground_truth, extra_info["final_answer"]),
                "temperature": judge["temperature"], "top_p": judge["top_p"], "top_k": judge["top_k"],
                "max_tokens": judge["max_tokens"], "response_format": JUDGE_RESPONSE_FORMAT,
                "chat_template_kwargs": {"enable_thinking": False}}
-    if reward_model_tokenizer is not None:
-        # verl serves the reward model under its model path, which is also the tokenizer's path.
-        request["model"] = reward_model_tokenizer.name_or_path
     work = Counter()
     try:
-        verdict = await model_request(f"http://{reward_router_address}/v1/chat/completions", request,
+        verdict = await model_request(judge["base_url"].rstrip("/") + "/chat/completions", request,
                                       judge["timeout_seconds"], judge["retries"], work, "judge",
                                       parse=lambda result: parse_verdict(result["choices"][0]))
         result.update(score=float(verdict["correct"]), correct=verdict["correct"], judged=True,

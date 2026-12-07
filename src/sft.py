@@ -172,12 +172,13 @@ def spread(values):
 
 
 def prepare_sft_data(config):
-    """Write every arm's buffer from one snapshot of the steering runs, so the arms match by construction."""
+    """Write every arm's buffer from one snapshot of the steering runs, so the arms match by construction.
+
+    A buffer is derived data: preparing again replaces each arm's buffer whole, once its new one is written.
+    """
     student = load_json(ROOT / config["base_config"])["models"]
     max_tokens, spec = config["max_sequence_tokens"], config.get("heldout")
     outputs = {arm: ROOT / Path(config["buffer"].format(arm=arm)).expanduser() for arm in config["arms"]}
-    if any(path.exists() for path in outputs.values()):
-        raise ValueError(f"Buffer already exists: {', '.join(str(p) for p in outputs.values() if p.exists())}")
     snapshot = {}
     for run in dict.fromkeys(config["sources"] + ([spec["run"]] if spec else [])):
         path = ROOT / Path(run).expanduser()
@@ -222,7 +223,8 @@ def prepare_sft_data(config):
         arms[arm] = kind, records, sources
     results = {}
     for arm, (kind, records, sources) in arms.items():
-        output = outputs[arm]
+        output = outputs[arm].with_name(outputs[arm].name + ".partial")
+        shutil.rmtree(output, ignore_errors=True)
         output.mkdir(parents=True)
         write_jsonl(output / "turns.jsonl", records)
         if heldout:
@@ -256,7 +258,10 @@ def prepare_sft_data(config):
                     "usage_per_exported_question": {key: value / len(questions) for key, value in totals.items()} if questions else {}}
         save_json(output / "manifest.json", manifest)
         save_provenance(output, "sft_data")
-        results[arm] = {"buffer": str(output), **{key: manifest[key] for key in
+        if outputs[arm].exists():
+            shutil.rmtree(outputs[arm])
+        output.rename(outputs[arm])
+        results[arm] = {"buffer": str(outputs[arm]), **{key: manifest[key] for key in
                         ("kind", "records", "groups", "excluded", "teacher_tokens", "turns", "max_sequence_tokens", "heldout")}}
     return {"pending_candidates": pending, "arms": results}
 

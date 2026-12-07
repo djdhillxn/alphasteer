@@ -4,12 +4,14 @@
   "tool_cache": "runs/eval/tool_cache",
   "workers": 32,
   "bootstrap": {"resamples": 10000, "confidence": 0.95, "seed": 769},
-  "sets": {
-    "browsecomp-plus": {"dataset": "browsecomp_plus", "corpus": "browsecomp_plus", "limit": 830, "attempts": 1},
-    "finance": {"dataset": "dr_tulu2_finance", "corpus": "dr_tulu2_finance", "limit": 100, "attempts": 4},
-    "frames": {"dataset": "frames", "corpus": "wikipedia_en", "limit": 824, "attempts": 4}
+  "config": {
+    "inference": {"gpu_memory_utilization": 0.73},
+    "embedder": {"gpu_memory_utilization": 0.2}
   },
-  "paper_sets": ["browsecomp-plus", "finance", "frames"],
+  "sets": {
+    "browsecomp-plus": {"dataset": "browsecomp_plus", "corpus": "browsecomp_plus", "limit": 830, "attempts": 4}
+  },
+  "paper_sets": ["browsecomp-plus"],
   "models": {
     "qwen3-8b": {
       "label": "Qwen3-8B, untrained"
@@ -27,12 +29,11 @@
     "rl-mixed-rloo": {
       "label": "Intervention-only SFT + mixed-policy RLOO",
       "versus": ["sft-intervention", "qwen3-8b"],
-      "config": {"models": {"checkpoint": "checkpoints/openresearcher-8b-mixed-rloo/global_step_30/hf"}},
+      "config": {"models": {"checkpoint": "checkpoints/openresearcher-8b-mixed-rloo"}},
       "parent": "sft-intervention"
     }
   },
   "development": {
-    "frames-dev": {"dataset": "frames", "corpus": "wikipedia_en", "subset": "dev50", "limit": 50, "attempts": 1},
     "browsecomp-plus-dev": {"dataset": "browsecomp_plus", "corpus": "browsecomp_plus", "subset": "dev50", "limit": 50, "attempts": 1}
   },
   "dev_output": "runs/eval-dev",

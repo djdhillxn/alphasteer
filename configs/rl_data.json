@@ -2,7 +2,7 @@
   "base_config": "configs/openresearcher.json",
   "train": {
     "offset": 1040,
-    "limit": 336
+    "limit": 1280
   },
   "output": "runs/rl-data/openresearcher-rl"
 }

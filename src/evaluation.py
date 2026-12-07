@@ -338,7 +338,8 @@ def protocol(config):
     """Comparable settings, independent of which GPU or model implements the agent."""
     inference = config["inference"]
     agent = {key: inference[key] for key in ("temperature", "top_p", "top_k", "enable_thinking", "system_prompt",
-             "max_tokens_per_turn", "max_generated_tokens", "max_tool_calls", "max_assistant_turns", "dtype")}
+             "max_tokens_per_turn", "max_generated_tokens", "max_tool_calls", "max_assistant_turns", "dtype",
+             "kv_cache_dtype")}
     agent["context_budget"] = inference.get("context_budget", inference["max_model_len"])
     judge = {k: config["judge"][k] for k in ("model", "revision", "temperature", "top_p", "top_k", "max_tokens")}
     judge["seed"] = config["seed"]

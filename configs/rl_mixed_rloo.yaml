@@ -12,6 +12,10 @@
 # One GPU (RTX PRO 6000, 96 GB): the teacher (0.50) and embedder (0.10) stay up; the 8B policy
 # generates in vLLM (0.32) and trains with FSDP2, taking turns (vLLM sleeps during the update, and the
 # parameters, gradients and Adam states stay in CPU memory).
+#
+# Length: the run reads the pool in order, 64 questions a step, and saves once, after its last step:
+# the pool's end, the last step that fits in alphasteer.max_hours, or the step during which a file
+# named STOP appears in trainer.default_local_dir (`touch` it to end the run early, with a save).
 
 hydra:
   searchpath:
@@ -25,13 +29,18 @@ defaults:
 alphasteer:
   base_config: configs/openresearcher.json   # student prompt and budgets, offline corpus tools, judge and teacher, steering rule
   tool_cache: runs/rl-tool-cache        # shared by RL runs: the same query gets the same observation
+  max_hours: 12                         # time budget from start-up; null runs the whole pool
+  # Trajectories in flight, over all agent-loop workers. The FP8 KV cache holds about 160K tokens at
+  # the rollout's 0.32 share, about ten mid-length trajectories: more would evict each other's
+  # prefixes between turns, and every turn would prefill its whole context again.
+  concurrent_trajectories: 16
   rollout_retries: 2                    # restarts of a trajectory after a tool-provider failure
   student_server: null                  # set at start-up: the live synchronized rollout policy, for top-20 scoring
   teacher_timeout_seconds: 1800         # teacher requests queue behind the judge on the shared server
   mixed_rloo:
     enable_steering: true               # false runs the matched ordinary RLOO control
     verify_scoring: false               # smoke: independent teacher forcing on live selected positions
-    continuations: 1                    # steered rollouts after the teacher's turn in an all-fail group
+    continuations: 2                    # steered rollouts after the teacher's turn in an all-fail group
     imitation_coef: 1.0                 # beta on the teacher turn's imitation loss (weighted by Q)
     record_dir: ${oc.env:PWD}/runs/${trainer.experiment_name}/steered   # one JSON per all-fail question and step
 
@@ -39,7 +48,7 @@ data:
   train_files: ${oc.env:PWD}/runs/rl-data/openresearcher-rl/train.parquet
   val_files: ${data.train_files}  # verl initializes this loader even with validation disabled
   shuffle: false                        # file order: the pool is already a seeded, tier-stratified order
-  train_batch_size: 48                  # questions per step; each gets rollout.n on-policy trajectories
+  train_batch_size: 64                  # questions per step; each gets rollout.n on-policy trajectories
   max_prompt_length: 2048
   max_response_length: 30720            # generated + tool-observation tokens: collection's 32,768-token context less the prompt
   return_raw_chat: true                 # required by agent loops
@@ -67,11 +76,12 @@ actor_rollout_ref:
       offload_policy: true              # FSDP2 CPU offload: the ~131 GB of fp32 training state lives in CPU memory
     checkpoint:
       save_contents: [hf_model]         # policy weights as a Hugging Face model (global_step_N/actor/huggingface)
-    # Questions per optimizer update. verl pads a step's rows to whole mini-batches of 32 x n with
-    # no-op rows, so the 48 x 3 on-policy rows and up to 48 steered ones always make 2 updates
-    # (96 and 48 + S rows). A smaller mini-batch would leave a last update of only the overflow,
-    # whose few rows the token mean would weigh up. The imitation term divides by this number (M).
-    ppo_mini_batch_size: 32
+    # Questions per optimizer update. verl pads a step's rows to whole mini-batches of 48 x n with
+    # no-op rows, so the 64 x 3 on-policy rows and up to 96 steered rows (48 steered groups x 2)
+    # make 2 updates (144 and 48 + S rows). A smaller mini-batch would leave a last update of only
+    # the overflow, whose few rows the token mean would weigh up. The imitation term divides by this
+    # number (M).
+    ppo_mini_batch_size: 48
     use_dynamic_bsz: true
     ppo_max_token_len_per_gpu: 34816      # holds one whole trajectory (prompt + response)
     loss_agg_mode: token-mean           # every student token in the batch weighs the same (teacher turns: own term)
@@ -94,6 +104,13 @@ actor_rollout_ref:
     calculate_log_probs: true
     tensor_model_parallel_size: 1
     gpu_memory_utilization: 0.32        # vLLM's share while awake, beside the teacher (0.50) and embedder (0.10)
+    engine_kwargs:
+      vllm:
+        # 8-bit keys and values: twice the cached tokens in the same share. The weights and every
+        # training computation stay BF16. vLLM's FlashInfer path gives garbage with an FP8 KV cache
+        # on sm_120 (vllm#41651); its Triton backend is correct there.
+        kv_cache_dtype: fp8
+        attention_backend: TRITON_ATTN
     enable_chunked_prefill: true
     max_num_batched_tokens: 2048        # top-20 scoring prefills in 2,048-token chunks: small logit peaks on a shared GPU
     multi_turn:
@@ -102,6 +119,7 @@ actor_rollout_ref:
     agent:
       default_agent_loop: alphasteer
       agent_loop_config_path: ${oc.env:PWD}/configs/rl_agent_loops.yaml
+      num_workers: 2                    # each runs half of concurrent_trajectories at a time
       # Holds each question's rollouts until all are judged, and steers all-fail groups.
       agent_loop_manager_class: rl_trainer.MixedRLOOAgentLoopManager
 
@@ -131,10 +149,9 @@ trainer:
   nnodes: 1
   n_gpus_per_node: 1                    # the actor + rollout GPU, which the teacher and embedder servers share
   total_epochs: 1
-  total_training_steps: 6               # 6 x 48 = 288 of the 336 prepared questions (7 uses them all)
-  save_freq: 2                          # export every 2 steps and after the last: stopping after an export
-                                        # leaves a policy to evaluate (a Spot preemption restarts the run)
-  resume_mode: disable                  # an export has no optimizer state to resume from
+  total_training_steps: null           # the whole pool (20 steps of 64); max_hours ends it earlier
+  save_freq: -1                         # no periodic saves: AlphaSteerTrainer saves after the last step
+  resume_mode: disable                  # the save has no optimizer state to resume from
   max_actor_ckpt_to_keep: 1
   test_freq: -1
   val_before_train: false

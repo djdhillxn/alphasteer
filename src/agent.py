@@ -70,6 +70,7 @@ def validate_config(config):
         require(urlparse(section["base_url"]).path.rstrip("/") == "/v1", f"{name}.base_url must end in /v1")
         counts(section, name, ("max_model_len", "max_num_seqs", "timeout_seconds", "tensor_parallel_size"))
         require(0 < section["gpu_memory_utilization"] < 1, f"{name}.gpu_memory_utilization must be in (0, 1)")
+        require(section["kv_cache_dtype"] in ("auto", "fp8"), f"{name}.kv_cache_dtype must be auto or fp8")
         require(section["temperature"] >= 0 and 0 < section["top_p"] <= 1, f"{name}: invalid sampling settings")
 
     inference, tools = config["inference"], config["tools"]
@@ -102,7 +103,7 @@ def validate_config(config):
         server(judge, "judge", judge["revision"])
         require(0 < judge["max_tokens"] < judge["max_model_len"], "judge.max_tokens must leave room for the prompt")
         if teacher.get("base_url", "").rstrip("/") == judge["base_url"].rstrip("/"):
-            for key in ("model", "revision", "served_model", "max_model_len"):
+            for key in ("model", "revision", "served_model", "max_model_len", "kv_cache_dtype", "attention_backend"):
                 require(teacher[key] == judge[key], f"teacher and judge share one server but differ in {key}")
     if "steering" in config:
         steering = config["steering"]
@@ -157,6 +158,10 @@ def vllm_command(model, revision, settings, weights=None):
     Prefix caching reuses the unchanged conversation history of every agent turn. Requests that
     ask for prompt log-probabilities (teacher scoring) are recomputed by vLLM, so scoring still
     sees every position.
+
+    `kv_cache_dtype` fp8 stores the attention keys and values in 8 bits (twice the cached tokens);
+    weights and activations keep `dtype`. vLLM's FlashInfer path gives garbage with an FP8 KV cache
+    on sm_120 (vllm#41651), so the configs name the Triton backend.
     """
     endpoint = urlparse(settings["base_url"])
     if endpoint.hostname not in ("127.0.0.1", "localhost") or endpoint.scheme != "http":
@@ -167,6 +172,7 @@ def vllm_command(model, revision, settings, weights=None):
         "--tokenizer", model, "--tokenizer-revision", revision,
         "--served-model-name", settings["served_model"], "--host", endpoint.hostname,
         "--port", str(endpoint.port or 80), "--dtype", settings["dtype"],
+        "--kv-cache-dtype", settings["kv_cache_dtype"], "--attention-backend", settings["attention_backend"],
         "--tensor-parallel-size", str(settings["tensor_parallel_size"]),
         "--max-model-len", str(settings["max_model_len"]),
         "--gpu-memory-utilization", str(settings["gpu_memory_utilization"]),

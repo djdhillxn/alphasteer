@@ -54,7 +54,8 @@ python src/main.py check-steering                              # 40 teacher scor
 ## Collect: baseline → grade → steer
 
 `collect` keeps the embedder and corpus server up while the BF16 student and FP8 teacher/grader
-take turns on one GPU. It collects 1,000 student baselines and steers the failed trajectories.
+take turns on one GPU. Every vLLM server (and RL's rollout engine) keeps an FP8 KV cache on vLLM's
+Triton attention backend; weights and activations keep their own precision. It collects 1,000 student baselines and steers the failed trajectories.
 
 ```bash
 python src/main.py collect --output runs/openresearcher-8b
@@ -105,21 +106,26 @@ python src/main.py explore            # http://127.0.0.1:8765, reads runs/
 ## RL
 
 The RL launcher starts the teacher/grader, embedder, and corpus services alongside verl on one GPU.
-It starts from intervention SFT and defaults to six steps of 48 distinct questions, with three
-on-policy rollouts per question and one steered continuation for eligible all-fail groups.
+It starts from intervention SFT and reads the 1,280-question pool in order, 64 questions a step,
+with three on-policy rollouts per question. In an all-fail group, one failed rollout is steered:
+the teacher writes one turn at its drift onset, and two student continuations follow.
 
 ```bash
 python src/main.py check-rl
 python src/main.py prepare-rl
 python src/main.py rl trainer.experiment_name=smoke-mixed-rloo trainer.total_training_steps=2 \
   data.train_batch_size=4 actor_rollout_ref.actor.ppo_mini_batch_size=4 alphasteer.mixed_rloo.verify_scoring=true
-python src/main.py rl
+python src/main.py rl                                          # or alphasteer.max_hours=16
 ```
 
-The smoke run passes when `steered/skipped_model_contract` stays 0 and `runs/smoke-mixed-rloo/steered/`
-holds at least one steered group. Set `trainer.total_training_steps=4` or `=5` at launch to shorten
-RL, or `=7` to use the full 336-question pool. The trainer exports the policy (model weights only)
-every two steps and at completion, so stopping after an export leaves a policy to evaluate.
+The smoke run passes when `steered/skipped_model_contract` stays 0, `runs/smoke-mixed-rloo/steered/`
+holds at least one steered group, and the policy is saved under `checkpoints/smoke-mixed-rloo/`
+(delete it afterwards: 33 GB).
+
+The run saves the policy (model weights only) once, after its last step. That is the last step that
+fits in `alphasteer.max_hours` (12 by default, counted from start-up), or the end of the pool. To end
+it earlier, `touch checkpoints/openresearcher-8b-mixed-rloo/STOP`: the current step finishes, and
+the policy is saved. `stopped.json` beside the checkpoint records the reason, the steps, and the hours.
 
 ## Evaluation
 

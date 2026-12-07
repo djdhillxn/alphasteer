@@ -21,10 +21,10 @@ Collection, the pilot and RL read disjoint slices of `OpenResearcher`'s 2,367-ro
 | --- | --- | --- | --- |
 | SFT collection (one baseline per question) | 0–999 | 150 / 150 / 100 / 600 | `openresearcher` |
 | Collection pilot | 1,000–1,039 | 6 / 6 / 4 / 24 | `openresearcher` |
-| RL pool (`configs/rl_data.json`), read in order | 1,040–1,375 | 51 / 50 / 34 / 201 | `openresearcher` |
-| Reserve | 1,376–2,366 | 187 / 95 / 100 / 609 | — |
+| RL pool (`configs/rl_data.json`), read in order | 1,040–2,319 | 200 / 145 / 134 / 801 | `openresearcher` |
+| Unused | 2,320–2,366 | 38 / 0 / 0 / 9 | — |
 
-The default six RL steps consume rows 1,040–1,327 (288 questions). A collection extension would take the reserve in order (`--offset 1376`) and add its `-steering` run to `configs/sft.json`.
+RL reads the pool 64 questions a step until its time budget ends (README). Six steps take rows 1,040–1,423 (tiers 58 / 58 / 38 / 230); rows from 2,000 on follow no tier schedule, and a run reaches them only after 15 steps.
 
 The tier is the pass rate of `GPT-OSS-120B`, OpenResearcher's own teacher, not of our student: tier 1 is 0, tier 2 ≤ 0.4, tier 3 ≤ 0.8, tier 4 above. The steering summary reports acceptance per tier (`completed_by_tier`, `accepted_by_tier`).
 

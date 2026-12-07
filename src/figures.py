@@ -249,7 +249,8 @@ def candidate_facts(row, candidate, episode):
     if completed:
         student = message_calls(episode["turns"][turn]["response"]["choices"][0]["message"])
         teacher = message_calls(intervention["response"]["choices"][0]["message"])
-        facts.update(student=action(selection["kinds"][turn], student), teacher=action(None, teacher))
+        facts.update(student=action(selection["kinds"][turn], student), teacher=action(None, teacher),
+                     continuations=len(candidate["continuations"]), rescues=len(rescues(candidate)))
         if (facts["student"], facts["teacher"]) == ("search", "search"):
             facts["overlap"] = jaccard(query_words(student), query_words(teacher))
     return facts
@@ -388,6 +389,9 @@ def collection_tree(facts, grading, plan, sft, out):
              ("checked_at_fallback", "checked", sum(fact["rank"] != 1 for fact in checked)),
              ("rescued", "checked", rescued),
              ("not_rescued", "checked", len(checked) - rescued),
+             # The K continuations of the kept teacher turns, and those that rescue (#1b's reference rate)
+             ("continuations", "checked", sum(fact["continuations"] for fact in checked)),
+             ("rescuing_continuations", "continuations", sum(fact["rescues"] for fact in checked)),
              ("rescued_questions", "rescued", len({fact["question_id"] for fact in checked if fact["accepted"]}))]
     for arm in sft["arms"]:
         manifest = resolve(sft["buffer"].format(arm=arm)) / "manifest.json"
@@ -483,11 +487,14 @@ def rescue_example(fact, steering, grades, baseline, out):
 
 
 def collection_figures(config, out):
+    """Collection's figures. Returns #1b's reference: the share of continuations that rescue, with
+    its Wilson interval. Each is one student continuation after one teacher turn, as a steered RL
+    rollout is; acceptance (any of the K continuations rescues) is not comparable to it."""
     steering = resolve(config["steering"])
     if not (steering / "candidates.jsonl").is_file():
         for figure in ("#2", "#6", "#8", "#13", "Figure 2"):
             out.skip(figure, f"no steering summary in {steering}")
-        return
+        return wilson(0, 0)
     grades = (steering / load_json(steering / "run.json")["grades_directory"]).resolve()
     baseline = baseline_directory(grades)
     facts = []
@@ -516,6 +523,8 @@ def collection_figures(config, out):
                        steering, grades, baseline, out)
     else:
         out.skip("Figure 2", "no teacher turn accepted at s*")
+    checked = [fact for fact in facts if "continuations" in fact]
+    return wilson(sum(fact["rescues"] for fact in checked), sum(fact["continuations"] for fact in checked))
 
 
 # ---------------------------------------------------------------------------
@@ -1077,11 +1086,8 @@ def make_figures(config):
     """Write every figure table the existing runs allow; returns what was written and skipped."""
     out = Output(resolve(config["output"]))
     evaluation = load_config(resolve(config["eval"]))
-    collection_figures(config, out)
+    collection = collection_figures(config, out)
     sft_figures(config, out)
-    steering = resolve(config["steering"]) / "summary.json"
-    summary = load_json(steering) if steering.is_file() else {}
-    collection = wilson(summary.get("accepted", 0), summary.get("completed", 0))
     rl = rl_figures(config, out, evaluation["bootstrap"], collection)
     report = eval_figures(config, out, evaluation)
     ledger(config, out, evaluation, report, rl)

@@ -1,9 +1,10 @@
 """Mixed-policy RLOO on verl's synchronous trainer.
 
-Four on-policy roots share a question. When all validly fail, draw one eligible source
-uniformly with the question-and-step seed. The live student and teacher score its turns
-on the student's top-20 support. Replace the winning turn with one valid teacher tool
-turn, execute its tools once, and add K student continuations from that state.
+`rollout.n` on-policy roots share a question. When all validly fail, draw one eligible
+source uniformly with the question-and-step seed: one failed root is steered, never all of
+them. The live student and teacher score its turns on the student's top-20 support. Replace
+the winning turn with one valid teacher tool turn, execute its tools once, and add
+`continuations` student rollouts from that state.
 
 Each valid row receives reward minus the mean of the other valid rewards. Train only
 sampled student tokens and mask the selected source before the intervention. For each
@@ -11,13 +12,17 @@ teacher turn, add βQ/M times its mean token NLL once. Q is the valid continuati
 mean reward and M is the configured nominal question batch size. Teacher tokens stay
 outside PPO clipping, importance weighting, and the student-token denominator.
 
-The worker owns group formation. The trainer writes masks and credit through TransferQueue.
+The worker owns group formation and caps the trajectories in flight, so their prefixes stay in
+vLLM's cache between turns. The trainer writes masks and credit through TransferQueue, and saves
+the policy once, after the last step: the end of the pool, the time budget, or a STOP file.
 The actor's loss hook adds the imitation term to verl's clipped policy loss."""
 
 import asyncio
 import logging
+import math
 import os
 import random
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -73,6 +78,9 @@ def check_settings(config):
         raise ValueError("mixed_rloo needs at least one steered rollout and imitation_coef >= 0")
     if not config.actor_rollout_ref.rollout.calculate_log_probs:
         raise ValueError("Rollout correction needs the sampled student log-probabilities")
+    hours, cap = config.alphasteer.max_hours, config.alphasteer.concurrent_trajectories
+    if (hours is not None and hours <= 0) or cap < 1:
+        raise ValueError("alphasteer.max_hours must be positive (or null) and concurrent_trajectories at least 1")
     return settings
 
 
@@ -112,6 +120,11 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.settings = self.config.alphasteer.mixed_rloo
+        # Trajectories in flight, this worker's share of `concurrent_trajectories`. verl would start
+        # every rollout of the batch at once; far more than the KV cache holds would evict each
+        # trajectory's prefix between its turns, so every turn would prefill its whole context again.
+        workers = self.config.actor_rollout_ref.rollout.agent.num_workers
+        self.slots = asyncio.Semaphore(math.ceil(self.config.alphasteer.concurrent_trajectories / workers))
         collection = collection_config(self.config.alphasteer.base_config)
         self.steering, self.teacher, self.inference = collection["steering"], collection["teacher"], collection["inference"]
         self.teacher_url = self.teacher["base_url"].rstrip("/") + "/completions"
@@ -175,11 +188,15 @@ class MixedRLOOAgentLoopWorker(AgentLoopWorkerTQ.__ray_actor_class__):
             await tq.async_kv_put(key=uid, partition_id="train", tag={"status": status})
 
     async def _run_rollouts(self, prompt, params, trajectory, trace, restarts, first=0):
-        """Run all sessions concurrently and settle siblings before publishing a group failure.
-        Continuation session IDs follow the roots so TransferQueue keys stay unique."""
-        tasks = [asyncio.create_task(self._run_agent_loop(params, trajectory=trajectory, trace=trace, session_id=first + index,
-                                                          restart=restart, **prompt))
-                 for index, restart in enumerate(restarts)]
+        """Run the sessions, at most `self.slots` of the worker's at a time, and settle siblings
+        before publishing a group failure. Continuation session IDs follow the roots so
+        TransferQueue keys stay unique."""
+        async def session(index, restart):
+            async with self.slots:
+                return await self._run_agent_loop(params, trajectory=trajectory, trace=trace, session_id=first + index,
+                                                  restart=restart, **prompt)
+
+        tasks = [asyncio.create_task(session(index, restart)) for index, restart in enumerate(restarts)]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
@@ -471,19 +488,25 @@ class AlphaSteerTrainer(PPOTrainerSync):
     """Keep verl's rollout correction and replace its advantages with valid mixed-group credit."""
 
     def _setup(self):
+        self.started = time.monotonic()  # the time budget counts start-up too
         self.settings = check_settings(self.config)
         parent = Path(self.config.actor_rollout_ref.model.path).resolve()
         directory = Path(self.config.trainer.default_local_dir)
         directory.mkdir(parents=True, exist_ok=True)
+        (directory / "STOP").unlink(missing_ok=True)  # left by an earlier run
         initialization = {"parent_checkpoint": os.path.relpath(parent, ROOT), "parent_sha256": weights_identity(parent)}
         super()._setup()
         # The run saves only its final policy, so it always starts at step 0 from this parent; evaluation
         # finds this file above the exported model (agent.training_lineage).
         save_json(directory / "lineage.json", initialization)
+        rollout = self.config.actor_rollout_ref.rollout
         save_provenance(directory, "rl", {"configured_parent": initialization,
                                           "flashinfer_sampler": os.getenv("VLLM_USE_FLASHINFER_SAMPLER"),
                                           "continuations": self.settings.continuations,
-                                          "steering_enabled": self.settings.enable_steering})
+                                          "steering_enabled": self.settings.enable_steering,
+                                          "max_hours": self.config.alphasteer.max_hours,
+                                          "concurrent_trajectories": self.config.alphasteer.concurrent_trajectories,
+                                          "rollout_engine": dict(rollout.engine_kwargs.vllm)})
         # Top-20 scoring asks the live rollout policy. The workers are created after this, from this
         # same config object.
         self.config.alphasteer.student_server = self.llm_server_manager.server_addresses[0]
@@ -492,6 +515,41 @@ class AlphaSteerTrainer(PPOTrainerSync):
         count = super()._submit_batch_to_rollout(batch)
         self.questions_dispatched = getattr(self, "questions_dispatched", 0) + count
         return count
+
+    def on_train_begin(self):
+        super().on_train_begin()
+        self.step_seconds, self.step_ended = [], time.monotonic()
+
+    def on_step_end(self):
+        """Save once, after the last step, and end the run there.
+
+        The last step is the pool's last batch, the last one that fits in `alphasteer.max_hours`
+        (the next would end past the budget at the mean step time so far), or the one during which
+        a STOP file appeared in the checkpoint directory. Shortening the run this way sets verl's
+        step count to the current step, so its loop ends after this step's logging.
+        """
+        super().on_step_end()  # wake the rollout engine with the updated weights
+        now = time.monotonic()
+        self.step_seconds.append(now - self.step_ended)
+        self.step_ended = now
+        directory = Path(self.config.trainer.default_local_dir)
+        hours = self.config.alphasteer.max_hours
+        reason = ("pool" if self.global_steps >= self.total_training_steps
+                  else "stop_file" if (directory / "STOP").exists()
+                  else "time_budget" if hours and now - self.started + sum(self.step_seconds) / len(self.step_seconds) > hours * 3600
+                  else None)
+        if reason is None:
+            return
+        save_freq = self.config.trainer.save_freq
+        if not (save_freq > 0 and (reason == "pool" or self.global_steps % save_freq == 0)):  # else verl has just saved
+            self._save_checkpoint()
+        self.total_training_steps = self.global_steps
+        (directory / "STOP").unlink(missing_ok=True)
+        save_json(directory / "stopped.json", {"reason": reason, "step": self.global_steps,
+                                               "questions": self.global_steps * self.config.data.train_batch_size,
+                                               "hours": (time.monotonic() - self.started) / 3600,
+                                               "step_hours": [seconds / 3600 for seconds in self.step_seconds]})
+        print(f"RL ends after step {self.global_steps} ({reason}); policy saved", flush=True)
 
     def on_init_end(self):
         super().on_init_end()  # the synchronized rollout engine is awake

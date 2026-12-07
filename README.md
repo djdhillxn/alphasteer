@@ -18,7 +18,7 @@ patch -p1 -d "$(python -c 'import sysconfig; print(sysconfig.get_path("purelib")
 ```
 
 GPU work needs a Linux machine with an NVIDIA GPU and CUDA 12.9 (`requirements-gpu.txt` pins the
-CUDA 12.9 builds of PyTorch and vLLM). Everything runs on one RTX PRO 6000 (96 GB).
+CUDA 12.9 builds of PyTorch and vLLM). Everything runs on one A100 (80 GB).
 
 ## Data and offline corpora
 
@@ -55,7 +55,7 @@ python src/main.py check-steering                              # 40 teacher scor
 
 `collect` keeps the embedder and corpus server up while the BF16 student and FP8 teacher/grader
 take turns on one GPU. Every vLLM server (and RL's rollout engine) keeps an FP8 KV cache on vLLM's
-Triton attention backend; weights and activations keep their own precision. It collects 1,000 student baselines and steers the failed trajectories.
+FlashInfer attention backend; weights and activations keep their own precision. It collects 1,000 student baselines and steers the failed trajectories.
 
 ```bash
 python src/main.py collect --output runs/openresearcher-8b

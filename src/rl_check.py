@@ -77,6 +77,7 @@ def check_gradient(config):
     for beta in (0., 1.):
         run([list(range(len(rows)))], beta)
         run([[0, 4, 6], [1, 2, 3, 7], [5, 8]], beta)
+        run([[i] for i in range(len(rows))], beta)  # the configured micro-batches: one row each
     for rewards in ([0], [0, 0], [1, 1]):
         assert all(a == 0 for a, _ in assign_credit([{**rows[0], "reward": r} for r in rewards]))
 
@@ -187,7 +188,7 @@ def check_rl():
     check_settings(config)
     # The rollout engine shares the GPU with the teacher: its top-20 scoring prefill runs in small chunks.
     rollout = config.actor_rollout_ref.rollout
-    assert rollout.enable_chunked_prefill and rollout.max_num_batched_tokens == 2048
+    assert rollout.enable_chunked_prefill and rollout.max_num_batched_tokens == 1024
     check_gradient(config)
     asyncio.run(check_selector())
     asyncio.run(check_response_boundary())

@@ -160,8 +160,8 @@ def vllm_command(model, revision, settings, weights=None):
     sees every position.
 
     `kv_cache_dtype` fp8 stores the attention keys and values in 8 bits (twice the cached tokens);
-    weights and activations keep `dtype`. vLLM's FlashInfer path gives garbage with an FP8 KV cache
-    on sm_120 (vllm#41651), so the configs name the Triton backend.
+    weights and activations keep `dtype`. On the A100 (sm_80) only vLLM's FlashInfer backend has an
+    FP8 KV cache (Triton's needs sm_89, FlashAttention's Hopper), so the configs name it.
     """
     endpoint = urlparse(settings["base_url"])
     if endpoint.hostname not in ("127.0.0.1", "localhost") or endpoint.scheme != "http":

@@ -5,8 +5,8 @@
   "workers": 32,
   "bootstrap": {"resamples": 10000, "confidence": 0.95, "seed": 769},
   "config": {
-    "inference": {"gpu_memory_utilization": 0.73},
-    "embedder": {"gpu_memory_utilization": 0.2}
+    "inference": {"gpu_memory_utilization": 0.70},
+    "embedder": {"gpu_memory_utilization": 0.23}
   },
   "sets": {
     "browsecomp-plus": {"dataset": "browsecomp_plus", "corpus": "browsecomp_plus", "limit": 830, "attempts": 2}

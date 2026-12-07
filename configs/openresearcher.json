@@ -22,10 +22,10 @@
     "tensor_parallel_size": 1,
     "dtype": "bfloat16",
     "kv_cache_dtype": "fp8",
-    "attention_backend": "TRITON_ATTN",
+    "attention_backend": "FLASHINFER",
     "max_model_len": 36864,
     "context_budget": 32768,
-    "gpu_memory_utilization": 0.82,
+    "gpu_memory_utilization": 0.80,
     "max_num_seqs": 64,
     "max_num_batched_tokens": 8192,
     "enable_thinking": true,
@@ -56,7 +56,7 @@
   "embedder": {
     "base_url": "http://127.0.0.1:8004/v1",
     "served_model": "embedder",
-    "gpu_memory_utilization": 0.11,
+    "gpu_memory_utilization": 0.13,
     "max_num_seqs": 128,
     "max_num_batched_tokens": 8192,
     "timeout_seconds": 120,
@@ -78,12 +78,12 @@
     "served_model": "qwen3-32b-fp8",
     "dtype": "bfloat16",
     "kv_cache_dtype": "fp8",
-    "attention_backend": "TRITON_ATTN",
+    "attention_backend": "FLASHINFER",
     "tensor_parallel_size": 1,
     "max_model_len": 40960,
-    "gpu_memory_utilization": 0.82,
+    "gpu_memory_utilization": 0.80,
     "max_num_seqs": 32,
-    "max_num_batched_tokens": 4096,
+    "max_num_batched_tokens": 2048,
     "enable_thinking": true,
     "temperature": 0.6,
     "top_p": 0.95,
@@ -105,12 +105,12 @@
     "served_model": "qwen3-32b-fp8",
     "dtype": "bfloat16",
     "kv_cache_dtype": "fp8",
-    "attention_backend": "TRITON_ATTN",
+    "attention_backend": "FLASHINFER",
     "tensor_parallel_size": 1,
     "max_model_len": 40960,
-    "gpu_memory_utilization": 0.82,
+    "gpu_memory_utilization": 0.80,
     "max_num_seqs": 32,
-    "max_num_batched_tokens": 4096,
+    "max_num_batched_tokens": 2048,
     "max_tokens": 2048,
     "temperature": 0.0,
     "top_p": 1.0,
@@ -123,7 +123,7 @@
     "workers": 32
   },
   "rl_servers": {
-    "teacher": {"gpu_memory_utilization": 0.5, "max_num_seqs": 16, "max_num_batched_tokens": 2048},
-    "embedder": {"gpu_memory_utilization": 0.1}
+    "teacher": {"gpu_memory_utilization": 0.52, "max_num_seqs": 16, "max_num_batched_tokens": 1024},
+    "embedder": {"gpu_memory_utilization": 0.13}
   }
 }

@@ -9,9 +9,9 @@
 # Repository paths use $PWD because verl's Ray workers resolve paths from their own working
 # directory; `main.py rl` sets it to the repository root.
 #
-# One GPU (RTX PRO 6000, 96 GB): the teacher (0.50) and embedder (0.10) stay up; the 8B policy
-# generates in vLLM (0.32) and trains with FSDP2, taking turns (vLLM sleeps during the update, and the
-# parameters, gradients and Adam states stay in CPU memory).
+# One GPU (A100, 80 GB): the teacher (0.52) and embedder (0.13) stay up; the 8B policy generates in
+# vLLM (0.26) and trains with FSDP2, taking turns (vLLM sleeps during the update, and the parameters,
+# gradients and Adam states stay in CPU memory).
 #
 # Length: the run reads the pool in order, 64 questions a step, and saves once, after its last step:
 # the pool's end, the last step that fits in alphasteer.max_hours, or the step during which a file
@@ -30,10 +30,10 @@ alphasteer:
   base_config: configs/openresearcher.json   # student prompt and budgets, offline corpus tools, judge and teacher, steering rule
   tool_cache: runs/rl-tool-cache        # shared by RL runs: the same query gets the same observation
   max_hours: 12                         # time budget from start-up; null runs the whole pool
-  # Trajectories in flight, over all agent-loop workers. The FP8 KV cache holds about 160K tokens at
-  # the rollout's 0.32 share, about ten mid-length trajectories: more would evict each other's
+  # Trajectories in flight, over all agent-loop workers. The FP8 KV cache holds about 60K tokens at
+  # the rollout's 0.26 share, about six mid-length trajectories: more would evict each other's
   # prefixes between turns, and every turn would prefill its whole context again.
-  concurrent_trajectories: 16
+  concurrent_trajectories: 6
   rollout_retries: 2                    # restarts of a trajectory after a tool-provider failure
   student_server: null                  # set at start-up: the live synchronized rollout policy, for top-20 scoring
   teacher_timeout_seconds: 1800         # teacher requests queue behind the judge on the shared server
@@ -60,7 +60,12 @@ actor_rollout_ref:
   model:
     path: ${oc.env:PWD}/checkpoints/openresearcher-8b-sft-intervention/final
     enable_gradient_checkpointing: true
-    # FlashAttention-2 does not support the RTX PRO 6000 (sm_120): PyTorch SDPA, no sequence packing.
+    # The layer inputs that checkpointing keeps for the backward pass go to pinned CPU memory (verl's
+    # own checkpointing; about 9 GiB for a 32,768-token row, more host RAM). The teacher and embedder
+    # stay on the GPU during the update and leave the actor about 24 GiB: about 15 GiB with offload,
+    # about 23 GiB without.
+    enable_activation_offload: true
+    # flash-attn has no wheel for torch 2.11 with CUDA 12.9: PyTorch SDPA, no sequence packing.
     use_remove_padding: false
     override_config:
       attn_implementation: sdpa
@@ -82,8 +87,12 @@ actor_rollout_ref:
     # the overflow, whose few rows the token mean would weigh up. The imitation term divides by this
     # number (M).
     ppo_mini_batch_size: 48
-    use_dynamic_bsz: true
-    ppo_max_token_len_per_gpu: 34816      # holds one whole trajectory (prompt + response)
+    # One trajectory per micro-batch. Without packing, verl pads a micro-batch to its longest row,
+    # and its token budget sets only the number of micro-batches, not their size: one row bounds the
+    # update at one 32,768-token trajectory and pads nothing. The losses are sums over the mini-batch
+    # (verl's token mean divides by the mini-batch's token count), so micro-batching does not change them.
+    use_dynamic_bsz: false
+    ppo_micro_batch_size_per_gpu: 1
     loss_agg_mode: token-mean           # every student token in the batch weighs the same (teacher turns: own term)
     clip_ratio_low: 0.2
     clip_ratio_high: 0.28
@@ -102,17 +111,23 @@ actor_rollout_ref:
     top_p: 1.0
     top_k: -1
     calculate_log_probs: true
+    log_prob_micro_batch_size_per_gpu: 1  # old log-probs: verl uses the actor's batching (one row, forward only)
     tensor_model_parallel_size: 1
-    gpu_memory_utilization: 0.32        # vLLM's share while awake, beside the teacher (0.50) and embedder (0.10)
+    gpu_memory_utilization: 0.26        # vLLM's share while awake, beside the teacher (0.52) and embedder (0.13)
+    # Requests running at once: at most 6 trajectories and steering's scoring requests. vLLM's
+    # start-up profile samples this many rows; verl's default (256) would take about 1 GiB of the cache.
+    max_num_seqs: 16
     engine_kwargs:
       vllm:
         # 8-bit keys and values: twice the cached tokens in the same share. The weights and every
-        # training computation stay BF16. vLLM's FlashInfer path gives garbage with an FP8 KV cache
-        # on sm_120 (vllm#41651); its Triton backend is correct there.
+        # training computation stay BF16. On the A100 (sm_80) only FlashInfer has an FP8 KV cache:
+        # Triton's needs sm_89 and FlashAttention's needs Hopper.
         kv_cache_dtype: fp8
-        attention_backend: TRITON_ATTN
+        attention_backend: FLASHINFER
     enable_chunked_prefill: true
-    max_num_batched_tokens: 2048        # top-20 scoring prefills in 2,048-token chunks: small logit peaks on a shared GPU
+    # Top-20 scoring prefills in 1,024-token chunks. Each chunk's float32 log-softmax over the
+    # vocabulary (about 1.6 GiB) sits outside vLLM's share, beside the teacher's (1,024-token chunks too).
+    max_num_batched_tokens: 1024
     multi_turn:
       enable: true
       format: hermes

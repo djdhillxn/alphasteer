@@ -1,6 +1,6 @@
 """One GPU, many servers: each stage starts the servers it needs, one after another, and stops them.
 
-The RTX PRO 6000 (96 GB) holds the retriever's embedder beside one model at a time. Collection
+The A100 (80 GB) holds the retriever's embedder beside one model at a time. Collection
 keeps the embedder and the corpus server up while the student and the teacher take turns:
 
   student   baseline episodes, then the steered continuations of candidates in the student phase

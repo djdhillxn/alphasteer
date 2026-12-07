@@ -418,10 +418,14 @@ def inspect_cell(evaluation, row, name, baseline, grades, expected, bootstrap):
         return result, {}
     summary, scores = measure(table, range(run["attempts"]), bootstrap)
     result.update(**summary, state="complete", complete=True, breakdown=breakdown(table, scores, config["data"]["name"]))
-    if name == "frames":
-        exposed = set(dataset_settings("frames")["subsets"]["dev50"]["ids"])
+    # The dev50 questions were seen before the full run (timing, harness checks), so a set that
+    # contains them also reports the questions outside them.
+    subsets = dataset_settings(config["data"]["name"]).get("subsets", {})
+    if "dev50" in subsets:
+        exposed = set(subsets["dev50"]["ids"])
         rest = [score for q, score in scores.items() if q not in exposed]
-        result["outside_dev"] = {"questions": len(rest), "avg": mean(rest), "avg_ci": interval(rest, bootstrap)}
+        if rest and len(rest) < len(scores):
+            result["outside_dev"] = {"questions": len(rest), "avg": mean(rest), "avg_ci": interval(rest, bootstrap)}
     return result, scores
 
 

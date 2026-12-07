@@ -106,14 +106,17 @@ def token_roles(token_ids):
 
 
 def well_formed(token_ids):
-    """A whole Qwen3 turn: one think block opened and closed, then the end of the turn.
+    """A whole Qwen3 turn: one think block opened and closed, an action after it, then the end of the turn.
 
     A teacher turn must be one to steer (steering.py), and a turn must be one to be trained on
-    (sft.py). A turn that is not, such as a tool call opened inside an unclosed think block, is
-    left out rather than taught.
+    (sft.py). A turn that is not is left out rather than taught: a tool call opened inside the think
+    block (the server would still run it), or nothing but whitespace after `</think>`.
     """
     ids = list(token_ids)
-    return bool(ids) and ids[0] == THINK_START and ids.count(THINK_START) == 1 and ids.count(THINK_END) == 1 and ids[-1] == IM_END
+    if not ids or ids[0] != THINK_START or ids.count(THINK_START) != 1 or ids.count(THINK_END) != 1 or ids[-1] != IM_END:
+        return False
+    end = ids.index(THINK_END)
+    return TOOL_CALL not in ids[:end] and any(i not in CONTROL and i not in WHITESPACE for i in ids[end + 1:])
 
 
 def turn_divergence(scores, token_ids, student_logprobs, teacher_logprobs, action_weight):

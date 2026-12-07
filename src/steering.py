@@ -7,7 +7,8 @@ Every failed baseline trajectory becomes one candidate file that moves through f
            the next-ranked turn if s* is still rejected), and its tools run
   student  the student continues from the spliced state h⁺ = (h_{s*}, ã, õ): `continuations`
            rollouts
-  judge    grade the continuations; the teacher turn is accepted when one of them is correct
+  judge    grade the continuations; the teacher turn is accepted when one of them rescues the
+           candidate: correct, from a prompt that kept the teacher's calls and observations
 A `steer` command advances every candidate through the phases whose servers are online and stops
 each at the first phase whose server is not. On one GPU the student and the teacher take turns
 (`collect` in pipeline.py): score, teacher and judge run while the teacher is up, student while
@@ -65,7 +66,18 @@ def prefix_state(episode, turn):
 
 
 def rejected(reason):
-    return {"accepted": False, "rescue_rate": 0.0, "correct": 0, "total": 0, "reason": reason}
+    return {"accepted": False, "rescue_rate": 0.0, "rescues": 0, "correct": 0, "total": 0, "reason": reason}
+
+
+def rescues(candidate):
+    """The continuations that rescue a candidate: judged correct, and continued from an intact h⁺.
+
+    A continuation whose first prompt lost the teacher's tool calls or their observations
+    (`splice_check`) did not continue from the teacher's turn, so its answer says nothing about
+    that turn: it is counted in `correct`, never credited.
+    """
+    return [c for c in candidate["continuations"] if c["grade"]["verdict"]["correct"]
+            and c["splice_check"].get("action_retained", False) and c["splice_check"].get("observations_retained", False)]
 
 
 def score_and_select(config, episode, teacher):
@@ -263,22 +275,23 @@ def student_phase(config, candidate, student, web, stop):
     candidate.update(phase="student" if unfinished else "judge", status=unfinished[0] if unfinished else "awaiting_judge")
 
 
-def grade_all(config, judge, rollouts):
+def grade_all(judge, rollouts):
     """Grade the ungraded rollouts; True when every one has a verdict."""
     for record in rollouts:
         if (record.get("grade") or {}).get("status") != "graded":
-            record["grade"] = grade(config, judge, record)
+            record["grade"] = grade(judge, record)
     return all(record["grade"]["status"] == "graded" for record in rollouts)
 
 
-def judge_phase(config, candidate, judge):
-    """Grade ungraded continuations; the teacher turn is accepted when one of them is correct."""
-    if not grade_all(config, judge, candidate["continuations"]):
+def judge_phase(candidate, judge):
+    """Grade ungraded continuations; the teacher turn is accepted when one of them rescues the candidate."""
+    if not grade_all(judge, candidate["continuations"]):
         candidate["status"] = "judge_error"
         return
     correct = sum(c["grade"]["verdict"]["correct"] for c in candidate["continuations"])
-    total = len(candidate["continuations"])
-    candidate["validation"] = {"accepted": correct > 0, "rescue_rate": correct / total, "correct": correct, "total": total}
+    total, rescued = len(candidate["continuations"]), len(rescues(candidate))
+    candidate["validation"] = {"accepted": rescued > 0, "rescue_rate": rescued / total, "rescues": rescued,
+                               "correct": correct, "total": total}
     candidate.update(phase="done", status="completed")
 
 
@@ -314,7 +327,7 @@ def advance(config, row, directory, grades_dir, servers, web, stop):
             elif phase == "student":
                 student_phase(config, candidate, servers["student"], web, stop)
             else:
-                judge_phase(config, candidate, servers["judge"])
+                judge_phase(candidate, servers["judge"])
             candidate.pop("error", None)
             save(candidate)
             if candidate["phase"] == phase:
@@ -364,7 +377,11 @@ def steering_summary(directory):
             usage["baseline_" + key] = baseline_usage[key]
     usage["baseline_judge_tokens"] = upstream.get("judge_tokens", 0)
     phases, prompt_checks, ranks, tiers = Counter(), Counter(), Counter(), Counter()
-    failures, binding_limits = Counter(), Counter()
+    failures, binding_limits, completed_tiers = Counter(), Counter(), Counter()
+    # Outcomes of the judged candidates: rescuing continuations per candidate (of K), candidates
+    # accepted on their first k continuations alone (draws are exchangeable, so this is acceptance
+    # at K = k), and correct answers from a prompt that lost the teacher's turn.
+    correct_of_k, within_k, judged, rescued, unspliced = Counter(), Counter(), 0, 0, 0
     failed = failed_trajectories(grades_dir)
     upstream_current = json_sha256(failed) == upstream["failed_index_sha256"]
     for row in failed:
@@ -375,6 +392,8 @@ def steering_summary(directory):
         phases[candidate.get("phase", "score")] += 1
         entry = {"question_id": row["question_id"], "attempt": row["attempt"], "status": status,
                  "candidate_file": path.relative_to(directory).as_posix() if candidate else None}
+        if "task" in candidate:
+            entry["tier"] = candidate["task"]["tier"]
         if candidate.get("selection"):
             selection = candidate["selection"]
             entry.update(selected_turn=selection["selected_turn"], turns=len(selection["d"]), d=selection["d"],
@@ -404,6 +423,15 @@ def steering_summary(directory):
             entry.update(candidate["validation"])
             failures[candidate.get("baseline_status", "unknown")] += 1
             binding_limits.update(candidate.get("binding_limits", []))
+            completed_tiers[str(candidate["task"]["tier"])] += 1
+            if candidate["status"] == "completed":
+                indices = sorted(c["continuation"] for c in rescues(candidate))
+                correct_of_k[str(len(indices))] += 1
+                for k in range(1, len(candidate["continuations"]) + 1):
+                    within_k[str(k)] += bool(indices) and indices[0] < k
+                judged += len(candidate["continuations"])
+                rescued += len(indices)
+                unspliced += candidate["validation"]["correct"] - len(indices)
             if entry["accepted"]:
                 ranks[str(selection["ranked"].index(intervention["turn"]) + 1)] += 1
                 tiers[str(candidate["task"]["tier"])] += 1
@@ -414,7 +442,10 @@ def steering_summary(directory):
                "terminal_baselines": upstream["eligible_attempts"], "graded_attempts": upstream["graded_attempts"],
                "accepted_questions": unique, "accepted_per_planned_question": unique / planned if planned else None,
                "prompt_reasoning": dict(prompt_checks),
-               "accepted_by_rank": dict(ranks), "accepted_by_tier": dict(tiers), "baseline_failure_status": dict(failures),
+               "accepted_by_rank": dict(ranks), "accepted_by_tier": dict(tiers), "completed_by_tier": dict(completed_tiers),
+               "correct_of_k": dict(correct_of_k), "accepted_within_k": dict(within_k),
+               "continuation_success_rate": rescued / judged if judged else None, "unspliced_correct": unspliced,
+               "baseline_failure_status": dict(failures),
                "baseline_binding_limits": dict(binding_limits),
                "caught_up": completed == len(rows), "failed_trajectories": len(rows), "completed": completed, "accepted": accepted,
                "acceptance_rate": accepted / completed if completed else None,

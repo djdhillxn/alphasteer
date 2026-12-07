@@ -259,9 +259,11 @@ FORMAT_INSTRUCTIONS = (
     "You should follow the format instruction in the requestion strictly and wrap the final answer in \\boxed{}.",
     "The answer must be suitable for wrapping in \\boxed{}.",
 )
-# MiroVerse also ends 26 questions (14 of the kept ones) with a note naming an Excel or audio file
-# "associated with this task". The offline agent has no such file and only searches and browses, so
-# the note goes too; on the audio questions it sits before the `\boxed{}` instruction.
+# MiroVerse also ends 26 questions with a note naming an Excel or audio file "associated with this
+# task" (14 pass the other filters). The offline agent has no such file and only searches and
+# browses, so the note goes too; on the audio questions it sits before the `\boxed{}` instruction.
+# Three of them (422, 516, 1195) state their problem only in the recording and are excluded
+# (`excluded_query_ids`); the other 11 are answerable from their text.
 ATTACHMENT_NOTE = re.compile(r"\s*Note: An? (?:Excel|audio) file '[^']*' is associated with this task\. "
                              r"You may use available tools to read its content if necessary\.\Z")
 
@@ -337,10 +339,13 @@ def read_openresearcher(path, settings):
 
     Why filter `gold_docs`:
         In upstream `OpenResearcher/OpenResearcher-Corpus-Gold-Doc` (6,102 MiroVerse tasks), some
-        scraped gold URLs returned empty bodies. Admitting only rows with at least one valid,
-        non-empty, unblocked HTTP(S) gold document guarantees every training question in both SFT
-        and RL is solvable inside the offline 500K-document corpus. Query 4609 is excluded for
-        5-gram overlap with BrowseComp.
+        scraped gold URLs returned empty bodies. Every kept question has at least one valid,
+        non-empty, unblocked HTTP(S) gold page in the offline 500K-page corpus. That makes its
+        evidence searchable; it does not prove the question solvable, since a question can need
+        pages that were not scraped (DATASETS.md).
+
+    `excluded_query_ids` maps a query ID to its reason, recorded as `excluded_<reason>`: 4609
+    shares a 5-gram with a BrowseComp question, and three audio questions need their recording.
 
     The question drops a trailing `\\boxed{}` instruction (`FORMAT_INSTRUCTIONS`) and a trailing
     attachment note (`ATTACHMENT_NOTE`); the record keeps the original in `question_original`, and
@@ -349,7 +354,7 @@ def read_openresearcher(path, settings):
     import pyarrow.parquet as pq
     from tools import public_url
 
-    excluded = {int(qid) for qid in settings.get("excluded_query_ids", [])}
+    excluded = {int(qid): reason for qid, reason in settings["excluded_query_ids"].items()}
     max_words = int(settings["max_answer_words"])
     blocked = blocked_rules()
     pf = pq.ParquetFile(path)
@@ -368,7 +373,7 @@ def read_openresearcher(path, settings):
                 and not blocked_source(blocked, (gd.get("url") or "").strip(), gd.get("text") or "")
             ]
             if qid in excluded:
-                status = "excluded_benchmark_overlap"
+                status = "excluded_" + excluded[qid]
             elif not question or not answer or "\n" in answer or not (1 <= len(answer.split()) <= max_words):
                 status = "long_or_multiline_answer"
             elif NON_ENGLISH_SCRIPT_RE.search(f"{question} {answer}"):
@@ -458,7 +463,7 @@ def download_openresearcher(settings, directory):
         "record_count": len(train_records),
         "raw_record_count": len(all_records),
         "max_answer_words": settings["max_answer_words"],
-        "excluded_query_ids": list(settings["excluded_query_ids"]),
+        "excluded_query_ids": dict(settings["excluded_query_ids"]),
         "stratification_seed": settings["stratification_seed"],
         "tier_schedule": list(settings["tier_schedule"]),
         "stratified_prefix_rows": stats["stratified_prefix_rows"],

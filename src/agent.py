@@ -101,7 +101,6 @@ def validate_config(config):
         judge, teacher = config["judge"], config.get("teacher", {})
         server(judge, "judge", judge["revision"])
         require(0 < judge["max_tokens"] < judge["max_model_len"], "judge.max_tokens must leave room for the prompt")
-        require(0 <= config["grading"]["format_reward_weight"] <= 1, "grading.format_reward_weight must be in [0, 1]")
         if teacher.get("base_url", "").rstrip("/") == judge["base_url"].rstrip("/"):
             for key in ("model", "revision", "served_model", "max_model_len"):
                 require(teacher[key] == judge[key], f"teacher and judge share one server but differ in {key}")

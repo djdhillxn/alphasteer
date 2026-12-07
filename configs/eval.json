@@ -9,7 +9,7 @@
     "embedder": {"gpu_memory_utilization": 0.2}
   },
   "sets": {
-    "browsecomp-plus": {"dataset": "browsecomp_plus", "corpus": "browsecomp_plus", "limit": 830, "attempts": 4}
+    "browsecomp-plus": {"dataset": "browsecomp_plus", "corpus": "browsecomp_plus", "limit": 830, "attempts": 2}
   },
   "paper_sets": ["browsecomp-plus"],
   "models": {
@@ -18,12 +18,12 @@
     },
     "sft-intervention": {
       "label": "Intervention-only SFT",
-      "versus": ["sft-dense", "qwen3-8b"],
+      "versus": "qwen3-8b",
       "config": {"models": {"checkpoint": "checkpoints/openresearcher-8b-sft-intervention/final"}}
     },
     "sft-dense": {
       "label": "Dense SFT on rescued trajectories",
-      "versus": "qwen3-8b",
+      "versus": ["qwen3-8b", "sft-intervention"],
       "config": {"models": {"checkpoint": "checkpoints/openresearcher-8b-sft-dense/final"}}
     },
     "rl-mixed-rloo": {

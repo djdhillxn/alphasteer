@@ -114,7 +114,6 @@
     "cuda_visible_devices": "0"
   },
   "grading": {
-    "format_reward_weight": 0.2,
     "workers": 32
   },
   "rl_servers": {

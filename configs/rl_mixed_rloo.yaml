@@ -39,7 +39,7 @@ data:
   train_files: ${oc.env:PWD}/runs/rl-data/openresearcher-rl/train.parquet
   val_files: ${data.train_files}  # verl initializes this loader even with validation disabled
   shuffle: false                        # file order: the pool is already a seeded, tier-stratified order
-  train_batch_size: 32                  # questions per step; each gets rollout.n on-policy trajectories
+  train_batch_size: 48                  # questions per step; each gets rollout.n on-policy trajectories
   max_prompt_length: 2048
   max_response_length: 30720            # generated + tool-observation tokens: collection's 32,768-token context less the prompt
   return_raw_chat: true                 # required by agent loops
@@ -66,10 +66,12 @@ actor_rollout_ref:
     fsdp_config:
       offload_policy: true              # FSDP2 CPU offload: the ~131 GB of fp32 training state lives in CPU memory
     checkpoint:
-      save_contents: [hf_model]         # the final policy only, as a Hugging Face model (global_step_N/actor/huggingface)
-    # Questions per optimizer step: 2 updates for a step's 32 questions, plus one more when the
-    # steered rollouts overflow them (verl pads the batch to whole mini-batches with no-op rows).
-    ppo_mini_batch_size: 16
+      save_contents: [hf_model]         # policy weights as a Hugging Face model (global_step_N/actor/huggingface)
+    # Questions per optimizer update. verl pads a step's rows to whole mini-batches of 32 x n with
+    # no-op rows, so the 48 x 3 on-policy rows and up to 48 steered ones always make 2 updates
+    # (96 and 48 + S rows). A smaller mini-batch would leave a last update of only the overflow,
+    # whose few rows the token mean would weigh up. The imitation term divides by this number (M).
+    ppo_mini_batch_size: 32
     use_dynamic_bsz: true
     ppo_max_token_len_per_gpu: 34816      # holds one whole trajectory (prompt + response)
     loss_agg_mode: token-mean           # every student token in the batch weighs the same (teacher turns: own term)
@@ -85,7 +87,7 @@ actor_rollout_ref:
     logprobs_mode: raw_logprobs
     max_model_len: 34816                  # scoring prefill needs one extra output position
     mode: async
-    n: 4                                # on-policy trajectories per question; an all-fail group adds its steered ones
+    n: 3                                # on-policy trajectories per question; an all-fail group adds its steered ones
     temperature: 1.0                    # raw policy: the importance weights compare like with like
     top_p: 1.0
     top_k: -1
@@ -129,10 +131,10 @@ trainer:
   nnodes: 1
   n_gpus_per_node: 1                    # the actor + rollout GPU, which the teacher and embedder servers share
   total_epochs: 1
-  total_training_steps: 8               # 8 x 32 of the 1,000 prepared questions; the policy is saved only at the end,
-                                        # so set it at launch from the measured step time (LAUNCH_PLAN §7)
-  save_freq: ${trainer.total_training_steps}   # save once, after the last step (a Spot preemption restarts the run)
-  resume_mode: disable                  # the saved policy has no optimizer state to resume from
+  total_training_steps: 6               # 6 x 48 = 288 of the 336 prepared questions (7 uses them all)
+  save_freq: 2                          # export every 2 steps and after the last: stopping after an export
+                                        # leaves a policy to evaluate (a Spot preemption restarts the run)
+  resume_mode: disable                  # an export has no optimizer state to resume from
   max_actor_ckpt_to_keep: 1
   test_freq: -1
   val_before_train: false

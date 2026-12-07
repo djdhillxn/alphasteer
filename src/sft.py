@@ -40,7 +40,7 @@ import torch
 from data import dataset_settings, file_sha256, json_sha256, load_config, load_json, read_jsonl, write_jsonl, save_json, save_provenance
 from grading import TOOL_FORMAT_ERRORS
 from selection import token_roles, well_formed
-from steering import baseline_directory
+from steering import baseline_directory, rescues
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,7 +55,7 @@ MEMORY_METRICS = ("perf/max_memory_allocated_gb", "perf/max_memory_reserved_gb",
 def target_problem(turn, prompt, max_tokens):
     """Why a saved turn cannot be a training target, or None if it can.
 
-    A target is a whole turn (`selection.well_formed`: one think block, then <|im_end|>) that was not
+    A target is a whole turn (`selection.well_formed`: one think block, an action, then <|im_end|>) that was not
     cut off, none of whose tool calls was rejected as malformed (grading's format errors), and that
     fits `max_sequence_tokens` with its prompt.
     """
@@ -112,11 +112,10 @@ def source_records(run, kind, grades, max_tokens, excluded, skipped, rows):
         if not matched:
             groups.append([{**teacher, "group": f"{run}/{row['candidate_file']}"}])
             continue
-        # Both arms select the lowest-numbered successful continuation. The branch starts at the turn
-        # the teacher wrote: s*, or the next-ranked turn when the teacher's turn at s* was rejected.
+        # Both arms select the lowest-numbered rescuing continuation (steering.rescues). The branch starts
+        # at the turn the teacher wrote: s*, or the next-ranked turn when the teacher's turn at s* was rejected.
         index = candidate["teacher_intervention"]["turn"]
-        branch = min((c for c in candidate["continuations"] if c["grade"]["verdict"]["correct"]),
-                     key=lambda c: c["continuation"])
+        branch = min(rescues(candidate), key=lambda c: c["continuation"])
         suffix = [(t["response"]["prompt_token_ids"], t["response"]["choices"][0]["token_ids"]) for t in branch["turns"]]
         digest = json_sha256([candidate["question_id"], candidate["attempt"], index, branch["continuation"],
                               teacher["prompt_token_ids"], teacher["response_token_ids"], suffix])

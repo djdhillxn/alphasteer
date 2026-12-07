@@ -29,7 +29,7 @@ from agent import load_tokenizer, retry_files, utc_now
 from data import load_config, load_json, read_jsonl, save_bytes, save_json
 from evaluation import interval, pass_at, run_paths, run_table
 from selection import CONTESTED, token_roles
-from steering import baseline_directory
+from steering import baseline_directory, rescues
 from tools import parse_call
 
 
@@ -451,7 +451,7 @@ def rescue_example(fact, steering, grades, baseline, out):
     student = message_calls(choice["message"])
     teacher_message = intervention["response"]["choices"][0]["message"]
     reasoning = (teacher_message.get("reasoning") or teacher_message.get("reasoning_content") or "").split()
-    continuation = candidate["continuations"][0]
+    continuation = min(rescues(candidate), key=lambda record: record["continuation"])  # the branch SFT trains
 
     example = {"rule": "first accepted candidate in question order, steered at s*, from the most common accepted "
                        "(student action, teacher action) cell of #6",
@@ -856,8 +856,10 @@ def eval_tables(evaluation, out):
 
 def coverage(tables, evaluation, stages, out):
     """#3a: pass@k for k = 1…draws (unbiased estimator) with question-bootstrap intervals.
-    #3b: questions gained and lost per stage pair at k = 4 (all draws) and k = 2 (the parent's draws
-    0–1 against the child's draws 2–3), beside each model's split-half churn (draws 0–1 against 2–3)."""
+    #3b: questions gained and lost per stage pair over all draws (`cross_all`) and over half of them
+    (`cross_half`: the parent's first half against the child's second), beside each model's split-half
+    churn (`parent_split`, `child_split`: its first half against its second), the noise at that many
+    draws. `draws` is the window size: 2 and 1 for a 2-draw evaluation."""
     bootstrap, rows = evaluation["bootstrap"], []
     for (row, name), table in tables.items():
         draws = verdicts(table)
@@ -874,15 +876,17 @@ def coverage(tables, evaluation, stages, out):
             if (parent, name) not in tables or (child, name) not in tables:
                 continue
             left, right = verdicts(tables[parent, name]), verdicts(tables[child, name])
-            if left.keys() != right.keys() or min(len(draws) for draws in (*left.values(), *right.values())) < 4:
-                out.skip(f"#3b {parent}>{child}/{name}", "different questions or fewer than 4 draws")
+            draws = min(len(row) for row in (*left.values(), *right.values()))
+            if left.keys() != right.keys() or draws < 2:
+                out.skip(f"#3b {parent}>{child}/{name}", "different questions or fewer than 2 draws")
                 continue
-            for kind, (a, b, a_window, b_window) in {"cross4": (left, right, range(4), range(4)),
-                                                     "cross2": (left, right, (0, 1), (2, 3)),
-                                                     "parent_split2": (left, left, (0, 1), (2, 3)),
-                                                     "child_split2": (right, right, (0, 1), (2, 3))}.items():
+            first, second = range(draws // 2), range(draws // 2, 2 * (draws // 2))
+            for kind, (a, b, a_window, b_window) in {"cross_all": (left, right, range(draws), range(draws)),
+                                                     "cross_half": (left, right, first, second),
+                                                     "parent_split": (left, left, first, second),
+                                                     "child_split": (right, right, first, second)}.items():
                 rows.append({"set": name, "x": x, "parent": parent, "child": child, "kind": kind,
-                             **churn(a, b, a_window, b_window)})
+                             "draws": len(a_window), **churn(a, b, a_window, b_window)})
     out.table("coverage_churn", rows)
 
 
@@ -931,24 +935,27 @@ def tool_use(tables, evaluation, stages, bin_edges, report, out):
 
 
 def difficulty(tables, evaluation, stages, out):
-    """#9: questions binned by the parent's draws 0–1 (0, 1 or 2 correct); both models' accuracy on
-    draws 2–3 in each bin and the paired difference, with question-bootstrap intervals."""
+    """#9: questions binned by the parent's correct answers on the first half of the draws (0…half);
+    both models' accuracy on the second half in each bin, so the bins carry no regression to the
+    mean, and the paired difference, with question-bootstrap intervals. `half` is 1 for 2 draws."""
     bootstrap, rows = evaluation["bootstrap"], []
     for name in evaluation["sets"]:
         for x, (parent, child) in enumerate(stages):
             if (parent, name) not in tables or (child, name) not in tables:
                 continue
             left, right = verdicts(tables[parent, name]), verdicts(tables[child, name])
-            if min(len(draws) for draws in (*left.values(), *right.values())) < 4:
-                out.skip(f"#9 {parent}>{child}/{name}", "fewer than 4 draws")
+            half = min(len(row) for row in (*left.values(), *right.values())) // 2
+            if half < 1:
+                out.skip(f"#9 {parent}>{child}/{name}", "fewer than 2 draws")
                 continue
-            for level in range(3):
-                questions = [q for q in left if q in right and left[q][0] + left[q][1] == level]
-                values = {"parent_acc": [(left[q][2] + left[q][3]) / 2 for q in questions],
-                          "child_acc": [(right[q][2] + right[q][3]) / 2 for q in questions]}
+            for level in range(half + 1):
+                questions = [q for q in left if q in right and sum(left[q][:half]) == level]
+                values = {"parent_acc": [sum(left[q][half:2 * half]) / half for q in questions],
+                          "child_acc": [sum(right[q][half:2 * half]) / half for q in questions]}
                 values["delta"] = [c - p for p, c in zip(values["parent_acc"], values["child_acc"])]
                 estimates = {key: bootstrap_mean(series, bootstrap) for key, series in values.items()}
-                rows.append({"set": name, "x": x, "parent": parent, "child": child, "bin": level, "questions": len(questions),
+                rows.append({"set": name, "x": x, "parent": parent, "child": child, "bin": level, "half": half,
+                             "questions": len(questions),
                              **{f"{key}{suffix}": estimates[key][field] for key in estimates
                                 for suffix, field in (("", "value"), ("_lo", "lo"), ("_hi", "hi"))}})
     out.table("difficulty", rows)

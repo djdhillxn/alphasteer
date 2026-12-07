@@ -19,15 +19,15 @@
       "split": "train",
       "official_training_split": true,
       "raw_expected_rows": 6102,
-      "expected_rows": 2370,
+      "expected_rows": 2367,
       "max_answer_words": 20,
-      "excluded_query_ids": [4609],
-      "stratified_prefix_rows": 2020,
+      "excluded_query_ids": {"4609": "benchmark_overlap", "422": "audio_only", "516": "audio_only", "1195": "audio_only"},
+      "stratified_prefix_rows": 2000,
       "stratification_seed": 42,
       "tier_schedule": [4, 1, 4, 2, 4, 4, 3, 4, 1, 4, 2, 4, 4, 3, 4, 1, 4, 2, 4, 4],
       "tier_counts": {
-        "1": 395,
-        "2": 303,
+        "1": 394,
+        "2": 301,
         "3": 238,
         "4": 1434
       }

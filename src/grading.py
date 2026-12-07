@@ -170,7 +170,7 @@ class Judge(Endpoint):
         return result
 
 
-def grade(config, judge, episode):
+def grade(judge, episode):
     """Judge an answered episode; an episode without a final answer is incorrect without a judge call."""
     if episode["status"] == "answered":
         result = judge.evaluate(episode)
@@ -178,8 +178,6 @@ def grade(config, judge, episode):
         result = {"status": "graded", "method": "no_final_answer", "request": None, "response": None,
                   "verdict": {"correct": False, "extracted_answer": None, "reason": "No completed final answer: " + episode["status"]}}
     result["format"] = format_assessment(episode)
-    if result["status"] == "graded":
-        result["task_reward"] = int(result["verdict"]["correct"]) + config["grading"]["format_reward_weight"] * int(result["format"]["valid"])
     return result
 
 
@@ -228,7 +226,7 @@ def grading_summary(directory):
                 correct += record["verdict"]["correct"]
                 format_valid += record["format"]["valid"]
                 row.update(correct=record["verdict"]["correct"], grade_file=path.relative_to(directory).as_posix(),
-                           task_reward=record["task_reward"], scorer_sha256=record.get("scorer_sha256"),
+                           scorer_sha256=record.get("scorer_sha256"),
                            episode_sha256=entry["episode_sha256"])
                 if not row["correct"]:
                     failed.append(row)
@@ -278,7 +276,7 @@ def grade_run(config, source, directory):
             episode, digest = frozen_episode(source / entry["file"], entry)
             if digest != entry["episode_sha256"]:
                 raise ValueError(f"Episode changed while grading {entry['file']}")
-            result = grade(config, judge, episode)
+            result = grade(judge, episode)
             previous = files.get(attempt_key(entry["question_id"], entry["attempt"]))
             number = 1 + int(previous.name[:-8].rsplit("-g", 1)[1]) if previous else 0
             result.update(episode=entry, scorer_sha256=SCORER, created_at_utc=utc_now())

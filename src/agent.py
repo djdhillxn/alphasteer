@@ -233,7 +233,8 @@ def embedder_command(config):
         sys.executable, "-m", "vllm.entrypoints.openai.api_server",
         "--model", retriever["model"], "--revision", retriever["revision"], "--runner", "pooling", "--convert", "embed",
         "--served-model-name", settings["served_model"], "--host", endpoint.hostname, "--port", str(endpoint.port or 80),
-        "--dtype", "bfloat16", "--max-model-len", str(retriever["max_document_tokens"]),
+        "--dtype", "bfloat16", "--max-model-len", str(retriever["max_document_tokens"] + 1),
+        "--no-enable-chunked-prefill",
         "--gpu-memory-utilization", str(settings["gpu_memory_utilization"]),
         "--max-num-seqs", str(settings["max_num_seqs"]), "--max-num-batched-tokens", str(settings["max_num_batched_tokens"]),
     ]

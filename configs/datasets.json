@@ -117,10 +117,10 @@
         ]
       },
       "retriever": {
-        "model": "Qwen/Qwen3-Embedding-4B",
-        "revision": "5cf2132abc99cad020ac570b19d031efec650f2b",
-        "dimension": 2560,
-        "max_document_tokens": 4096
+        "model": "Qwen/Qwen3-Embedding-0.6B",
+        "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
+        "dimension": 1024,
+        "max_document_tokens": 2048
       }
     },
     "browsecomp_plus": {

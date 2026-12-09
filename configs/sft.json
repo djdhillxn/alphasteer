@@ -15,7 +15,7 @@
   "buffer": "runs/openresearcher-8b-{arm}",
   "checkpoint": "checkpoints/openresearcher-8b-{arm}",
   "batch_size": 8,
-  "epochs": 3,
+  "epochs": 1,
   "learning_rate": 1e-05,
   "weight_decay": 0.0,
   "clip_grad": 1.0,

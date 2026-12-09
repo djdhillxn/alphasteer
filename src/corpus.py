@@ -60,8 +60,14 @@ CHARS_PER_TOKEN_BOUND = 12    # text is cut to 12 characters per allowed token b
 WINDOW_CACHE_BYTES = 2 * 1024 ** 3   # window embeddings kept per corpus, newest first
 EMBED_REQUEST_INPUTS = 64     # sequences per /v1/embeddings request
 # `index-corpus` has the GPU to itself.
-ENCODE_BATCH_PAGES = 8192
-ENCODE_ENGINE = {"gpu_memory_utilization": 0.9, "max_num_seqs": 256, "max_num_batched_tokens": 32768}
+ENCODE_BATCH_PAGES = 1024
+ENCODE_ENGINE = {
+    "gpu_memory_utilization": 0.45,
+    "max_num_seqs": 128,
+    "max_num_batched_tokens": 16384,
+    "enforce_eager": True,
+    "enable_chunked_prefill": False,
+}
 
 
 def corpus_settings(name):
@@ -411,7 +417,7 @@ def encode_index(directory, retriever):
     embeddings = np.lib.format.open_memmap(partial / "embeddings.npy", mode="r+")
     tokenizer = retriever_tokenizer(retriever)
     llm = LLM(model=retriever["model"], revision=retriever["revision"], runner="pooling", convert="embed",
-              dtype="bfloat16", max_model_len=limit, **ENCODE_ENGINE)
+              dtype="bfloat16", max_model_len=limit + 1, **ENCODE_ENGINE)
     conn = sqlite3.connect(f"file:{directory / 'pages.sqlite'}?mode=ro", uri=True)
     try:
         while progress["pages"] < total:
@@ -421,7 +427,16 @@ def encode_index(directory, retriever):
             if not rows:
                 break
             ids = token_ids(tokenizer, [zlib.decompress(ztext).decode("utf-8") for _, ztext in rows], limit)
-            outputs = llm.embed([TokensPrompt(prompt_token_ids=sequence) for sequence in ids], use_tqdm=False)
+            print(
+                f"EMBED START: {len(ids)} documents, "
+                f"{sum(map(len, ids)):,} tokens, "
+                f"{sum(len(x) == limit for x in ids)} documents at token limit",
+                flush=True,
+            )
+            embed_started = time.monotonic()
+            outputs = llm.embed([TokensPrompt(prompt_token_ids=sequence) for sequence in ids], use_tqdm=True)
+            print(f"EMBED COMPLETE: {time.monotonic() - embed_started:.2f}s", flush=True)
+            assert len(outputs) == len(rows)
             embeddings[[doc_num for doc_num, _ in rows]] = unit_rows([output.outputs.embedding for output in outputs])
             embeddings.flush()
             progress.update(next_doc_num=rows[-1][0] + 1, pages=progress["pages"] + len(rows),

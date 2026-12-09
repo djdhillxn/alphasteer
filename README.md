@@ -29,7 +29,7 @@ Prepare the questions, page stores, and dense indexes once on retained storage. 
 python src/main.py download --dataset openresearcher
 python src/main.py download --dataset browsecomp_plus
 python src/main.py download-corpus --corpus openresearcher
-python src/main.py index-corpus --corpus openresearcher           # one-time 4B encoding on the GPU
+python src/main.py index-corpus --corpus openresearcher           # one-time 0.6B encoding on the GPU
 python src/main.py download-corpus --corpus browsecomp_plus
 python src/main.py index-corpus --corpus browsecomp_plus          # imports the published 8B vectors
 ```
@@ -63,7 +63,7 @@ python src/main.py summary --run runs/openresearcher-8b-steering
 ```
 
 The teacher scores the student's saved top-20 token support to select the intervention turn, then
-rewrites it and runs its tool calls. The student continues four times from that state and the grader
+rewrites it and runs its tool calls. The student continues twice from that state and the grader
 checks every answer. The teacher turn is accepted when a continuation is correct and its prompt kept
 the teacher's tool calls and observations. After an interruption, rerun `collect` with the same
 output to advance the unfinished phases.

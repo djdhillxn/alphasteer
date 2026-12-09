@@ -43,7 +43,7 @@ Contamination audit (Dec 6), all 6,102 OpenResearcher questions against BrowseCo
 ## Offline tool architecture
 
 The corpus server uses the configured Qwen3 embedder for search queries and page windows. The
-OpenResearcher index uses locally encoded 4B vectors. BrowseComp-Plus imports the published 8B
+OpenResearcher index uses locally encoded 0.6B vectors (2,048-token limit). BrowseComp-Plus imports the published 8B
 vectors. Both indexes are loaded into system RAM.
 
 - **Search** ranks pages by cosine similarity and returns up to 10 hits with titles, URLs, and snippets.

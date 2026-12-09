@@ -342,19 +342,71 @@ def make_batch(records, **meta):
                               "global_token_num": [len(s["input_ids"]) for s in samples], **meta})
 
 
-def scalar(value):
-    """A verl metric as one JSON number: micro-batch lists are averaged; non-finite values become None."""
+def metric_values(value):
+    """Flatten veRL's nested DP and micro-batch metric lists."""
     if isinstance(value, (list, tuple)):
-        value = sum(value) / len(value) if value else None
-    if isinstance(value, torch.Tensor):
-        value = value.item()
-    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
+        for item in value:
+            yield from metric_values(item)
+    elif isinstance(value, torch.Tensor):
+        yield from metric_values(value.detach().item())
+    elif isinstance(value, (int, float)):
+        yield value
+    else:
+        raise TypeError(
+            f"Unexpected metric value: {type(value).__name__}: "
+            f"{value!r}"
+        )
+
+
+def scalar(value):
+    """Reduce a scalar or nested metric list to one JSON number."""
+    if value is None:
+        return None
+
+    values = list(metric_values(value))
+
+    if not values:
+        return None
+
+    if not all(math.isfinite(v) for v in values):
+        return None
+
+    return sum(values) / len(values)
 
 
 def role_nll(metrics, records, name):
-    """Mean per-turn NLL over each role's tokens: sft_loss's micro-batch sums over the turns that have the role."""
-    counts = Counter(role for r in records for role in set(token_roles(r["response_token_ids"])) - {None})
-    return {f"{name}_{role}": scalar(sum(metrics[role]) / counts[role]) if counts[role] else None for role in ROLES}
+    """Mean per-turn NLL over turns containing each role."""
+    counts = Counter(
+        role
+        for record in records
+        for role in set(
+            token_roles(record["response_token_ids"])
+        ) - {None}
+    )
+
+    result = {}
+
+    for role in ROLES:
+        values = list(metric_values(metrics[role]))
+
+        # This trainer uses one record per micro-batch.
+        # sft_loss reports one contribution per role,
+        # including zero when that role is absent.
+        if len(values) != len(records):
+            raise ValueError(
+                f"Unexpected {role} metric count: "
+                f"{len(values)} values for "
+                f"{len(records)} records; "
+                f"raw metric={metrics[role]!r}"
+            )
+
+        result[f"{name}_{role}"] = (
+            scalar(sum(values) / counts[role])
+            if counts[role]
+            else None
+        )
+
+    return result
 
 
 def log_row(path, row):
@@ -375,33 +427,192 @@ def heldout_nll(worker, heldout):
             "heldout_turns": len(heldout), "seconds": round(time.monotonic() - started, 1)}
 
 
-def export_final_model(module, local_model, path, lineage):
-    """Write the trained weights once as a loadable bf16 Hugging Face model.
+@torch.no_grad()
+def export_final_model(
+    module, local_model, path, lineage,
+    max_shard_bytes=1 << 30,
+):
+    """Memory-bounded BF16 export for single-rank FSDP2."""
+    import gc
+    import psutil
 
-    Training keeps fp32 master weights (verl's default model_dtype), and
-    verl's own hf_model export saves that state dict as-is. Inference uses
-    bf16, so casting here halves the export (~16 GB for 8B) and the directory
-    loads directly in vLLM/transformers without verl's model merger. Writing to
-    a partial directory and renaming keeps an interrupted export from looking
-    complete.
-    """
-    from huggingface_hub import save_torch_state_dict
-    from verl.utils.fsdp_utils import get_fsdp_full_state_dict
+    from torch.distributed.tensor import DTensor
+    from safetensors import safe_open
+    from safetensors.torch import save_file
 
-    state = get_fsdp_full_state_dict(module, offload_to_cpu=True, rank0_only=True)
-    if torch.distributed.get_rank() == 0:
-        partial = path.with_name(path.name + ".partial")
-        partial.mkdir(parents=True)
-        for source in Path(local_model).iterdir():
-            if source.is_file() and not any(fnmatch(source.name, pattern) for pattern in WEIGHT_FILES):
-                shutil.copy2(source, partial / source.name)
-        # Cast tensor by tensor so the fp32 copy is released as we go.
-        for key in list(state):
-            state[key] = state[key].to(torch.bfloat16)
-        save_torch_state_dict(state, partial, max_shard_size="5GB")
-        save_json(partial / "training_lineage.json", lineage)
-        partial.rename(path)
+    if torch.distributed.get_world_size() != 1:
+        raise RuntimeError(
+            "This exporter requires exactly one rank."
+        )
+
+    path = Path(path)
+    local_model = Path(local_model)
+
+    assert not path.exists()
+
+    partial = path.with_name(path.name + ".partial")
+    partial.mkdir(parents=True, exist_ok=False)
+
+    # Read expected tensor names and shapes from the
+    # original checkpoint, without loading its weights.
+    expected = {}
+
+    for file in sorted(local_model.glob("*.safetensors")):
+        with safe_open(
+            str(file), framework="pt", device="cpu"
+        ) as handle:
+            for key in handle.keys():
+                assert key not in expected, key
+                expected[key] = tuple(
+                    handle.get_slice(key).get_shape()
+                )
+
+    assert expected, "Base checkpoint contains no tensors."
+
+    # FSDP2 returns a sharded state dict, not another
+    # materialized full FP32 model.
+    state = module.state_dict()
+
+    if set(state) != set(expected):
+        raise RuntimeError({
+            "missing": sorted(set(expected) - set(state)),
+            "unexpected": sorted(set(state) - set(expected)),
+        })
+
+    # Copy configuration and tokenizer metadata.
+    for source in local_model.iterdir():
+        if source.is_file() and not any(
+            fnmatch(source.name, pattern)
+            for pattern in WEIGHT_FILES
+        ):
+            shutil.copy2(source, partial / source.name)
+
+    print(
+        "EXPORT START:",
+        len(state), "tensors;",
+        round(psutil.virtual_memory().available / 2**30, 2),
+        "GiB available RAM",
+        flush=True,
+    )
+
+    # Plan shards from tensor metadata only.
+    groups = []
+    group = []
+    group_bytes = 0
+
+    for key, tensor in state.items():
+        assert tuple(tensor.shape) == expected[key], key
+        assert tensor.is_floating_point(), key
+
+        size = tensor.numel() * 2  # BF16 storage
+
+        if group and group_bytes + size > max_shard_bytes:
+            groups.append(group)
+            group = []
+            group_bytes = 0
+
+        group.append(key)
+        group_bytes += size
+
+    if group:
+        groups.append(group)
+
+    weight_map = {}
+    total_bytes = 0
+
+    for i, keys in enumerate(groups, 1):
+
+        filename = (
+            f"model-{i:05d}-of-{len(groups):05d}"
+            ".safetensors"
+        )
+
+        shard = {}
+
+        for key in keys:
+
+            tensor = state[key]
+
+            if isinstance(tensor, DTensor):
+                assert tensor.device_mesh.size() == 1
+                assert not any(
+                    p.is_partial()
+                    for p in tensor.placements
+                )
+                tensor = tensor.to_local()
+
+            # A single rank must own the complete tensor.
+            assert tuple(tensor.shape) == expected[key], key
+
+            value = tensor.detach().to(
+                device="cpu",
+                dtype=torch.bfloat16,
+            ).contiguous()
+
+            assert torch.isfinite(value).all().item(), key
+
+            shard[key] = value
+            weight_map[key] = filename
+            total_bytes += value.numel() * value.element_size()
+
+        save_file(
+            shard,
+            str(partial / filename),
+            metadata={"format": "pt"},
+        )
+
+        # Verify the saved shard's structure.
+        with safe_open(
+            str(partial / filename),
+            framework="pt",
+            device="cpu",
+        ) as handle:
+
+            assert set(handle.keys()) == set(keys)
+
+            for key in keys:
+                saved = handle.get_slice(key)
+
+                assert tuple(saved.get_shape()) == expected[key]
+                assert saved.get_dtype() == "BF16"
+
+        del shard, value, tensor
+        gc.collect()
+
+        print(
+            f"EXPORT SHARD {i}/{len(groups)}:",
+            filename,
+            f"{(partial / filename).stat().st_size / 2**30:.3f} GiB;",
+            f"{psutil.virtual_memory().available / 2**30:.2f} GiB RAM available",
+            flush=True,
+        )
+
+    assert set(weight_map) == set(expected)
+
+    save_json(
+        partial / "model.safetensors.index.json",
+        {
+            "metadata": {"total_size": total_bytes},
+            "weight_map": weight_map,
+        },
+    )
+
+    save_json(
+        partial / "training_lineage.json",
+        lineage,
+    )
+
     del state
+    gc.collect()
+
+    # Publish only a fully written and verified checkpoint.
+    partial.rename(path)
+
+    print(
+        f"EXPORT COMPLETE: {total_bytes / 2**30:.3f} GiB",
+        flush=True,
+    )
+
     torch.distributed.barrier()
 
 
@@ -503,7 +714,34 @@ def run_training(config, arm):
                                 "weight_decay": config["weight_decay"], "clip_grad": config["clip_grad"],
                                 "lr_warmup_steps": warmup, "lr_scheduler_type": config["lr_scheduler_type"],
                                 "heldout_sha256": (manifest["heldout"] or {}).get("sha256")}}
-        export_final_model(worker.engine.module, local_model, final, lineage)
+        # No further optimization is required.
+        # Release Adam states and gradients before export.
+        import gc
+        import psutil
+
+        torch.cuda.synchronize()
+
+        print(
+            "RAM available before optimizer cleanup:",
+            psutil.virtual_memory().available / 2**30,
+            "GiB", flush=True,
+        )
+
+        worker.engine.optimizer.zero_grad(set_to_none=True)
+        worker.engine.optimizer.state.clear()
+
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        print(
+            "RAM available after optimizer cleanup:",
+            psutil.virtual_memory().available / 2**30,
+            "GiB", flush=True,
+        )
+
+        export_final_model(
+            worker.engine.module, local_model, final, lineage
+        )
         print(json.dumps({"final_model": str(final)}), flush=True)
     finally:
         destroy_global_process_group()

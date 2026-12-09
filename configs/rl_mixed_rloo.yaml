@@ -3,7 +3,7 @@
 #   python src/main.py rl [key=value ...]
 #
 # which starts the collection config's servers (the Qwen3-32B-FP8 judge and teacher, the
-# Qwen3-Embedding-4B embedder and the corpus server, at the shares in its `rl_servers`) and then runs
+# Qwen3-Embedding-0.6B embedder and the corpus server, at the shares in its `rl_servers`) and then runs
 # verl.trainer.main_ppo with this file. Anything not set here is verl's default
 # (verl/trainer/config/ppo_trainer.yaml); override any key on the command line (key=value).
 # Repository paths use $PWD because verl's Ray workers resolve paths from their own working
